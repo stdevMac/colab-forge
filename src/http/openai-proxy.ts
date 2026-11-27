@@ -1,4 +1,5 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import express, { type Request, type Response, type Router } from "express";
 import { ulid } from "ulid";
@@ -56,6 +57,30 @@ export interface ChatCompletionParams {
   [key: string]: unknown;
 }
 
+export interface TranscribeAudioParams {
+  audio_base64?: string;
+  audioBase64?: string;
+  filePath?: string;
+  audioPath?: string;
+  filename?: string;
+  model?: string;
+  language?: string;
+  prompt?: string;
+  response_format?: string;
+  gpuPreferences?: GpuTier[];
+  recipeId?: string;
+  [key: string]: unknown;
+}
+
+export interface TranscriptionResponse {
+  text: string;
+  language?: string;
+  duration?: number;
+  local_path?: string;
+  url?: string;
+  [key: string]: unknown;
+}
+
 function sendOpenAiError(res: Response, err: unknown): void {
   if (err instanceof CostGuardError) {
     res.status(402).json({
@@ -78,6 +103,27 @@ function sendOpenAiError(res: Response, err: unknown): void {
     });
     return;
   }
+  if (
+    err &&
+    typeof err === "object" &&
+    "statusCode" in err &&
+    typeof (err as { statusCode?: unknown }).statusCode === "number"
+  ) {
+    const statusCode = (err as { statusCode: number }).statusCode;
+    const code =
+      "code" in err && typeof (err as { code?: unknown }).code === "string"
+        ? (err as { code: string }).code
+        : "invalid_request_error";
+    const message = err instanceof Error ? err.message : String(err);
+    res.status(statusCode).json({
+      error: {
+        message,
+        type: statusCode >= 400 && statusCode < 500 ? "invalid_request_error" : "server_error",
+        code,
+      },
+    });
+    return;
+  }
   const message = err instanceof Error ? err.message : String(err);
   res.status(500).json({
     error: {
@@ -86,6 +132,14 @@ function sendOpenAiError(res: Response, err: unknown): void {
       code: "internal_error",
     },
   });
+}
+
+function expandHomePath(rawPath: string): string {
+  if (rawPath === "~") return os.homedir();
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return path.join(os.homedir(), rawPath.slice(2));
+  }
+  return rawPath;
 }
 
 function audioExtension(responseFormat?: string, contentType?: string | null): string {
@@ -237,6 +291,126 @@ export async function chatCompletionViaOrchestrator(
   return { session, payload };
 }
 
+export async function transcribeAudioViaOrchestrator(
+  orchestrator: Orchestrator,
+  body: TranscribeAudioParams,
+): Promise<{
+  session: SessionRecord;
+  payload: TranscriptionResponse;
+  localPath: string;
+  url: string;
+  isPlainText: boolean;
+}> {
+  let audioBase64 = body.audio_base64 ?? body.audioBase64;
+  let filename = body.filename;
+
+  const localSourcePath = body.filePath ?? body.audioPath;
+  if ((!audioBase64 || audioBase64.trim().length === 0) && localSourcePath) {
+    const resolvedPath = path.resolve(expandHomePath(localSourcePath));
+    try {
+      const bytes = await readFile(resolvedPath);
+      audioBase64 = bytes.toString("base64");
+      if (!filename) {
+        filename = path.basename(resolvedPath);
+      }
+    } catch (err) {
+      const e = new Error(
+        `Unable to read audio file "${localSourcePath}": ${err instanceof Error ? err.message : String(err)}`,
+      ) as Error & { statusCode?: number; code?: string };
+      e.statusCode = 400;
+      e.code = "INVALID_AUDIO_FILE";
+      throw e;
+    }
+  }
+
+  if (!audioBase64 || audioBase64.trim().length === 0) {
+    const e = new Error(
+      "Missing required audio input: provide multipart 'file', JSON 'audio_base64', or JSON 'filePath'.",
+    ) as Error & { statusCode?: number; code?: string };
+    e.statusCode = 400;
+    e.code = "MISSING_AUDIO";
+    throw e;
+  }
+
+  const resolvedFilename = filename && filename.trim().length > 0 ? filename.trim() : "audio.wav";
+  const session = await orchestrator.ensureService(body.recipeId ?? "whisper-stt", {
+    gpuPreferences: body.gpuPreferences,
+  });
+  orchestrator.touchSession(session.name);
+
+  if (!session.endpoint) {
+    throw new Error(`Service session "${session.name}" has no active tunnel endpoint.`);
+  }
+
+  const upstreamPayload: Record<string, unknown> = {
+    audio_base64: audioBase64,
+    filename: resolvedFilename,
+    ...(body.model ? { model: body.model } : {}),
+    ...(body.language ? { language: body.language } : {}),
+    ...(body.prompt ? { prompt: body.prompt } : {}),
+    ...(body.response_format ? { response_format: body.response_format } : {}),
+  };
+
+  const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/audio/transcriptions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(upstreamPayload),
+  });
+
+  if (!upstream.ok) {
+    const errText = await upstream.text().catch(() => "");
+    throw new Error(
+      `Upstream STT worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+    );
+  }
+
+  const upstreamContentType = (upstream.headers.get("content-type") ?? "").toLowerCase();
+  const wantsPlainText =
+    body.response_format?.toLowerCase() === "text" ||
+    (upstreamContentType.includes("text/plain") && !upstreamContentType.includes("json"));
+
+  let payload: TranscriptionResponse;
+  if (wantsPlainText && !upstreamContentType.includes("json")) {
+    const text = await upstream.text();
+    payload = { text };
+  } else {
+    const rawJson = (await upstream.json()) as Record<string, unknown>;
+    const text = typeof rawJson.text === "string" ? rawJson.text : "";
+    payload = { ...rawJson, text };
+  }
+
+  const transcriptsDir = path.join(orchestrator.getOutputsDir(), "transcripts");
+  await mkdir(transcriptsDir, { recursive: true });
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const archiveFilename = `${stamp}-${ulid()}.json`;
+  const localPath = path.join(transcriptsDir, archiveFilename);
+  const url = `/outputs/transcripts/${archiveFilename}`;
+
+  const archiveRecord = {
+    ...payload,
+    filename: resolvedFilename,
+    ...(body.model ? { model: body.model } : {}),
+    ...(body.language && !payload.language ? { language: body.language } : {}),
+    sessionName: session.name,
+    gpu: session.gpu,
+    createdAt: new Date().toISOString(),
+  };
+  await writeFile(localPath, `${JSON.stringify(archiveRecord, null, 2)}\n`, "utf8");
+
+  payload.local_path = localPath;
+  payload.url = url;
+
+  orchestrator.touchSession(session.name);
+  return {
+    session,
+    payload,
+    localPath,
+    url,
+    isPlainText: body.response_format?.toLowerCase() === "text",
+  };
+}
+
 export function createOpenAiProxyRouter(orchestrator: Orchestrator): Router {
   const router = express.Router();
 
@@ -290,6 +464,93 @@ export function createOpenAiProxyRouter(orchestrator: Orchestrator): Router {
       res.setHeader("X-Colab-Forge-Local-Path", result.localPath);
       res.setHeader("X-Colab-Forge-Url", result.url);
       res.status(200).send(result.audioBuffer);
+    } catch (err) {
+      sendOpenAiError(res, err);
+    }
+  });
+
+  const multipartRaw = express.raw({ type: "multipart/form-data", limit: "50mb" });
+  router.post("/audio/transcriptions", multipartRaw, async (req: Request, res: Response) => {
+    try {
+      let params: TranscribeAudioParams;
+      const contentType = req.headers["content-type"] ?? "";
+
+      if (contentType.toLowerCase().includes("multipart/form-data")) {
+        if (!Buffer.isBuffer(req.body) || req.body.byteLength === 0) {
+          res.status(400).json({
+            error: {
+              message: "Empty or unreadable multipart/form-data request body.",
+              type: "invalid_request_error",
+            },
+          });
+          return;
+        }
+        const bytes = new Uint8Array(req.body.buffer, req.body.byteOffset, req.body.byteLength);
+        const formData = await new globalThis.Response(bytes, {
+          headers: { "content-type": contentType },
+        }).formData();
+
+        const fileEntry = formData.get("file");
+        if (!fileEntry || typeof fileEntry === "string") {
+          res.status(400).json({
+            error: {
+              message: "Missing required multipart field: file",
+              type: "invalid_request_error",
+            },
+          });
+          return;
+        }
+
+        const audioBuf = Buffer.from(await fileEntry.arrayBuffer());
+        const filename =
+          "name" in fileEntry && typeof fileEntry.name === "string" && fileEntry.name.length > 0
+            ? fileEntry.name
+            : "audio.wav";
+
+        const getStringField = (key: string): string | undefined => {
+          const val = formData.get(key);
+          return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
+        };
+
+        params = {
+          audio_base64: audioBuf.toString("base64"),
+          filename,
+          model: getStringField("model"),
+          language: getStringField("language"),
+          prompt: getStringField("prompt"),
+          response_format: getStringField("response_format"),
+        };
+      } else {
+        const body = (req.body ?? {}) as TranscribeAudioParams;
+        const hasAudio =
+          (typeof body.audio_base64 === "string" && body.audio_base64.trim().length > 0) ||
+          (typeof body.audioBase64 === "string" && body.audioBase64.trim().length > 0) ||
+          (typeof body.filePath === "string" && body.filePath.trim().length > 0) ||
+          (typeof body.audioPath === "string" && body.audioPath.trim().length > 0);
+        if (!hasAudio) {
+          res.status(400).json({
+            error: {
+              message:
+                "Missing required audio input: provide multipart 'file', JSON 'audio_base64', or JSON 'filePath'.",
+              type: "invalid_request_error",
+            },
+          });
+          return;
+        }
+        params = body;
+      }
+
+      const result = await transcribeAudioViaOrchestrator(orchestrator, params);
+      res.setHeader("X-Colab-Forge-Local-Path", result.localPath);
+      res.setHeader("X-Colab-Forge-Url", result.url);
+      if (result.isPlainText) {
+        res
+          .status(200)
+          .setHeader("Content-Type", "text/plain; charset=utf-8")
+          .send(result.payload.text);
+        return;
+      }
+      res.status(200).json(result.payload);
     } catch (err) {
       sendOpenAiError(res, err);
     }

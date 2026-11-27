@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type GpuTier,
   type JobLogEntry,
   type JobMetricPoint,
   type JobRecord,
   type JobSseEvent,
+  type PreflightDatasetResult,
   cancelJob,
   fetchJob,
+  preflightDataset,
   submitJob,
 } from "../api";
 import { LossChart } from "./LossChart";
@@ -17,6 +19,7 @@ interface TrainingStudioProps {
 }
 
 const VALID_GPUS: readonly GpuTier[] = ["CPU", "T4", "L4", "A100", "G4", "H100"];
+const SAMPLE_DATASET_PATH = "examples/sample_sft.jsonl";
 
 function parseGpus(text: string): GpuTier[] | undefined {
   const list = text
@@ -37,6 +40,10 @@ function isTerminal(state: JobRecord["state"]): boolean {
   return state === "completed" || state === "failed" || state === "cancelled";
 }
 
+function resolveArtifactPath(job: JobRecord): string {
+  return job.artifactsDir?.trim() || `./runs/${job.jobId}/`;
+}
+
 export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
   const [mode, setMode] = useState<"train-sft-lora" | "train-script">("train-sft-lora");
 
@@ -49,6 +56,10 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
   const [learningRate, setLearningRate] = useState("2e-4");
   const [batchSize, setBatchSize] = useState("2");
   const [use4bit, setUse4bit] = useState(true);
+
+  // Pre-flight dataset validation state
+  const [preflightLoading, setPreflightLoading] = useState(false);
+  const [preflightResult, setPreflightResult] = useState<PreflightDatasetResult | null>(null);
 
   // Script form state
   const [entrypoint, setEntrypoint] = useState("examples/tiny_train.py");
@@ -64,7 +75,8 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
   const [liveMetrics, setLiveMetrics] = useState<JobMetricPoint[]>([]);
   const [liveJobDetail, setLiveJobDetail] = useState<JobRecord | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [cancelling, setCancelling] = useState(false);
+  const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const consoleRef = useRef<HTMLDivElement | null>(null);
@@ -82,6 +94,40 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
     }
     return fromList;
   }, [jobs, activeJobId, liveJobDetail, liveMetrics]);
+
+  const runPreflightCheck = useCallback(async (targetDataset: string) => {
+    const trimmed = targetDataset.trim();
+    if (!trimmed) {
+      setPreflightResult(null);
+      return;
+    }
+    setPreflightLoading(true);
+    try {
+      const res = await preflightDataset(trimmed);
+      setPreflightResult(res);
+    } catch {
+      setPreflightResult(null);
+    } finally {
+      setPreflightLoading(false);
+    }
+  }, []);
+
+  function handleQuickFillSample() {
+    setDataset(SAMPLE_DATASET_PATH);
+    setMaxSteps("10");
+    setError(null);
+    void runPreflightCheck(SAMPLE_DATASET_PATH);
+  }
+
+  async function copyArtifactPath(key: string, path: string) {
+    try {
+      await navigator.clipboard.writeText(path);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(null), 1600);
+    } catch {
+      // Clipboard API unavailable
+    }
+  }
 
   // Connect EventSource when activeJobId changes
   useEffect(() => {
@@ -108,6 +154,12 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
       .catch(() => {
         // SSE will still deliver updates if job exists
       });
+
+    if (typeof EventSource === "undefined") {
+      return () => {
+        cancelled = true;
+      };
+    }
 
     const es = new EventSource(`/api/jobs/${encodeURIComponent(activeJobId)}/events`);
 
@@ -233,7 +285,7 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
   }
 
   async function handleCancel(jobId: string) {
-    setCancelling(true);
+    setCancellingJobId(jobId);
     setError(null);
     try {
       await cancelJob(jobId);
@@ -241,9 +293,11 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setCancelling(false);
+      setCancellingJobId(null);
     }
   }
+
+  const selectedArtifactPath = selectedJob ? resolveArtifactPath(selectedJob) : null;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
@@ -293,14 +347,62 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="lora-dataset">Dataset (HF ID or local .jsonl path)</label>
-                  <input
-                    id="lora-dataset"
-                    className="input"
-                    value={dataset}
-                    onChange={(e) => setDataset(e.target.value)}
-                    required
-                  />
+                  <div className="field-label-row">
+                    <label htmlFor="lora-dataset">Dataset (HF ID or local .jsonl path)</label>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={handleQuickFillSample}
+                      title="Fill examples/sample_sft.jsonl with 10 fast smoke-test steps"
+                    >
+                      Use Sample Dataset
+                    </button>
+                  </div>
+                  <div className="input-action-row">
+                    <input
+                      id="lora-dataset"
+                      className="input"
+                      value={dataset}
+                      onChange={(e) => {
+                        setDataset(e.target.value);
+                        setPreflightResult(null);
+                      }}
+                      onBlur={() => void runPreflightCheck(dataset)}
+                      required
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={preflightLoading || !dataset.trim()}
+                      onClick={() => void runPreflightCheck(dataset)}
+                    >
+                      {preflightLoading ? "Checking..." : "Check"}
+                    </button>
+                  </div>
+
+                  {preflightResult && !preflightResult.unsupported && (
+                    <div className="preflight-status">
+                      {preflightResult.ok ? (
+                        preflightResult.isLocal ? (
+                          <span className="badge ok">
+                            Valid JSONL
+                            {typeof preflightResult.lineCount === "number"
+                              ? ` · ${preflightResult.lineCount} examples`
+                              : ""}
+                            {preflightResult.format ? ` (${preflightResult.format})` : ""}
+                          </span>
+                        ) : (
+                          <span className="badge accent">
+                            Hugging Face dataset (validated on remote)
+                          </span>
+                        )
+                      ) : (
+                        <div className="preflight-error" role="alert">
+                          Pre-flight error: {preflightResult.error ?? "Invalid dataset"}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <div className="form-row">
                   <div className="field">
@@ -446,11 +548,27 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
               <h2 className="card-title">
                 {selectedJob ? `Job ${selectedJob.jobId}` : "Live Training Monitor"}
               </h2>
-              <p className="card-sub">
-                {selectedJob
-                  ? `${selectedJob.recipeId}${selectedJob.gpu ? ` · ${selectedJob.gpu}` : ""} · ${selectedJob.artifactsDir}`
-                  : "Launch a job or pick one from history to inspect live loss & SSE logs."}
-              </p>
+              {selectedJob && selectedArtifactPath ? (
+                <div className="artifact-copy-inline" style={{ marginTop: 2 }}>
+                  <span className="card-sub">
+                    {selectedJob.recipeId}
+                    {selectedJob.gpu ? ` · ${selectedJob.gpu}` : ""} ·
+                  </span>
+                  <code className="mono-truncate">{selectedArtifactPath}</code>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    aria-label={`Copy artifact path for ${selectedJob.jobId}`}
+                    onClick={() => void copyArtifactPath("selected-artifact", selectedArtifactPath)}
+                  >
+                    {copiedKey === "selected-artifact" ? "Copied!" : "Copy"}
+                  </button>
+                </div>
+              ) : (
+                <p className="card-sub">
+                  Launch a job or pick one from history to inspect live loss &amp; SSE logs.
+                </p>
+              )}
             </div>
             {selectedJob && (
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -461,10 +579,10 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                   <button
                     type="button"
                     className="btn btn-danger btn-sm"
-                    disabled={cancelling}
+                    disabled={cancellingJobId === selectedJob.jobId}
                     onClick={() => void handleCancel(selectedJob.jobId)}
                   >
-                    {cancelling ? "Cancelling..." : "Cancel Job"}
+                    {cancellingJobId === selectedJob.jobId ? "Cancelling..." : "Cancel Job"}
                   </button>
                 )}
               </div>
@@ -520,6 +638,7 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                   <th>GPU</th>
                   <th>Final Loss</th>
                   <th>Artifacts</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -527,6 +646,8 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                   const lastLoss =
                     job.latestMetrics?.loss ??
                     [...job.metrics].reverse().find((m) => typeof m.loss === "number")?.loss;
+                  const artifactPath = resolveArtifactPath(job);
+                  const copyKey = `row-artifact-${job.jobId}`;
                   return (
                     <tr
                       key={job.jobId}
@@ -550,7 +671,37 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                       <td>{job.gpu ?? "—"}</td>
                       <td>{typeof lastLoss === "number" ? lastLoss.toFixed(4) : "—"}</td>
                       <td>
-                        <span className="mono-truncate">{job.artifactsDir}</span>
+                        <div className="artifact-copy-inline">
+                          <span className="mono-truncate">{artifactPath}</span>
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            aria-label={`Copy path for ${job.jobId}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void copyArtifactPath(copyKey, artifactPath);
+                            }}
+                          >
+                            {copiedKey === copyKey ? "Copied!" : "Copy"}
+                          </button>
+                        </div>
+                      </td>
+                      <td>
+                        {!isTerminal(job.state) ? (
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-xs"
+                            disabled={cancellingJobId === job.jobId}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleCancel(job.jobId);
+                            }}
+                          >
+                            {cancellingJobId === job.jobId ? "Cancelling..." : "Cancel"}
+                          </button>
+                        ) : (
+                          <span className="card-sub">—</span>
+                        )}
                       </td>
                     </tr>
                   );

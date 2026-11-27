@@ -1,7 +1,7 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_FLUX_MODEL,
   DEFAULT_SDXL_TURBO_MODEL,
@@ -17,14 +17,23 @@ import {
   buildRemoteWatchdogPython,
 } from "../recipes/shared/remote-watchdog.js";
 import { TrainScriptParamsSchema, trainScriptRecipe } from "../recipes/train-script.js";
-import { TrainSftLoraParamsSchema, trainSftLoraRecipe } from "../recipes/train-sft-lora.js";
+import {
+  TrainSftLoraParamsSchema,
+  trainSftLoraRecipe,
+  validateJsonlDataset,
+} from "../recipes/train-sft-lora.js";
 import { VoiceTtsParamsSchema, voiceTtsRecipe } from "../recipes/voice-tts.js";
-import type { RecipeBuildContext } from "../src/core/recipe-api.js";
+import { WhisperSttParamsSchema, whisperSttRecipe } from "../recipes/whisper-stt.js";
+import { CostGuard } from "../src/core/cost-guard.js";
+import { Orchestrator } from "../src/core/orchestrator.js";
+import { PreflightValidationError, type RecipeBuildContext } from "../src/core/recipe-api.js";
 import {
   BUILTIN_RECIPES,
   RecipeRegistry,
   createDefaultRecipeRegistry,
 } from "../src/core/recipes/registry.js";
+import { StateStore } from "../src/core/state-store.js";
+import { MockComputeProvider } from "../src/providers/mock.js";
 
 function makeContext(overrides: Partial<RecipeBuildContext> = {}): RecipeBuildContext {
   return {
@@ -76,17 +85,24 @@ describe("remote-watchdog", () => {
 });
 
 describe("built-in recipes", () => {
-  it("loads all 5 built-in recipes via createDefaultRecipeRegistry", async () => {
+  it("loads all 6 built-in recipes via createDefaultRecipeRegistry", async () => {
     const emptyDir = await createTempDir();
     const registry = await createDefaultRecipeRegistry({ userRecipesDir: emptyDir });
 
-    expect(BUILTIN_RECIPES).toHaveLength(5);
+    expect(BUILTIN_RECIPES).toHaveLength(6);
     expect(
       registry
         .list()
         .map((r) => r.spec.id)
         .sort(),
-    ).toEqual(["image-flux", "llm-serve", "train-script", "train-sft-lora", "voice-tts"]);
+    ).toEqual([
+      "image-flux",
+      "llm-serve",
+      "train-script",
+      "train-sft-lora",
+      "voice-tts",
+      "whisper-stt",
+    ]);
 
     expect(registry.findByCapability("training").map((r) => r.spec.id)).toEqual([
       "train-sft-lora",
@@ -94,10 +110,11 @@ describe("built-in recipes", () => {
     ]);
     expect(registry.findByCapability("image").map((r) => r.spec.id)).toEqual(["image-flux"]);
     expect(registry.findByCapability("tts").map((r) => r.spec.id)).toEqual(["voice-tts"]);
+    expect(registry.findByCapability("stt").map((r) => r.spec.id)).toEqual(["whisper-stt"]);
     expect(registry.findByCapability("llm").map((r) => r.spec.id)).toEqual(["llm-serve"]);
 
     const serialized = registry.listSerialized();
-    expect(serialized).toHaveLength(5);
+    expect(serialized).toHaveLength(6);
     for (const item of serialized) {
       expect(item.remotePort).not.toBe(8080);
       expect(item.paramsJsonSchema).toBeTypeOf("object");
@@ -106,7 +123,7 @@ describe("built-in recipes", () => {
     expect(() => registry.require("does-not-exist")).toThrow(/Unknown recipe/);
   });
 
-  it("validates default params and generates compliant scripts for all 5 recipes", () => {
+  it("validates default params and generates compliant scripts for all 6 recipes", () => {
     const cases = [
       {
         recipe: trainSftLoraRecipe,
@@ -129,6 +146,12 @@ describe("built-in recipes", () => {
       {
         recipe: voiceTtsRecipe,
         params: VoiceTtsParamsSchema.parse({}),
+        ctx: makeContext({ gpu: "T4", vramGb: 15.4, remotePort: 8090, idleTimeoutSec: 600 }),
+        isService: true,
+      },
+      {
+        recipe: whisperSttRecipe,
+        params: WhisperSttParamsSchema.parse({}),
         ctx: makeContext({ gpu: "T4", vramGb: 15.4, remotePort: 8090, idleTimeoutSec: 600 }),
         isService: true,
       },
@@ -175,7 +198,40 @@ describe("built-in recipes", () => {
     }
   });
 
-  it("image-flux selects FLUX.1-schnell when vramGb >= 20 and sdxl-turbo on 15 GB T4", () => {
+  it("whisper-stt installs deps gracefully and supports faster-whisper + transformers ASR fallback", () => {
+    expect(whisperSttRecipe.spec.id).toBe("whisper-stt");
+    expect(whisperSttRecipe.spec.kind).toBe("service");
+    expect(whisperSttRecipe.spec.capability).toBe("stt");
+    expect(whisperSttRecipe.spec.gpuPreferences).toEqual(["T4", "L4"]);
+    expect(whisperSttRecipe.spec.minVramGb).toBe(4);
+    expect(whisperSttRecipe.spec.remotePort).toBe(8090);
+    expect(whisperSttRecipe.spec.healthPath).toBe("/health");
+    expect(whisperSttRecipe.spec.defaultIdleTimeoutSec).toBe(600);
+
+    const params = WhisperSttParamsSchema.parse({ model: "small", computeType: "float16" });
+    const ctx = makeContext({ gpu: "T4", vramGb: 15.4 });
+    const bootstrap = whisperSttRecipe.buildBootstrapScript(params, ctx);
+    const run = whisperSttRecipe.buildRunScript(params, ctx);
+
+    expect(bootstrap).toContain("ffmpeg");
+    expect(bootstrap).toContain("python-multipart");
+    expect(bootstrap).toContain("hf_transfer");
+    expect(bootstrap).toContain("faster-whisper");
+    expect(bootstrap).toContain("|| echo");
+
+    expect(run).toContain("from faster_whisper import WhisperModel");
+    expect(run).toContain("automatic-speech-recognition");
+    expect(run).toContain("openai/whisper-small");
+    expect(run).toContain('"/health"');
+    expect(run).toContain('"/v1/audio/transcriptions"');
+    expect(run).toContain("audio_base64");
+    expect(run).toContain("await request.form()");
+    expect(run).toContain('response_format == "text"');
+    expect(run).toContain("touch_activity()");
+    expect(run).toContain('host="127.0.0.1"');
+  });
+
+  it("image-flux selects FLUX.1-schnell when vramGb >= 20 and falls back cleanly to sdxl-turbo", () => {
     const defaults = ImageFluxParamsSchema.parse({});
 
     expect(resolveImageModel(defaults, { vramGb: 23 })).toBe(DEFAULT_FLUX_MODEL);
@@ -188,6 +244,14 @@ describe("built-in recipes", () => {
       makeContext({ gpu: "L4", vramGb: 23 }),
     );
     expect(l4Script).toContain("black-forest-labs/FLUX.1-schnell");
+    expect(l4Script).toContain("stabilityai/sdxl-turbo");
+    expect(l4Script).toContain("torch.cuda.get_device_properties(0)");
+    expect(l4Script).toContain("total_memory");
+    expect(l4Script).toContain("HF_TOKEN");
+    expect(l4Script).toContain("AutoPipelineForText2Image");
+    expect(l4Script).toContain("num_inference_steps");
+    expect(l4Script).toContain("guidance_scale");
+    expect(l4Script).toContain("b64_json");
     expect(l4Script).toContain("/v1/images/generations");
 
     const t4Script = imageFluxRecipe.buildRunScript(
@@ -200,35 +264,47 @@ describe("built-in recipes", () => {
     expect(resolveImageModel(custom, { vramGb: 15 })).toBe("custom/diffusion-model");
   });
 
-  it("voice-tts installs espeak-ng if missing and serves audio/wav", () => {
+  it("voice-tts installs espeak-ng if missing and keeps Kokoro primary with fallback handling", () => {
     const params = VoiceTtsParamsSchema.parse({});
     const ctx = makeContext({ gpu: "T4", vramGb: 15.4 });
     const bootstrap = voiceTtsRecipe.buildBootstrapScript(params, ctx);
     const run = voiceTtsRecipe.buildRunScript(params, ctx);
 
-    expect(bootstrap).toContain("espeak-ng");
+    expect(bootstrap).toContain("apt-get update -qq && apt-get install -y -qq espeak-ng");
     expect(bootstrap).toContain("kokoro>=0.9.2");
     expect(bootstrap).toContain("soundfile");
+    expect(run).toContain("from kokoro import KPipeline");
+    expect(run).toContain("espeak-ng");
     expect(run).toContain("/v1/audio/speech");
     expect(run).toContain("audio/wav");
   });
 
-  it("llm-serve runs detached vllm serve with companion watchdog", () => {
+  it("llm-serve runs vLLM OpenAI API server with automatic FastAPI + transformers streaming fallback", () => {
     const params = LlmServeParamsSchema.parse({
       extraArgs: ["--enable-auto-tool-choice", "--tool-call-parser", "hermes"],
     });
     const ctx = makeContext({ gpu: "G4", vramGb: 96 });
+    const bootstrap = llmServeRecipe.buildBootstrapScript(params, ctx);
     const run = llmServeRecipe.buildRunScript(params, ctx);
 
-    expect(run).toContain("vllm serve 'Qwen/Qwen2.5-7B-Instruct'");
+    expect(bootstrap).toContain("uv pip install --system --quiet 'vllm' || echo");
+    expect(run).toContain('if python3 -c "import vllm"');
+    expect(run).toContain("vllm.entrypoints.openai.api_server");
+    expect(run).toContain("--model 'Qwen/Qwen2.5-7B-Instruct'");
     expect(run).toContain("--host 127.0.0.1 --port 8090");
     expect(run).toContain("--max-model-len 8192");
     expect(run).toContain("--gpu-memory-utilization 0.9");
     expect(run).toContain("'--enable-auto-tool-choice'");
     expect(run).toContain("/tmp/colab_forge_vllm_watchdog.py");
+    expect(run).toContain("/tmp/colab_forge_llm_fallback.py");
+    expect(run).toContain("TextIteratorStreamer");
+    expect(run).toContain("text/event-stream");
+    expect(run).toContain("data: [DONE]");
+    expect(run).toContain("/v1/chat/completions");
+    expect(run).toContain("/v1/models");
   });
 
-  it("train-sft-lora handles local dataset upload specs vs HF hub IDs", () => {
+  it("train-sft-lora handles local dataset upload specs, resumeFromCheckpoint, pushToHub, and Py3.13/CUDA13 resilience", () => {
     const ctx = makeContext({ idleTimeoutSec: 0 });
 
     const hubParams = TrainSftLoraParamsSchema.parse({ dataset: "yahma/alpaca-cleaned" });
@@ -248,6 +324,43 @@ describe("built-in recipes", () => {
     expect(bootstrap).toContain("uv pip install --system");
     expect(bootstrap).toContain("trl");
     expect(bootstrap).toContain("bitsandbytes");
+    expect(bootstrap).toContain("|| echo");
+
+    const advancedParams = TrainSftLoraParamsSchema.parse({
+      dataset: "yahma/alpaca-cleaned",
+      resumeFromCheckpoint: "/content/work/checkpoints/checkpoint-20",
+      pushToHub: true,
+      hubModelId: "demo-user/my-lora-adapter",
+      hfToken: "hf_test_token",
+    });
+    const run = trainSftLoraRecipe.buildRunScript(advancedParams, ctx);
+    expect(run).toContain("inspect.signature");
+    expect(run).toContain("BitsAndBytesConfig");
+    expect(run).toContain("falling back to");
+    expect(run).toContain("processing_class");
+    expect(run).toContain("max_seq_length");
+    expect(run).toContain("eval_strategy");
+    expect(run).toContain("evaluation_strategy");
+    expect(run).toContain("formatting_func");
+    expect(run).toContain('os.path.join(CFG["output_dir"], "adapter")');
+    expect(run).toContain("metrics.json");
+    expect(run).toContain("/content/work/checkpoints/checkpoint-20");
+    expect(run).toContain("demo-user/my-lora-adapter");
+    expect(run).toContain("resume_from_checkpoint=");
+    expect(run).toContain("push_to_hub");
+
+    const boolResume = TrainSftLoraParamsSchema.parse({
+      dataset: "yahma/alpaca-cleaned",
+      resumeFromCheckpoint: true,
+      pushToHub: "legacy-user/legacy-repo",
+    });
+    const boolRun = trainSftLoraRecipe.buildRunScript(boolResume, ctx);
+    const cfgMatch = boolRun.match(/CFG = json\.loads\(("(?:\\.|[^"\\])*")\)/);
+    expect(cfgMatch).toBeTruthy();
+    const parsedCfg = JSON.parse(JSON.parse(cfgMatch![1]!)) as Record<string, unknown>;
+    expect(parsedCfg.resume_from_checkpoint).toBe(true);
+    expect(parsedCfg.push_to_hub).toBe(true);
+    expect(parsedCfg.hub_model_id).toBe("legacy-user/legacy-repo");
   });
 
   it("train-script builds upload specs, bootstrap installs, and run command", () => {
@@ -287,6 +400,143 @@ describe("built-in recipes", () => {
     expect(trainScriptRecipe.buildRunScript(projectParams, ctx)).toContain(
       "python3 -u 'scripts/run.py'",
     );
+  });
+});
+
+describe("pre-flight JSONL dataset validation", () => {
+  it("accepts valid text, messages, and instruction/output JSONL files", async () => {
+    const dir = await createTempDir();
+
+    const textFile = path.join(dir, "text.jsonl");
+    await writeFile(
+      textFile,
+      `${JSON.stringify({ text: "Hello world" })}\n\n${JSON.stringify({ text: "Second sample" })}\n`,
+      "utf8",
+    );
+    expect(await validateJsonlDataset(textFile)).toEqual({ lineCount: 2, format: "text" });
+
+    const messagesFile = path.join(dir, "messages.jsonl");
+    await writeFile(
+      messagesFile,
+      `${JSON.stringify({
+        messages: [
+          { role: "user", content: "Hi" },
+          { role: "assistant", content: "Hello!" },
+        ],
+      })}\n`,
+      "utf8",
+    );
+    expect(await validateJsonlDataset(messagesFile)).toEqual({ lineCount: 1, format: "messages" });
+
+    const instrFile = path.join(dir, "instruction.jsonl");
+    await writeFile(
+      instrFile,
+      `${JSON.stringify({ instruction: "Translate hi", input: "", output: "Hola" })}\n`,
+      "utf8",
+    );
+    expect(await validateJsonlDataset(instrFile)).toEqual({
+      lineCount: 1,
+      format: "instruction",
+    });
+  });
+
+  it("validates examples/sample_sft.jsonl with 20 valid examples", async () => {
+    const samplePath = path.resolve(process.cwd(), "examples/sample_sft.jsonl");
+    const result = await validateJsonlDataset(samplePath);
+    expect(result.lineCount).toBe(20);
+    expect(result.format).toBe("messages");
+  });
+
+  it("rejects missing, empty, invalid JSON, and bad-field JSONL files with PreflightValidationError", async () => {
+    const dir = await createTempDir();
+
+    // Missing file
+    const missingErr = await validateJsonlDataset(path.join(dir, "nope.jsonl")).catch((e) => e);
+    expect(missingErr).toBeInstanceOf(PreflightValidationError);
+    expect(missingErr.statusCode).toBe(400);
+    expect(missingErr.code).toBe("PREFLIGHT_FAILED");
+    expect(missingErr.message).toMatch(/not found/i);
+
+    // Empty / blank-only file
+    const emptyFile = path.join(dir, "empty.jsonl");
+    await writeFile(emptyFile, "   \n\n  \n", "utf8");
+    const emptyErr = await validateJsonlDataset(emptyFile).catch((e) => e);
+    expect(emptyErr).toBeInstanceOf(PreflightValidationError);
+    expect(emptyErr.message).toMatch(/empty/i);
+
+    // Invalid JSON on line 2
+    const badJsonFile = path.join(dir, "bad-json.jsonl");
+    await writeFile(badJsonFile, '{"text":"ok"}\n{"text": broken}\n', "utf8");
+    const badJsonErr = await validateJsonlDataset(badJsonFile).catch((e) => e);
+    expect(badJsonErr).toBeInstanceOf(PreflightValidationError);
+    expect(badJsonErr.message).toMatch(/line 2/i);
+
+    // Non-object JSON line
+    const arrayLineFile = path.join(dir, "array.jsonl");
+    await writeFile(arrayLineFile, "[1, 2, 3]\n", "utf8");
+    const arrayErr = await validateJsonlDataset(arrayLineFile).catch((e) => e);
+    expect(arrayErr).toBeInstanceOf(PreflightValidationError);
+    expect(arrayErr.message).toMatch(/line 1/i);
+
+    // Bad fields (empty text / missing output / malformed messages)
+    const badFieldsFile = path.join(dir, "bad-fields.jsonl");
+    await writeFile(badFieldsFile, '{"text":"ok"}\n{"foo":"bar"}\n', "utf8");
+    const badFieldsErr = await validateJsonlDataset(badFieldsFile).catch((e) => e);
+    expect(badFieldsErr).toBeInstanceOf(PreflightValidationError);
+    expect(badFieldsErr.message).toMatch(/line 2/i);
+
+    const badMessagesFile = path.join(dir, "bad-messages.jsonl");
+    await writeFile(badMessagesFile, '{"messages":[{"role":"user"}]}\n', "utf8");
+    const badMessagesErr = await validateJsonlDataset(badMessagesFile).catch((e) => e);
+    expect(badMessagesErr).toBeInstanceOf(PreflightValidationError);
+    expect(badMessagesErr.message).toMatch(/line 1/i);
+  });
+
+  it("allows Hugging Face hub dataset IDs through preflight without touching disk", async () => {
+    const params = TrainSftLoraParamsSchema.parse({ dataset: "trl-lib/Capybara" });
+    await expect(trainSftLoraRecipe.preflight?.(params)).resolves.toBeUndefined();
+  });
+
+  it("Orchestrator.submitJob fails fast before CostGuard and burns 0 GPU provisions on invalid local dataset", async () => {
+    const dir = await createTempDir();
+    const badFile = path.join(dir, "malformed.jsonl");
+    await writeFile(badFile, '{"text": "valid"}\nnot-json-at-all\n', "utf8");
+
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    const registry = await createDefaultRecipeRegistry({
+      userRecipesDir: path.join(dir, "no-user-recipes"),
+    });
+    const stateStore = new StateStore({ stateDir: path.join(dir, "state") });
+    await stateStore.init();
+    const costGuard = new CostGuard(provider, { balanceFloorCu: 5, maxSessionCu: 25 });
+    const assertCanProvisionSpy = vi.spyOn(costGuard, "assertCanProvision");
+
+    const orchestrator = new Orchestrator({
+      provider,
+      registry,
+      costGuard,
+      stateStore,
+      runsDir: path.join(dir, "runs"),
+      outputsDir: path.join(dir, "outputs"),
+    });
+
+    try {
+      const err = await orchestrator
+        .submitJob("train-sft-lora", { dataset: badFile, maxSteps: 5 })
+        .catch((e) => e);
+
+      expect(err).toBeInstanceOf(PreflightValidationError);
+      expect(err.statusCode).toBe(400);
+      expect(err.code).toBe("PREFLIGHT_FAILED");
+      expect(err.message).toMatch(/line 2/i);
+
+      // Must fail BEFORE CostGuard and BEFORE provisioning any GPU (0 CUs burned)
+      expect(assertCanProvisionSpy).not.toHaveBeenCalled();
+      expect(provider.provisionCalls).toHaveLength(0);
+      expect(orchestrator.listJobs()).toHaveLength(0);
+    } finally {
+      await orchestrator.shutdown();
+    }
   });
 });
 
@@ -336,10 +586,10 @@ describe("custom user YAML recipes", () => {
     const dir = await createTempDir();
 
     await writeFile(
-      path.join(dir, "whisper-stt.yaml"),
+      path.join(dir, "custom-asr.yaml"),
       [
-        "id: whisper-stt",
-        "name: Whisper STT Service",
+        "id: custom-asr",
+        "name: Custom ASR Service",
         "description: Custom speech-to-text service",
         "kind: service",
         "capability: stt",
@@ -377,22 +627,22 @@ describe("custom user YAML recipes", () => {
     await writeFile(path.join(dir, "README.txt"), "ignore me", "utf8");
 
     const registry = await createDefaultRecipeRegistry({ userRecipesDir: dir });
-    expect(registry.list().length).toBe(7);
+    expect(registry.list().length).toBe(8);
 
-    const whisper = registry.require("whisper-stt");
-    expect(whisper.spec.capability).toBe("stt");
-    expect(whisper.spec.remotePort).toBe(8095);
-    expect(whisper.spec.defaultIdleTimeoutSec).toBe(600);
+    const customAsr = registry.require("custom-asr");
+    expect(customAsr.spec.capability).toBe("stt");
+    expect(customAsr.spec.remotePort).toBe(8095);
+    expect(customAsr.spec.defaultIdleTimeoutSec).toBe(600);
 
-    const parsedParams = whisper.spec.paramsSchema.parse({}) as Record<string, unknown>;
+    const parsedParams = customAsr.spec.paramsSchema.parse({}) as Record<string, unknown>;
     expect(parsedParams).toEqual({ model: "large-v3-turbo" });
 
     const ctx = makeContext({ remotePort: 8095 });
-    const bootstrap = whisper.buildBootstrapScript(parsedParams, ctx);
+    const bootstrap = customAsr.buildBootstrapScript(parsedParams, ctx);
     expect(bootstrap).toContain(REMOTE_PATH_EXPORT);
     expect(bootstrap).toContain("uv pip install --system --quiet 'faster-whisper'");
 
-    const run = whisper.buildRunScript(parsedParams, ctx);
+    const run = customAsr.buildRunScript(parsedParams, ctx);
     expect(run).toContain("--port 8095 --model large-v3-turbo");
 
     const evalJob = registry.require("eval-job");
@@ -401,6 +651,32 @@ describe("custom user YAML recipes", () => {
       step: 1,
       loss: 0.2,
     });
+  });
+
+  it("loads examples/custom-recipe.yaml cleanly through RecipeRegistry", async () => {
+    const dir = await createTempDir();
+    const exampleYaml = path.resolve(process.cwd(), "examples/custom-recipe.yaml");
+    await copyFile(exampleYaml, path.join(dir, "custom-recipe.yaml"));
+
+    const registry = await createDefaultRecipeRegistry({ userRecipesDir: dir });
+    expect(registry.list()).toHaveLength(7);
+
+    const custom = registry.require("custom-embeddings");
+    expect(custom.spec.kind).toBe("service");
+    expect(custom.spec.remotePort).toBe(8095);
+    expect(custom.spec.healthPath).toBe("/health");
+
+    const parsedParams = custom.spec.paramsSchema.parse({}) as Record<string, unknown>;
+    expect(parsedParams).toEqual({ model: "BAAI/bge-small-en-v1.5", normalize: true });
+
+    const ctx = makeContext({ remotePort: 8095 });
+    const bootstrap = custom.buildBootstrapScript(parsedParams, ctx);
+    const run = custom.buildRunScript(parsedParams, ctx);
+
+    expect(bootstrap).toContain("sentence-transformers");
+    expect(bootstrap).toContain("BAAI/bge-small-en-v1.5");
+    expect(run).toContain('host="127.0.0.1", port=8095');
+    expect(run).toContain("/v1/embeddings");
   });
 
   it("rejects custom YAML recipes attempting to bind reserved port 8080", async () => {
@@ -425,7 +701,7 @@ describe("custom user YAML recipes", () => {
     const registry = await createDefaultRecipeRegistry({
       userRecipesDir: path.join(os.tmpdir(), "colab-forge-nonexistent-dir-999999"),
     });
-    expect(registry.list()).toHaveLength(5);
+    expect(registry.list()).toHaveLength(6);
   });
 });
 

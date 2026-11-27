@@ -1,0 +1,460 @@
+// recipes/whisper-stt.ts
+//
+// Built-in service recipe for OpenAI-compatible speech-to-text transcription
+// (POST /v1/audio/transcriptions) using faster-whisper with automatic fallback
+// to Hugging Face transformers ASR pipeline on Python 3.13 / CUDA 13.0.
+
+import { DEFAULT_REMOTE_PORT, defineRecipe, z } from "../src/core/recipe-api.js";
+import {
+  REMOTE_WORKER_LOG_FILE,
+  assertSafeRemotePort,
+  buildColabPreamble,
+  buildRemoteWatchdogPython,
+  buildUvInstallMissingSnippet,
+} from "./shared/remote-watchdog.js";
+
+export const WhisperSttParamsSchema = z.object({
+  model: z.string().min(1).default("small"),
+  computeType: z.enum(["float16", "int8", "int8_float16", "float32"]).default("float16"),
+  hfToken: z.string().min(1).optional(),
+});
+
+export type WhisperSttParams = z.infer<typeof WhisperSttParamsSchema>;
+
+function buildWhisperWorkerPython(
+  params: WhisperSttParams,
+  port: number,
+  idleTimeoutSec: number,
+): string {
+  const watchdogCode = buildRemoteWatchdogPython(idleTimeoutSec);
+
+  return `import base64
+import inspect
+import os
+import subprocess
+import sys
+import tempfile
+from typing import Any, Optional
+
+import torch
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import PlainTextResponse
+
+${watchdogCode}
+
+REQUESTED_MODEL = ${JSON.stringify(params.model)}
+COMPUTE_TYPE = ${JSON.stringify(params.computeType)}
+REMOTE_PORT = ${port}
+
+app = FastAPI(title="colab-forge whisper-stt worker")
+
+_engine: Any = None
+_backend: str = "uninitialized"
+_loaded_model: str = REQUESTED_MODEL
+_fallback_reason: Optional[str] = None
+
+
+def _resolve_hf_whisper_model(model_name: str) -> str:
+    if "/" in model_name:
+        return model_name
+    cleaned = model_name.strip().lower()
+    known = {
+        "tiny",
+        "tiny.en",
+        "base",
+        "base.en",
+        "small",
+        "small.en",
+        "medium",
+        "medium.en",
+        "large",
+        "large-v1",
+        "large-v2",
+        "large-v3",
+        "large-v3-turbo",
+        "turbo",
+    }
+    if cleaned == "turbo":
+        return "openai/whisper-large-v3-turbo"
+    if cleaned in known:
+        return f"openai/whisper-{cleaned}"
+    return "openai/whisper-small"
+
+
+def _load_backend():
+    global _engine, _backend, _loaded_model, _fallback_reason
+    if _engine is not None:
+        return _engine
+
+    has_cuda = torch.cuda.is_available()
+    device = "cuda" if has_cuda else "cpu"
+
+    # Primary backend: faster-whisper
+    try:
+        from faster_whisper import WhisperModel
+
+        candidates = [COMPUTE_TYPE] if has_cuda else ["int8", "float32"]
+        if has_cuda and "int8" not in candidates:
+            candidates.append("int8")
+
+        last_err: Optional[Exception] = None
+        for ctype in candidates:
+            try:
+                _engine = WhisperModel(REQUESTED_MODEL, device=device, compute_type=ctype)
+                _backend = "faster-whisper"
+                _loaded_model = REQUESTED_MODEL
+                _fallback_reason = None
+                return _engine
+            except Exception as err:
+                last_err = err
+                print(
+                    f"[colab-forge] faster-whisper init failed with compute_type={ctype}: {err}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        if last_err is not None:
+            raise last_err
+    except Exception as fw_err:
+        _fallback_reason = f"faster-whisper unavailable: {fw_err}"
+        print(
+            f"[colab-forge] {_fallback_reason}; falling back to transformers ASR pipeline",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    # Automatic fallback: pre-installed torch + transformers ASR pipeline
+    from transformers import pipeline as hf_pipeline
+
+    hf_model = _resolve_hf_whisper_model(REQUESTED_MODEL)
+    pipe_kwargs: dict[str, Any] = {
+        "task": "automatic-speech-recognition",
+        "model": hf_model,
+        "device": 0 if has_cuda else -1,
+    }
+    dtype = torch.float16 if has_cuda else torch.float32
+    try:
+        pipe_sig = inspect.signature(hf_pipeline).parameters
+        if "dtype" in pipe_sig:
+            pipe_kwargs["dtype"] = dtype
+        else:
+            pipe_kwargs["torch_dtype"] = dtype
+    except Exception:
+        pipe_kwargs["torch_dtype"] = dtype
+
+    try:
+        _engine = hf_pipeline(**pipe_kwargs)
+    except TypeError:
+        pipe_kwargs.pop("dtype", None)
+        pipe_kwargs.pop("torch_dtype", None)
+        _engine = hf_pipeline(**pipe_kwargs)
+
+    _backend = "transformers"
+    _loaded_model = hf_model
+    return _engine
+
+
+def _read_audio_waveform(file_path: str) -> tuple[Any, int, float]:
+    """Decode audio file to mono 16kHz float32 numpy array + sample rate + duration."""
+    import numpy as np
+
+    converted_path: Optional[str] = None
+    target_path = file_path
+    try:
+        try:
+            import soundfile as sf
+
+            data, sr = sf.read(target_path, dtype="float32", always_2d=False)
+        except Exception:
+            try:
+                import torchaudio
+
+                waveform, sr = torchaudio.load(target_path)
+                data = waveform.mean(dim=0).cpu().numpy().astype(np.float32)
+            except Exception:
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
+                    converted_path = tmp_wav.name
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        file_path,
+                        "-ar",
+                        "16000",
+                        "-ac",
+                        "1",
+                        converted_path,
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                import soundfile as sf
+
+                data, sr = sf.read(converted_path, dtype="float32", always_2d=False)
+
+        arr = np.asarray(data, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=1)
+        duration = round(float(len(arr)) / float(sr), 3) if sr > 0 else 0.0
+        return arr, int(sr), duration
+    finally:
+        if converted_path and os.path.exists(converted_path):
+            try:
+                os.unlink(converted_path)
+            except OSError:
+                pass
+
+
+def _transcribe_file(
+    file_path: str,
+    language: Optional[str] = None,
+    prompt: Optional[str] = None,
+) -> dict[str, Any]:
+    engine = _load_backend()
+
+    if _backend == "faster-whisper":
+        kwargs: dict[str, Any] = {}
+        if language:
+            kwargs["language"] = language
+        if prompt:
+            kwargs["initial_prompt"] = prompt
+        segments, info = engine.transcribe(file_path, **kwargs)
+        text = " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()).strip()
+        detected_lang = getattr(info, "language", None) or language or "en"
+        duration = round(float(getattr(info, "duration", 0.0) or 0.0), 3)
+        return {
+            "text": text,
+            "language": detected_lang,
+            "duration": duration,
+        }
+
+    # transformers ASR fallback
+    waveform, sr, duration = _read_audio_waveform(file_path)
+    generate_kwargs: dict[str, Any] = {}
+    if language:
+        generate_kwargs["language"] = language
+    call_kwargs: dict[str, Any] = {}
+    if generate_kwargs:
+        call_kwargs["generate_kwargs"] = generate_kwargs
+    if duration > 30.0:
+        call_kwargs["return_timestamps"] = True
+
+    try:
+        result = engine({"array": waveform, "sampling_rate": sr}, **call_kwargs)
+    except Exception:
+        result = engine(file_path, **call_kwargs)
+
+    text = str(result.get("text", "") if isinstance(result, dict) else result).strip()
+    return {
+        "text": text,
+        "language": language or "en",
+        "duration": duration,
+    }
+
+
+@app.on_event("startup")
+def _on_startup() -> None:
+    start_watchdog_thread()
+    _load_backend()
+
+
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "recipe": "whisper-stt",
+        "backend": _backend,
+        "model": _loaded_model,
+        "ready": _engine is not None,
+        "fallback_reason": _fallback_reason,
+    }
+
+
+@app.get("/v1/models")
+def list_models():
+    touch_activity()
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": _loaded_model,
+                "object": "model",
+                "owned_by": "colab-forge",
+            },
+            {
+                "id": "whisper-1",
+                "object": "model",
+                "owned_by": "colab-forge",
+            },
+        ],
+    }
+
+
+@app.post("/v1/audio/transcriptions")
+async def transcribe_audio(request: Request):
+    touch_activity()
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    audio_bytes: bytes = b""
+    filename = "audio.wav"
+    language: Optional[str] = None
+    prompt: Optional[str] = None
+    response_format = "json"
+
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+        except Exception as err:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {err}") from err
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object")
+        raw_b64 = body.get("audio_base64")
+        if not isinstance(raw_b64, str) or not raw_b64.strip():
+            raise HTTPException(status_code=400, detail="audio_base64 must be a non-empty string")
+        cleaned_b64 = raw_b64.strip()
+        if "," in cleaned_b64 and cleaned_b64.lower().startswith("data:"):
+            cleaned_b64 = cleaned_b64.split(",", 1)[1]
+        try:
+            audio_bytes = base64.b64decode(cleaned_b64, validate=False)
+        except Exception as err:
+            raise HTTPException(status_code=400, detail=f"Invalid base64 audio payload: {err}") from err
+        if isinstance(body.get("filename"), str) and body["filename"].strip():
+            filename = body["filename"].strip()
+        if isinstance(body.get("language"), str) and body["language"].strip():
+            language = body["language"].strip()
+        if isinstance(body.get("prompt"), str) and body["prompt"].strip():
+            prompt = body["prompt"].strip()
+        if isinstance(body.get("response_format"), str) and body["response_format"].strip():
+            response_format = body["response_format"].strip().lower()
+    else:
+        try:
+            form = await request.form()
+        except Exception as err:
+            raise HTTPException(status_code=400, detail=f"Invalid multipart form data: {err}") from err
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(status_code=400, detail="Multipart field 'file' is required")
+        audio_bytes = await upload.read()
+        if getattr(upload, "filename", None):
+            filename = str(upload.filename)
+        raw_lang = form.get("language")
+        if isinstance(raw_lang, str) and raw_lang.strip():
+            language = raw_lang.strip()
+        raw_prompt = form.get("prompt")
+        if isinstance(raw_prompt, str) and raw_prompt.strip():
+            prompt = raw_prompt.strip()
+        raw_fmt = form.get("response_format")
+        if isinstance(raw_fmt, str) and raw_fmt.strip():
+            response_format = raw_fmt.strip().lower()
+
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Audio payload must not be empty")
+
+    _, ext = os.path.splitext(filename)
+    suffix = ext if ext and len(ext) <= 10 else ".wav"
+
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp_file:
+            tmp_file.write(audio_bytes)
+            tmp_path = tmp_file.name
+
+        result = _transcribe_file(tmp_path, language=language, prompt=prompt)
+    except HTTPException:
+        raise
+    except Exception as err:
+        raise HTTPException(status_code=500, detail=f"Transcription failed: {err}") from err
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    touch_activity()
+    if response_format == "text":
+        return PlainTextResponse(content=result["text"])
+    return result
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=REMOTE_PORT, log_level="info")
+`;
+}
+
+export const whisperSttRecipe = defineRecipe({
+  spec: {
+    id: "whisper-stt",
+    name: "Speech-to-Text (Whisper STT)",
+    description:
+      "Serves an OpenAI-compatible /v1/audio/transcriptions FastAPI worker using faster-whisper with automatic fallback to transformers Whisper ASR on T4/L4 GPUs.",
+    kind: "service",
+    capability: "stt",
+    gpuPreferences: ["T4", "L4"],
+    minVramGb: 4,
+    packages: ["faster-whisper", "python-multipart", "hf_transfer"],
+    remotePort: DEFAULT_REMOTE_PORT,
+    healthPath: "/health",
+    defaultIdleTimeoutSec: 600,
+    estColdStartSec: 40,
+    endpoints: ["/v1/audio/transcriptions", "/v1/models"],
+    paramsSchema: WhisperSttParamsSchema,
+  },
+
+  buildBootstrapScript(params, ctx): string {
+    assertSafeRemotePort(ctx.remotePort);
+    const env: Record<string, string> = { ...(ctx.env ?? {}) };
+    if (params.hfToken) {
+      env.HF_TOKEN = params.hfToken;
+      env.HUGGING_FACE_HUB_TOKEN = params.hfToken;
+    }
+
+    const requiredSnippet = buildUvInstallMissingSnippet([
+      { spec: "python-multipart", importName: "multipart" },
+      { spec: "hf_transfer", importName: "hf_transfer" },
+      { spec: "soundfile", importName: "soundfile" },
+      { spec: "fastapi", importName: "fastapi" },
+      { spec: "uvicorn", importName: "uvicorn" },
+    ]);
+
+    return [
+      buildColabPreamble(env),
+      "if ! command -v ffmpeg >/dev/null 2>&1; then",
+      "  apt-get update -qq && apt-get install -y -qq ffmpeg || true",
+      "fi",
+      requiredSnippet,
+      "if ! python3 -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(\"faster_whisper\") else 1)' 2>/dev/null; then",
+      "  uv pip install --system --quiet 'faster-whisper' || echo '[colab-forge] WARNING: faster-whisper install failed; will fall back to transformers ASR pipeline' >&2",
+      "fi",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  },
+
+  buildRunScript(params, ctx): string {
+    const port = assertSafeRemotePort(ctx.remotePort);
+
+    const env: Record<string, string> = {
+      ...(ctx.env ?? {}),
+      PYTHONUNBUFFERED: "1",
+    };
+    if (params.hfToken) {
+      env.HF_TOKEN = params.hfToken;
+      env.HUGGING_FACE_HUB_TOKEN = params.hfToken;
+    }
+
+    const workerPy = buildWhisperWorkerPython(params, port, ctx.idleTimeoutSec);
+
+    return [
+      buildColabPreamble(env),
+      'pkill -f "/tmp/colab_forge_whisper_worker.py" 2>/dev/null || true',
+      "cat <<'__COLAB_FORGE_WHISPER_EOF__' > /tmp/colab_forge_whisper_worker.py",
+      workerPy,
+      "__COLAB_FORGE_WHISPER_EOF__",
+      `nohup python3 -u /tmp/colab_forge_whisper_worker.py > ${REMOTE_WORKER_LOG_FILE} 2>&1 < /dev/null &`,
+      `echo "colab-forge whisper-stt worker started (pid=$!, bind=127.0.0.1:${port})"`,
+    ].join("\n");
+  },
+});

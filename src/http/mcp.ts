@@ -11,6 +11,7 @@ import {
   chatCompletionViaOrchestrator,
   generateImageViaOrchestrator,
   generateSpeechViaOrchestrator,
+  transcribeAudioViaOrchestrator,
 } from "./openai-proxy.js";
 
 export const MCP_BODY_LIMIT_BYTES = 4 * 1024 * 1024;
@@ -44,6 +45,14 @@ function errResult(err: unknown) {
   let code = "TOOL_ERROR";
   if (err instanceof CostGuardError) code = err.code;
   else if (err instanceof ProviderError) code = err.code;
+  else if (
+    err &&
+    typeof err === "object" &&
+    "code" in err &&
+    typeof (err as { code?: unknown }).code === "string"
+  ) {
+    code = (err as { code: string }).code;
+  }
   return {
     isError: true,
     content: [
@@ -332,6 +341,63 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
           url: result.url,
           contentType: result.contentType,
           bytes: result.audioBuffer.byteLength,
+        };
+      }),
+  );
+
+  server.registerTool(
+    "transcribe_audio",
+    {
+      description:
+        "Transcribe speech audio using the whisper-stt recipe (lazy-boots a Colab T4/L4 GPU if needed), archives the transcript JSON locally under outputs/transcripts/, and returns transcript text, local archive path, and session metadata.",
+      inputSchema: z.object({
+        audioPath: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Local path to an audio file (.wav, .mp3, .m4a, .ogg, .flac)."),
+        audioBase64: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Base64-encoded audio bytes (alternative to audioPath)."),
+        filename: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional filename hint (e.g. recording.wav) when using audioBase64."),
+        language: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional ISO-639-1 language code (e.g. en, es, fr)."),
+        prompt: z.string().optional().describe("Optional initial prompt or vocabulary hint."),
+        model: z.string().optional().describe("Optional Whisper model override."),
+        gpuPreferences: z.array(GpuTierSchema).optional(),
+      }),
+    },
+    async (args) =>
+      runTool(async () => {
+        if (!args.audioPath && !args.audioBase64) {
+          throw new Error("Missing required parameter: provide either audioPath or audioBase64.");
+        }
+        const result = await transcribeAudioViaOrchestrator(orchestrator, {
+          filePath: args.audioPath,
+          audio_base64: args.audioBase64,
+          filename: args.filename,
+          language: args.language,
+          prompt: args.prompt,
+          model: args.model,
+          gpuPreferences: args.gpuPreferences,
+        });
+        return {
+          sessionName: result.session.name,
+          gpu: result.session.gpu,
+          text: result.payload.text,
+          ...(result.payload.language !== undefined ? { language: result.payload.language } : {}),
+          ...(result.payload.duration !== undefined ? { duration: result.payload.duration } : {}),
+          localPath: result.localPath,
+          url: result.url,
         };
       }),
   );

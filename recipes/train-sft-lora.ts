@@ -1,10 +1,16 @@
 // recipes/train-sft-lora.ts
 //
 // Built-in job recipe for QLoRA / LoRA supervised fine-tuning of Hugging Face
-// causal language models with TRL SFTTrainer + PEFT.
+// causal language models with TRL SFTTrainer + PEFT, pre-flight JSONL validation,
+// and Python 3.13 / PyTorch 2.14 / CUDA 13.0 / transformers 5.x resilience.
 
+import { existsSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import {
   type JobMetricPoint,
+  PreflightValidationError,
   type RecipeBuildContext,
   type RecipeUploadSpec,
   defineRecipe,
@@ -29,21 +35,156 @@ export const TrainSftLoraParamsSchema = z.object({
   use4bit: z.boolean().default(true),
   maxSeqLen: z.number().int().positive().default(1024),
   hfToken: z.string().min(1).optional(),
-  pushToHub: z.string().min(1).optional(),
+  resumeFromCheckpoint: z.union([z.boolean(), z.string().min(1)]).optional(),
+  pushToHub: z.union([z.boolean(), z.string().min(1)]).default(false),
+  hubModelId: z.string().min(1).optional(),
 });
 
 export type TrainSftLoraParams = z.infer<typeof TrainSftLoraParamsSchema>;
 
+export type JsonlDatasetFormat = "text" | "messages" | "instruction" | "mixed";
+
+export interface JsonlValidationResult {
+  lineCount: number;
+  format: JsonlDatasetFormat;
+}
+
 const LOCAL_DATASET_EXT_RE = /\.(jsonl|json|csv)$/i;
+
+export function expandHomePath(filePath: string): string {
+  const trimmed = filePath.trim();
+  if (trimmed === "~") {
+    return os.homedir();
+  }
+  if (trimmed.startsWith("~/")) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
 
 export function isLocalDatasetPath(dataset: string): boolean {
   const trimmed = dataset.trim();
-  return (
+  if (
     trimmed.startsWith(".") ||
     trimmed.startsWith("/") ||
-    trimmed.startsWith("~/") ||
+    trimmed.startsWith("~") ||
     LOCAL_DATASET_EXT_RE.test(trimmed)
-  );
+  ) {
+    return true;
+  }
+  return existsSync(expandHomePath(trimmed));
+}
+
+function classifyJsonlRecord(
+  record: Record<string, unknown>,
+): "text" | "messages" | "instruction" | null {
+  if (typeof record.text === "string" && record.text.trim().length > 0) {
+    return "text";
+  }
+
+  if (Array.isArray(record.messages) && record.messages.length > 0) {
+    const validMessages = record.messages.every((entry) => {
+      if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+        return false;
+      }
+      const msg = entry as Record<string, unknown>;
+      return (
+        typeof msg.role === "string" &&
+        msg.role.trim().length > 0 &&
+        typeof msg.content === "string"
+      );
+    });
+    if (validMessages) {
+      return "messages";
+    }
+  }
+
+  if (typeof record.instruction === "string" && typeof record.output === "string") {
+    return "instruction";
+  }
+
+  return null;
+}
+
+/**
+ * Validates a local JSONL dataset file before provisioning any GPU.
+ * Throws PreflightValidationError (HTTP 400 / PREFLIGHT_FAILED) on any issue.
+ */
+export async function validateJsonlDataset(filePath: string): Promise<JsonlValidationResult> {
+  const resolved = expandHomePath(filePath);
+
+  let fileStat: Awaited<ReturnType<typeof stat>>;
+  try {
+    fileStat = await stat(resolved);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      throw new PreflightValidationError(`Dataset file not found: "${filePath}"`);
+    }
+    throw new PreflightValidationError(
+      `Cannot access dataset file "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (!fileStat.isFile()) {
+    throw new PreflightValidationError(`Dataset path is not a file: "${filePath}"`);
+  }
+
+  let content: string;
+  try {
+    content = await readFile(resolved, "utf8");
+  } catch (err) {
+    throw new PreflightValidationError(
+      `Cannot read dataset file "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const lines = content.split(/\r?\n/);
+  let lineCount = 0;
+  const formats = new Set<"text" | "messages" | "instruction">();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i] ?? "";
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      continue;
+    }
+
+    const lineNum = i + 1;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      throw new PreflightValidationError(
+        `Invalid JSON on line ${lineNum} of "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new PreflightValidationError(
+        `Invalid dataset entry on line ${lineNum} of "${filePath}": expected a JSON object.`,
+      );
+    }
+
+    const kind = classifyJsonlRecord(parsed as Record<string, unknown>);
+    if (!kind) {
+      throw new PreflightValidationError(
+        `Invalid dataset fields on line ${lineNum} of "${filePath}": expected a non-empty "text" string, a non-empty "messages" array of {role, content}, or "instruction" and "output" strings.`,
+      );
+    }
+
+    formats.add(kind);
+    lineCount += 1;
+  }
+
+  if (lineCount === 0) {
+    throw new PreflightValidationError(`Dataset file is empty: "${filePath}"`);
+  }
+
+  const format: JsonlDatasetFormat =
+    formats.size === 1 ? ([...formats][0] as "text" | "messages" | "instruction") : "mixed";
+
+  return { lineCount, format };
 }
 
 function asFiniteNumber(value: unknown): number | undefined {
@@ -95,10 +236,27 @@ export function parseSftLoraProgressLine(
   return result;
 }
 
+function resolvePushToHubConfig(params: TrainSftLoraParams): {
+  pushToHub: boolean;
+  hubModelId: string | null;
+} {
+  if (typeof params.pushToHub === "string") {
+    return {
+      pushToHub: true,
+      hubModelId: params.hubModelId ?? params.pushToHub,
+    };
+  }
+  return {
+    pushToHub: Boolean(params.pushToHub),
+    hubModelId: params.hubModelId ?? null,
+  };
+}
+
 function buildSftPythonScript(params: TrainSftLoraParams, ctx: RecipeBuildContext): string {
   const localDataset = isLocalDatasetPath(params.dataset);
   const remoteDatasetPath = `${ctx.remoteWorkDir.replace(/\/+$/, "")}/dataset.jsonl`;
   const datasetFormat = params.dataset.toLowerCase().endsWith(".csv") ? "csv" : "json";
+  const hubCfg = resolvePushToHubConfig(params);
 
   const config = {
     model: params.model,
@@ -114,30 +272,44 @@ function buildSftPythonScript(params: TrainSftLoraParams, ctx: RecipeBuildContex
     lora_alpha: params.loraAlpha,
     use_4bit: params.use4bit,
     max_seq_len: params.maxSeqLen,
-    push_to_hub: params.pushToHub ?? null,
+    resume_from_checkpoint: params.resumeFromCheckpoint ?? null,
+    push_to_hub: hubCfg.pushToHub,
+    hub_model_id: hubCfg.hubModelId,
     output_dir: ctx.remoteOutputDir,
     work_dir: ctx.remoteWorkDir,
   };
 
-  return `import inspect
+  return `import glob
+import inspect
 import json
 import os
+import sys
 import time
 import torch
 from datasets import load_dataset
 from peft import LoraConfig
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, TrainerCallback
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    TrainerCallback,
+    TrainingArguments,
+)
 from trl import SFTConfig, SFTTrainer
 
 CFG = json.loads(${JSON.stringify(JSON.stringify(config))})
 
 os.makedirs(CFG["output_dir"], exist_ok=True)
 os.makedirs(CFG["work_dir"], exist_ok=True)
+adapter_dir = os.path.join(CFG["output_dir"], "adapter")
+os.makedirs(adapter_dir, exist_ok=True)
+checkpoints_dir = os.path.join(CFG["work_dir"], "checkpoints")
+os.makedirs(checkpoints_dir, exist_ok=True)
 
 started_at = time.time()
 has_cuda = torch.cuda.is_available()
 use_bf16 = has_cuda and torch.cuda.is_bf16_supported()
 compute_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if has_cuda else torch.float32)
+hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
 
 print(
     json.dumps({
@@ -146,29 +318,91 @@ print(
         "dataset": CFG["dataset"],
         "cuda": has_cuda,
         "device": torch.cuda.get_device_name(0) if has_cuda else "cpu",
+        "dtype": str(compute_dtype),
+        "requested_4bit": CFG["use_4bit"],
     }),
     flush=True,
 )
 
-tokenizer = AutoTokenizer.from_pretrained(CFG["model"], trust_remote_code=True)
+
+def _get_param_names(callable_obj) -> set[str]:
+    try:
+        return set(inspect.signature(callable_obj).parameters.keys())
+    except (TypeError, ValueError):
+        return set()
+
+
+def _supports_var_keyword(callable_obj) -> bool:
+    try:
+        return any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in inspect.signature(callable_obj).parameters.values()
+        )
+    except (TypeError, ValueError):
+        return True
+
+
+def _apply_dtype_kwarg(target_kwargs: dict, callable_obj, dtype_val) -> None:
+    params = _get_param_names(callable_obj)
+    if "dtype" in params:
+        target_kwargs["dtype"] = dtype_val
+    else:
+        target_kwargs["torch_dtype"] = dtype_val
+
+
+tok_kwargs = {"trust_remote_code": True}
+if hf_token:
+    tok_kwargs["token"] = hf_token
+tokenizer = AutoTokenizer.from_pretrained(CFG["model"], **tok_kwargs)
 if tokenizer.pad_token is None:
     tokenizer.pad_token = tokenizer.eos_token
 
-model_kwargs = {
+base_model_kwargs = {
     "trust_remote_code": True,
     "device_map": "auto" if has_cuda else None,
 }
-if CFG["use_4bit"] and has_cuda:
-    model_kwargs["quantization_config"] = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=compute_dtype,
-    )
-else:
-    model_kwargs["torch_dtype"] = compute_dtype
+if hf_token:
+    base_model_kwargs["token"] = hf_token
 
-model = AutoModelForCausalLM.from_pretrained(CFG["model"], **model_kwargs)
+active_4bit = False
+fallback_reason = None
+model = None
+
+if CFG["use_4bit"] and has_cuda:
+    try:
+        import bitsandbytes  # noqa: F401
+        from transformers import BitsAndBytesConfig
+
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+        quant_kwargs = dict(base_model_kwargs)
+        quant_kwargs["quantization_config"] = bnb_config
+        model = AutoModelForCausalLM.from_pretrained(CFG["model"], **quant_kwargs)
+        active_4bit = True
+    except Exception as bnb_err:
+        fallback_reason = f"4-bit QLoRA unavailable ({bnb_err}); falling back to {compute_dtype} LoRA"
+        print(
+            json.dumps({"event": "warning", "message": fallback_reason}),
+            flush=True,
+        )
+        print(f"[colab-forge] WARNING: {fallback_reason}", file=sys.stderr, flush=True)
+        if has_cuda:
+            torch.cuda.empty_cache()
+
+if model is None:
+    dense_kwargs = dict(base_model_kwargs)
+    _apply_dtype_kwarg(dense_kwargs, AutoModelForCausalLM.from_pretrained, compute_dtype)
+    try:
+        model = AutoModelForCausalLM.from_pretrained(CFG["model"], **dense_kwargs)
+    except TypeError:
+        dense_kwargs.pop("dtype", None)
+        dense_kwargs["torch_dtype"] = compute_dtype
+        model = AutoModelForCausalLM.from_pretrained(CFG["model"], **dense_kwargs)
+
 model.config.use_cache = False
 
 if CFG["is_local_dataset"]:
@@ -176,20 +410,30 @@ if CFG["is_local_dataset"]:
 else:
     dataset = load_dataset(CFG["dataset"], split="train")
 
-def _normalize_example(example):
+
+def _format_record_to_text(example: dict) -> str:
     if "messages" in example and isinstance(example["messages"], list):
-        return {"text": tokenizer.apply_chat_template(example["messages"], tokenize=False)}
+        if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+            return tokenizer.apply_chat_template(example["messages"], tokenize=False)
+        return "\\n".join(
+            f"{m.get('role', 'user')}: {m.get('content', '')}" for m in example["messages"]
+        )
     if "text" in example and isinstance(example["text"], str):
-        return {"text": example["text"]}
+        return example["text"]
     if "instruction" in example and "output" in example:
         inp = example.get("input", "")
         prompt = f"{example['instruction']}\\n{inp}".strip()
-        return {"text": f"### Instruction:\\n{prompt}\\n\\n### Response:\\n{example['output']}"}
+        return f"### Instruction:\\n{prompt}\\n\\n### Response:\\n{example['output']}"
     if "prompt" in example and "completion" in example:
-        return {"text": f"{example['prompt']}{example['completion']}"}
-    return {"text": json.dumps(example, ensure_ascii=False)}
+        return f"{example['prompt']}{example['completion']}"
+    return json.dumps(example, ensure_ascii=False)
 
-if "text" not in dataset.column_names and "messages" not in dataset.column_names:
+
+def _normalize_example(example):
+    return {"text": _format_record_to_text(example)}
+
+
+if "text" not in dataset.column_names:
     dataset = dataset.map(_normalize_example, remove_columns=dataset.column_names)
 
 lora_config = LoraConfig(
@@ -201,34 +445,53 @@ lora_config = LoraConfig(
     target_modules="all-linear",
 )
 
-sft_sig = inspect.signature(SFTConfig.__init__).parameters
+sft_sig = _get_param_names(SFTConfig.__init__) | _get_param_names(TrainingArguments.__init__)
+sft_accepts_var_kw = _supports_var_keyword(SFTConfig.__init__) and _supports_var_keyword(
+    TrainingArguments.__init__
+)
+
+should_save_checkpoints = CFG["resume_from_checkpoint"] is not None
 sft_kwargs = {
-    "output_dir": os.path.join(CFG["work_dir"], "checkpoints"),
+    "output_dir": checkpoints_dir,
     "per_device_train_batch_size": CFG["batch_size"],
     "gradient_accumulation_steps": CFG["grad_accum"],
     "learning_rate": CFG["learning_rate"],
     "logging_steps": 1,
-    "save_strategy": "no",
+    "save_strategy": "steps" if should_save_checkpoints else "no",
     "bf16": use_bf16,
     "fp16": has_cuda and not use_bf16,
     "report_to": [],
-    "optim": "paged_adamw_8bit" if (CFG["use_4bit"] and has_cuda) else "adamw_torch",
+    "optim": "paged_adamw_8bit" if active_4bit else "adamw_torch",
 }
+if should_save_checkpoints:
+    sft_kwargs["save_steps"] = max(10, int(CFG["max_steps"]) // 2)
+
 if CFG["epochs"] is not None:
     sft_kwargs["num_train_epochs"] = CFG["epochs"]
 else:
     sft_kwargs["max_steps"] = CFG["max_steps"]
 
+if "eval_strategy" in sft_sig:
+    sft_kwargs["eval_strategy"] = "no"
+elif "evaluation_strategy" in sft_sig:
+    sft_kwargs["evaluation_strategy"] = "no"
+
 if "max_length" in sft_sig:
     sft_kwargs["max_length"] = CFG["max_seq_len"]
 elif "max_seq_length" in sft_sig:
     sft_kwargs["max_seq_length"] = CFG["max_seq_len"]
-if "dataset_text_field" in sft_sig and "text" in dataset.column_names:
+
+dataset_text_field_on_config = "dataset_text_field" in sft_sig
+if dataset_text_field_on_config and "text" in dataset.column_names:
     sft_kwargs["dataset_text_field"] = "text"
+
+if not sft_accepts_var_kw:
+    sft_kwargs = {k: v for k, v in sft_kwargs.items() if k in sft_sig}
 
 training_args = SFTConfig(**sft_kwargs)
 
 step_history = []
+
 
 class JsonProgressCallback(TrainerCallback):
     def on_log(self, args, state, control, logs=None, **kwargs):
@@ -250,7 +513,8 @@ class JsonProgressCallback(TrainerCallback):
         step_history.append(payload)
         print(json.dumps(payload), flush=True)
 
-trainer_sig = inspect.signature(SFTTrainer.__init__).parameters
+
+trainer_sig = _get_param_names(SFTTrainer.__init__)
 trainer_kwargs = {
     "model": model,
     "args": training_args,
@@ -258,23 +522,54 @@ trainer_kwargs = {
     "peft_config": lora_config,
     "callbacks": [JsonProgressCallback()],
 }
+
 if "processing_class" in trainer_sig:
     trainer_kwargs["processing_class"] = tokenizer
-else:
+elif "tokenizer" in trainer_sig:
     trainer_kwargs["tokenizer"] = tokenizer
 
-trainer = SFTTrainer(**trainer_kwargs)
-train_result = trainer.train()
+if not dataset_text_field_on_config:
+    if "dataset_text_field" in trainer_sig:
+        trainer_kwargs["dataset_text_field"] = "text"
+    elif "formatting_func" in trainer_sig:
+        trainer_kwargs["formatting_func"] = lambda ex: ex["text"]
 
-trainer.model.save_pretrained(CFG["output_dir"])
-tokenizer.save_pretrained(CFG["output_dir"])
+if "max_seq_length" in trainer_sig and "max_length" not in sft_sig and "max_seq_length" not in sft_sig:
+    trainer_kwargs["max_seq_length"] = CFG["max_seq_len"]
+
+trainer = SFTTrainer(**trainer_kwargs)
+
+resume_arg = CFG["resume_from_checkpoint"]
+if resume_arg is True:
+    existing_ckpts = sorted(glob.glob(os.path.join(checkpoints_dir, "checkpoint-*")))
+    if existing_ckpts:
+        train_result = trainer.train(resume_from_checkpoint=True)
+    else:
+        print(
+            json.dumps({
+                "event": "info",
+                "message": "resume_from_checkpoint=True requested but no local checkpoint found; starting fresh",
+            }),
+            flush=True,
+        )
+        train_result = trainer.train()
+elif isinstance(resume_arg, str) and resume_arg.strip():
+    train_result = trainer.train(resume_from_checkpoint=resume_arg.strip())
+else:
+    train_result = trainer.train()
+
+trainer.model.save_pretrained(adapter_dir)
+tokenizer.save_pretrained(adapter_dir)
 
 metrics = {
     "model": CFG["model"],
     "dataset": CFG["dataset"],
     "lora_r": CFG["lora_r"],
     "lora_alpha": CFG["lora_alpha"],
-    "use_4bit": CFG["use_4bit"],
+    "use_4bit_requested": CFG["use_4bit"],
+    "use_4bit_active": active_4bit,
+    "fallback_reason": fallback_reason,
+    "adapter_dir": adapter_dir,
     "elapsed_sec": round(time.time() - started_at, 2),
     "train_metrics": dict(train_result.metrics) if hasattr(train_result, "metrics") else {},
     "history": step_history,
@@ -283,10 +578,20 @@ with open(os.path.join(CFG["output_dir"], "metrics.json"), "w", encoding="utf-8"
     json.dump(metrics, fh, indent=2)
 
 if CFG["push_to_hub"]:
-    trainer.model.push_to_hub(CFG["push_to_hub"])
-    tokenizer.push_to_hub(CFG["push_to_hub"])
+    target_repo = CFG["hub_model_id"] or f"{CFG['model'].split('/')[-1]}-lora"
+    push_kwargs = {"token": hf_token} if hf_token else {}
+    trainer.model.push_to_hub(target_repo, **push_kwargs)
+    tokenizer.push_to_hub(target_repo, **push_kwargs)
+    print(json.dumps({"event": "pushed_to_hub", "repo_id": target_repo}), flush=True)
 
-print(json.dumps({"event": "completed", "output_dir": CFG["output_dir"]}), flush=True)
+print(
+    json.dumps({
+        "event": "completed",
+        "output_dir": CFG["output_dir"],
+        "adapter_dir": adapter_dir,
+    }),
+    flush=True,
+)
 `;
 }
 
@@ -295,7 +600,7 @@ export const trainSftLoraRecipe = defineRecipe({
     id: "train-sft-lora",
     name: "SFT LoRA / QLoRA Fine-Tuning",
     description:
-      "Fine-tunes a Hugging Face causal LLM with TRL SFTTrainer and PEFT LoRA/QLoRA, streaming live JSON loss metrics and downloading the trained adapter.",
+      "Fine-tunes a Hugging Face causal LLM with TRL SFTTrainer and PEFT LoRA/QLoRA, pre-flight dataset validation, streaming live JSON loss metrics, and downloading the trained adapter.",
     kind: "job",
     capability: "training",
     gpuPreferences: ["L4", "A100", "G4", "T4"],
@@ -307,14 +612,49 @@ export const trainSftLoraRecipe = defineRecipe({
   },
   remoteOutputDir: "/content/output",
 
+  async preflight(params): Promise<void> {
+    if (!isLocalDatasetPath(params.dataset)) {
+      return;
+    }
+
+    if (params.dataset.trim().toLowerCase().endsWith(".csv")) {
+      const resolved = expandHomePath(params.dataset);
+      let fileStat: Awaited<ReturnType<typeof stat>>;
+      try {
+        fileStat = await stat(resolved);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") {
+          throw new PreflightValidationError(`Dataset file not found: "${params.dataset}"`);
+        }
+        throw new PreflightValidationError(
+          `Cannot access dataset file "${params.dataset}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!fileStat.isFile()) {
+        throw new PreflightValidationError(`Dataset path is not a file: "${params.dataset}"`);
+      }
+      const text = await readFile(resolved, "utf8");
+      if (!text.trim()) {
+        throw new PreflightValidationError(`Dataset file is empty: "${params.dataset}"`);
+      }
+      return;
+    }
+
+    await validateJsonlDataset(params.dataset);
+  },
+
   getUploadSpecs(params, ctx): RecipeUploadSpec[] {
     if (!isLocalDatasetPath(params.dataset)) {
       return [];
     }
     const remoteDatasetPath = `${ctx.remoteWorkDir.replace(/\/+$/, "")}/dataset.jsonl`;
+    const localPath = params.dataset.trim().startsWith("~")
+      ? expandHomePath(params.dataset)
+      : params.dataset;
     return [
       {
-        localPath: params.dataset,
+        localPath,
         remotePath: remoteDatasetPath,
       },
     ];
@@ -327,16 +667,18 @@ export const trainSftLoraRecipe = defineRecipe({
       env.HUGGING_FACE_HUB_TOKEN = params.hfToken;
     }
 
-    const installSnippet = buildUvInstallMissingSnippet([
+    const coreInstallSnippet = buildUvInstallMissingSnippet([
       { spec: "trl", importName: "trl" },
-      { spec: "bitsandbytes", importName: "bitsandbytes" },
       { spec: "hf_transfer", importName: "hf_transfer" },
     ]);
 
     return [
       buildColabPreamble(env),
       `mkdir -p ${shellQuote(ctx.remoteWorkDir)} ${shellQuote(ctx.remoteOutputDir)}`,
-      installSnippet,
+      coreInstallSnippet,
+      "if ! python3 -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(\"bitsandbytes\") else 1)' 2>/dev/null; then",
+      "  uv pip install --system --quiet 'bitsandbytes' || echo '[colab-forge] WARNING: bitsandbytes install failed; will fall back to bf16/fp16 LoRA' >&2",
+      "fi",
     ]
       .filter(Boolean)
       .join("\n");

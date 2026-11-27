@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { DaemonStatus, SessionRecord } from "../api";
+import { ColdStartProgress, isSessionWaking } from "./ColdStartProgress";
 
 export type StudioTab = "training" | "genai" | "connect";
 
@@ -54,8 +55,9 @@ export function TopBar({
   const activeSessions = (status?.sessions ?? []).filter(
     (s) => s.status !== "stopped" && s.status !== "error",
   );
-  const balanceCu = status?.usage.balanceCu ?? 0;
-  const burnRate = status?.usage.burnRateCuHr ?? 0;
+  const wakingSessions = activeSessions.filter((s) => isSessionWaking(s));
+  const balanceCu = status?.usage?.balanceCu ?? 0;
+  const burnRate = status?.usage?.burnRateCuHr ?? 0;
 
   return (
     <header className="topbar">
@@ -132,7 +134,7 @@ export function TopBar({
                 <div className="gpu-pill" key={session.name}>
                   <span className="gpu-badge">{session.gpu}</span>
                   <span>{session.recipeId}</span>
-                  <span className="badge">{session.status}</span>
+                  <span className="badge">{session.stage ?? session.status}</span>
                   <span className="gpu-countdown" title="Auto-stop countdown">
                     {formatCountdown(session, nowMs)}
                   </span>
@@ -174,6 +176,15 @@ export function TopBar({
             })
           )}
         </div>
+
+        {wakingSessions.map((session) => (
+          <ColdStartProgress
+            key={`wake-${session.name}`}
+            recipeId={session.recipeId}
+            session={session}
+            compact
+          />
+        ))}
       </div>
 
       <nav className="nav-bar" aria-label="Studio navigation">

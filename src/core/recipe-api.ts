@@ -70,8 +70,19 @@ export interface RecipeUploadSpec {
   remotePath: string;
 }
 
+export class PreflightValidationError extends Error {
+  readonly statusCode = 400;
+  readonly code = "PREFLIGHT_FAILED";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "PreflightValidationError";
+  }
+}
+
 export interface RecipePlugin<TParams extends z.ZodTypeAny = z.ZodTypeAny> {
   spec: RecipeSpec<TParams>;
+  preflight?(params: z.infer<TParams>): Promise<void> | void;
   buildBootstrapScript(params: z.infer<TParams>, ctx: RecipeBuildContext): string;
   buildRunScript(params: z.infer<TParams>, ctx: RecipeBuildContext): string;
   parseProgressLine?(line: string): (Partial<JobMetricPoint> & Record<string, unknown>) | null;

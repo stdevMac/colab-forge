@@ -242,6 +242,8 @@ export class Orchestrator {
   ): Promise<JobRecord> {
     const recipe = this.registry.require(recipeId);
     const validatedParams = recipe.spec.paramsSchema.parse(params) as Record<string, unknown>;
+    await recipe.preflight?.(validatedParams);
+
     const gpuPreferences =
       opts.gpuPreferences && opts.gpuPreferences.length > 0
         ? opts.gpuPreferences
@@ -554,6 +556,8 @@ export class Orchestrator {
       string,
       unknown
     >;
+    await recipe.preflight?.(validatedParams);
+
     const gpuPreferences =
       opts.gpuPreferences && opts.gpuPreferences.length > 0
         ? opts.gpuPreferences

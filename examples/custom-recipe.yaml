@@ -1,0 +1,111 @@
+# Custom Colab Forge Recipe Template
+#
+# Copy this file to `~/.config/colab-forge/recipes/my-recipe.yaml` to register
+# a custom GPU service or batch training job with zero TypeScript required.
+#
+# Supported template variables inside `bootstrapScript` and `runScript`:
+#   {{sessionName}}     - Unique Colab session name
+#   {{jobId}}           - Job ID (for kind: job)
+#   {{gpu}}             - Allocated GPU tier (CPU, T4, L4, A100, G4, H100)
+#   {{vramGb}}          - Detected GPU VRAM in GB
+#   {{remotePort}}      - Loopback port on Colab VM (8090+, never 8080)
+#   {{idleTimeoutSec}}  - Configured idle auto-stop timeout in seconds
+#   {{remoteWorkDir}}   - Remote working directory (/content/colab-forge/...)
+#   {{remoteOutputDir}} - Remote artifact directory downloaded after job finishes
+#   {{params.<name>}}   - Validated parameter value from the `params` section
+
+id: custom-embeddings
+name: Custom Text Embeddings Service
+description: >
+  Example custom YAML service recipe that serves sentence-transformers embeddings
+  over an OpenAI-compatible POST /v1/embeddings endpoint bound to 127.0.0.1.
+
+# "service" for persistent HTTP servers with idle auto-stop, or "job" for batch runs
+kind: service
+
+# One of: training | image | tts | stt | llm | custom
+capability: custom
+
+# Ordered GPU fallback chain (cheapest viable tier first)
+gpuPreferences:
+  - T4
+  - L4
+
+minVramGb: 4
+
+# Missing packages are automatically installed with `uv pip install --system --quiet`
+packages:
+  - sentence-transformers
+  - fastapi
+  - uvicorn
+
+# MUST be 8090+ (port 8080 is reserved by Google Colab's internal proxy)
+remotePort: 8095
+healthPath: /health
+defaultIdleTimeoutSec: 600
+estColdStartSec: 40
+
+endpoints:
+  - /v1/embeddings
+  - /health
+
+# Optional environment variables injected into both bootstrap and run scripts
+env:
+  PYTHONUNBUFFERED: "1"
+
+# Typed parameters exposed to CLI, HTTP API, MCP tools, and Web Studio
+params:
+  model:
+    type: string
+    default: BAAI/bge-small-en-v1.5
+    description: Hugging Face sentence-transformers model ID
+  normalize:
+    type: boolean
+    default: true
+    description: L2-normalize returned embedding vectors
+
+# Optional extra shell commands run once after package installation
+bootstrapScript: |
+  echo "Bootstrapping {{params.model}} on {{gpu}} ({{vramGb}} GB VRAM)"
+
+# Required shell script executed to launch the worker (backgrounded for services)
+runScript: |
+  pkill -f "/tmp/colab_forge_custom_embed.py" 2>/dev/null || true
+  cat <<'__EMBED_EOF__' > /tmp/colab_forge_custom_embed.py
+  import uvicorn
+  from fastapi import FastAPI
+  from pydantic import BaseModel
+  from sentence_transformers import SentenceTransformer
+
+  MODEL_ID = "{{params.model}}"
+  NORMALIZE = "{{params.normalize}}".lower() == "true"
+
+  app = FastAPI(title="colab-forge custom-embeddings")
+  model = SentenceTransformer(MODEL_ID)
+
+  class EmbedRequest(BaseModel):
+      input: str | list[str]
+      model: str | None = None
+
+  @app.get("/health")
+  def health():
+      return {"status": "ok", "recipe": "custom-embeddings", "model": MODEL_ID}
+
+  @app.post("/v1/embeddings")
+  def create_embeddings(req: EmbedRequest):
+      texts = [req.input] if isinstance(req.input, str) else req.input
+      vectors = model.encode(texts, normalize_embeddings=NORMALIZE).tolist()
+      return {
+          "object": "list",
+          "model": MODEL_ID,
+          "data": [
+              {"object": "embedding", "index": i, "embedding": vec}
+              for i, vec in enumerate(vectors)
+          ],
+      }
+
+  if __name__ == "__main__":
+      uvicorn.run(app, host="127.0.0.1", port={{remotePort}}, log_level="info")
+  __EMBED_EOF__
+  nohup python3 -u /tmp/colab_forge_custom_embed.py > /tmp/colab_forge_worker.log 2>&1 < /dev/null &
+  echo "custom-embeddings started on 127.0.0.1:{{remotePort}}"

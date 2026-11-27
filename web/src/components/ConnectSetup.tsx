@@ -235,7 +235,7 @@ export function ConnectSetup() {
                 <div className="card-sub">
                   {doctor.auth.authenticated
                     ? (doctor.auth.email ?? "Signed in")
-                    : "Run: colab login"}
+                    : "Run: colab auth login"}
                 </div>
               </div>
               <span className={`badge ${doctor.auth.authenticated ? "ok" : "danger"}`}>
@@ -246,7 +246,9 @@ export function ConnectSetup() {
             <div className="check-item">
               <div>
                 <strong>Dedicated Ed25519 SSH Key</strong>
-                <div className="mono-truncate">{doctor.auth.sshKeyPath}</div>
+                <div className="mono-truncate">
+                  {doctor.auth.sshKeyPath ?? "~/.colab-forge/id_ed25519"}
+                </div>
               </div>
               <span className={`badge ${doctor.auth.sshKeyReady ? "ok" : "warn"}`}>
                 {doctor.auth.sshKeyReady ? "Ready" : "Auto-creates on boot"}

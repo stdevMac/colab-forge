@@ -1,3 +1,7 @@
+import { existsSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import express, { type Request, type Response, type Router } from "express";
 import { z } from "zod";
 import { CostGuardError } from "../core/cost-guard.js";
@@ -29,7 +33,184 @@ const SubmitJobBodySchema = z.object({
   waitOnBusy: z.boolean().optional(),
 });
 
+const PreflightDatasetBodySchema = z.object({
+  dataset: z.string().trim().min(1),
+});
+
+export interface DatasetPreflightResult {
+  ok: boolean;
+  isLocal: boolean;
+  lineCount?: number;
+  format?: string;
+  error?: string;
+}
+
 const TERMINAL_STATES = new Set<JobState>(["completed", "failed", "cancelled"]);
+
+function expandHomePath(rawPath: string): string {
+  if (rawPath === "~") return os.homedir();
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return path.join(os.homedir(), rawPath.slice(2));
+  }
+  return rawPath;
+}
+
+function looksLikeLocalPath(dataset: string): boolean {
+  const expanded = expandHomePath(dataset);
+  if (
+    dataset.startsWith(".") ||
+    dataset.startsWith("/") ||
+    dataset.startsWith("~") ||
+    /\.jsonl?$/i.test(dataset)
+  ) {
+    return true;
+  }
+  return existsSync(path.resolve(expanded));
+}
+
+function detectJsonlRecordFormat(
+  record: Record<string, unknown>,
+): "text" | "messages" | "instruction" | null {
+  if (typeof record.text === "string" && record.text.trim().length > 0) {
+    return "text";
+  }
+  if (
+    Array.isArray(record.messages) &&
+    record.messages.length > 0 &&
+    record.messages.every(
+      (msg) =>
+        msg !== null &&
+        typeof msg === "object" &&
+        !Array.isArray(msg) &&
+        typeof (msg as Record<string, unknown>).role === "string" &&
+        ((msg as Record<string, unknown>).role as string).trim().length > 0 &&
+        typeof (msg as Record<string, unknown>).content === "string",
+    )
+  ) {
+    return "messages";
+  }
+  if (
+    typeof record.instruction === "string" &&
+    record.instruction.trim().length > 0 &&
+    typeof record.output === "string"
+  ) {
+    return "instruction";
+  }
+  return null;
+}
+
+export async function preflightDatasetInput(dataset: string): Promise<DatasetPreflightResult> {
+  const trimmed = dataset.trim();
+  if (!trimmed) {
+    return { ok: false, isLocal: false, error: "Dataset path or Hugging Face ID is required." };
+  }
+
+  if (!looksLikeLocalPath(trimmed)) {
+    // Hugging Face Hub dataset IDs look like "org/name" (or canonical single-name IDs).
+    if (/^[a-zA-Z0-9._-]+(\/[a-zA-Z0-9._-]+)?$/.test(trimmed)) {
+      return { ok: true, isLocal: false, format: "huggingface" };
+    }
+    return {
+      ok: false,
+      isLocal: false,
+      error: `Invalid dataset identifier "${trimmed}". Provide a local .jsonl file path or a Hugging Face dataset ID (e.g. "org/dataset-name").`,
+    };
+  }
+
+  const resolvedPath = path.resolve(expandHomePath(trimmed));
+  let fileInfo: Awaited<ReturnType<typeof stat>>;
+  try {
+    fileInfo = await stat(resolvedPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") {
+      return {
+        ok: false,
+        isLocal: true,
+        error: `Dataset file not found: ${trimmed}`,
+      };
+    }
+    return {
+      ok: false,
+      isLocal: true,
+      error: `Unable to access dataset file "${trimmed}": ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!fileInfo.isFile()) {
+    return {
+      ok: false,
+      isLocal: true,
+      error: `Dataset path is not a file: ${trimmed}`,
+    };
+  }
+
+  let rawContent: string;
+  try {
+    rawContent = await readFile(resolvedPath, "utf8");
+  } catch (err) {
+    return {
+      ok: false,
+      isLocal: true,
+      error: `Dataset file is not readable: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const lines = rawContent.split(/\r?\n/);
+  let lineCount = 0;
+  const formats = new Set<"text" | "messages" | "instruction">();
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]?.trim() ?? "";
+    if (line.length === 0) continue;
+    lineCount++;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch (err) {
+      return {
+        ok: false,
+        isLocal: true,
+        error: `Line ${i + 1}: Invalid JSON (${err instanceof Error ? err.message : String(err)})`,
+      };
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {
+        ok: false,
+        isLocal: true,
+        error: `Line ${i + 1}: Expected a JSON object.`,
+      };
+    }
+
+    const fmt = detectJsonlRecordFormat(parsed as Record<string, unknown>);
+    if (!fmt) {
+      return {
+        ok: false,
+        isLocal: true,
+        error: `Line ${i + 1}: Record must include a non-empty "text" string, a non-empty "messages" array of {role, content}, or "instruction" and "output" strings.`,
+      };
+    }
+    formats.add(fmt);
+  }
+
+  if (lineCount === 0) {
+    return {
+      ok: false,
+      isLocal: true,
+      error: `Dataset file "${trimmed}" is empty (no JSONL records found).`,
+    };
+  }
+
+  const format = formats.size === 1 ? [...formats][0]! : "mixed";
+  return {
+    ok: true,
+    isLocal: true,
+    lineCount,
+    format,
+  };
+}
 
 function sendApiError(res: Response, err: unknown): void {
   if (err instanceof z.ZodError) {
@@ -51,6 +232,24 @@ function sendApiError(res: Response, err: unknown): void {
     res.status(status).json({
       error: err.message,
       code: err.code,
+    });
+    return;
+  }
+  if (
+    err &&
+    typeof err === "object" &&
+    "statusCode" in err &&
+    typeof (err as { statusCode?: unknown }).statusCode === "number"
+  ) {
+    const statusCode = (err as { statusCode: number }).statusCode;
+    const code =
+      "code" in err && typeof (err as { code?: unknown }).code === "string"
+        ? (err as { code: string }).code
+        : undefined;
+    const message = err instanceof Error ? err.message : String(err);
+    res.status(statusCode).json({
+      error: message,
+      ...(code ? { code } : {}),
     });
     return;
   }
@@ -123,6 +322,16 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
 
   router.get("/recipes", (_req: Request, res: Response) => {
     res.json({ recipes: orchestrator.listRecipes() });
+  });
+
+  router.post("/preflight/dataset", async (req: Request, res: Response) => {
+    try {
+      const parsed = PreflightDatasetBodySchema.parse(req.body ?? {});
+      const result = await preflightDatasetInput(parsed.dataset);
+      res.status(200).json(result);
+    } catch (err) {
+      sendApiError(res, err);
+    }
   });
 
   router.get("/policy", (_req: Request, res: Response) => {

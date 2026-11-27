@@ -24,7 +24,8 @@ export default defineConfig({
     },
   },
   test: {
-    environment: "node",
-    include: ["test/**/*.test.ts"],
+    environment: "happy-dom",
+    include: ["test/**/*.test.{ts,tsx}"],
+    testTimeout: 15000,
   },
 });

@@ -10,6 +10,35 @@
   "bin": {
     "colab-forge": "dist/src/cli.js"
   },
+  "files": [
+    "dist/src",
+    "dist/recipes",
+    "web/dist",
+    "plugin",
+    "!dist/**/*.map",
+    "!dist/**/*.test.js",
+    "!dist/**/*.tsbuildinfo",
+    "!dist/**/.env*",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "colab",
+    "google-colab",
+    "gpu",
+    "mcp",
+    "model-context-protocol",
+    "openai-gateway",
+    "lora",
+    "fine-tuning",
+    "flux",
+    "whisper",
+    "tts",
+    "vllm"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "exports": {
     "./recipe": {
       "types": "./dist/src/core/recipe-api.d.ts",
@@ -28,7 +57,9 @@
     "format": "biome format --write .",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "check": "pnpm typecheck && pnpm lint && pnpm test",
-    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "prepack": "pnpm clean && pnpm build && pnpm check:pack",
+    "check:pack": "node scripts/check-pack.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/express": "2.0.2",

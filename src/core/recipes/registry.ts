@@ -17,6 +17,7 @@ import {
 import { parseScriptProgressLine, trainScriptRecipe } from "../../../recipes/train-script.js";
 import { trainSftLoraRecipe } from "../../../recipes/train-sft-lora.js";
 import { voiceTtsRecipe } from "../../../recipes/voice-tts.js";
+import { whisperSttRecipe } from "../../../recipes/whisper-stt.js";
 import {
   type Capability,
   CapabilitySchema,
@@ -44,6 +45,7 @@ export const BUILTIN_RECIPES: RecipePlugin[] = [
   trainScriptRecipe as unknown as RecipePlugin,
   imageFluxRecipe as unknown as RecipePlugin,
   voiceTtsRecipe as unknown as RecipePlugin,
+  whisperSttRecipe as unknown as RecipePlugin,
   llmServeRecipe as unknown as RecipePlugin,
 ];
 

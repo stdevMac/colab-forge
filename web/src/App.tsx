@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { type DaemonStatus, extendSession, fetchStatus, stopAllSessions, stopSession } from "./api";
 import { ConnectSetup } from "./components/ConnectSetup";
 import { GenAiStudio } from "./components/GenAiStudio";
+import { OnboardingBanner } from "./components/OnboardingBanner";
 import { type StudioTab, TopBar } from "./components/TopBar";
 import { TrainingStudio } from "./components/TrainingStudio";
 
@@ -84,6 +85,8 @@ export function App() {
             <code>colab-forge start</code>.
           </div>
         )}
+
+        {!statusError && <OnboardingBanner onReady={refreshStatus} />}
 
         {activeTab === "training" && (
           <TrainingStudio jobs={status?.jobs ?? []} onRefresh={refreshStatus} />

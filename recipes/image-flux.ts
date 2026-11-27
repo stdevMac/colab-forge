@@ -1,7 +1,8 @@
 // recipes/image-flux.ts
 //
 // Built-in service recipe for OpenAI-compatible image generation
-// (FLUX.1-schnell on >=20 GB VRAM GPUs, SDXL-Turbo fallback on 15 GB T4).
+// (FLUX.1-schnell on >=20 GB VRAM GPUs with HF_TOKEN, automatic SDXL-Turbo
+// fallback when no HF_TOKEN, VRAM < 20 GB, or gated/OOM load error).
 
 import {
   DEFAULT_REMOTE_PORT,
@@ -44,12 +45,14 @@ function buildImageWorkerPython(
   vramGb: number,
 ): string {
   const watchdogCode = buildRemoteWatchdogPython(idleTimeoutSec);
-  const isFlux = modelId.toLowerCase().includes("flux");
 
   return `import base64
+import inspect
 import io
+import os
+import sys
 import time
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import uvicorn
@@ -59,31 +62,118 @@ from pydantic import BaseModel
 
 ${watchdogCode}
 
-MODEL_ID = ${JSON.stringify(modelId)}
+REQUESTED_MODEL_ID = ${JSON.stringify(modelId)}
+FALLBACK_MODEL_ID = ${JSON.stringify(DEFAULT_SDXL_TURBO_MODEL)}
 REMOTE_PORT = ${port}
-IS_FLUX = ${isFlux ? "True" : "False"}
-VRAM_GB = ${Number.isFinite(vramGb) ? vramGb : 16}
+CONFIGURED_VRAM_GB = ${Number.isFinite(vramGb) ? vramGb : 16}
 
 app = FastAPI(title="colab-forge image-flux worker")
-_pipeline = None
+_pipeline: Any = None
+_active_model_id: str = REQUESTED_MODEL_ID
+_active_is_flux: bool = "flux" in REQUESTED_MODEL_ID.lower()
+_fallback_reason: Optional[str] = None
 
-def _load_pipeline():
-    global _pipeline
-    if _pipeline is not None:
-        return _pipeline
 
+def _is_gated_model(model_name: str) -> bool:
+    lower = model_name.lower()
+    return "black-forest-labs/" in lower or "flux" in lower
+
+
+def _detect_vram_gb() -> float:
+    if torch.cuda.is_available():
+        try:
+            props = torch.cuda.get_device_properties(0)
+            return float(props.total_memory) / float(1024 ** 3)
+        except Exception:
+            pass
+    return float(CONFIGURED_VRAM_GB)
+
+
+def _from_pretrained_compat(model_name: str, dtype, token: Optional[str]):
+    kwargs: dict[str, Any] = {}
+    if token:
+        kwargs["token"] = token
+
+    try:
+        sig = inspect.signature(AutoPipelineForText2Image.from_pretrained).parameters
+        if "dtype" in sig:
+            kwargs["dtype"] = dtype
+        else:
+            kwargs["torch_dtype"] = dtype
+    except Exception:
+        kwargs["torch_dtype"] = dtype
+
+    try:
+        return AutoPipelineForText2Image.from_pretrained(model_name, **kwargs)
+    except TypeError:
+        kwargs.pop("dtype", None)
+        kwargs["torch_dtype"] = dtype
+        return AutoPipelineForText2Image.from_pretrained(model_name, **kwargs)
+
+
+def _load_single_pipeline(model_name: str, vram_gb: float, token: Optional[str]):
     has_cuda = torch.cuda.is_available()
+    is_flux = "flux" in model_name.lower()
     use_bf16 = has_cuda and torch.cuda.is_bf16_supported()
-    dtype = torch.bfloat16 if (IS_FLUX and use_bf16) else (torch.float16 if has_cuda else torch.float32)
+    dtype = torch.bfloat16 if (is_flux and use_bf16) else (torch.float16 if has_cuda else torch.float32)
 
-    pipe = AutoPipelineForText2Image.from_pretrained(MODEL_ID, torch_dtype=dtype)
+    pipe = _from_pretrained_compat(model_name, dtype=dtype, token=token)
     if has_cuda:
-        if IS_FLUX and VRAM_GB <= 26:
+        if is_flux and vram_gb <= 26.0:
             pipe.enable_model_cpu_offload()
         else:
             pipe = pipe.to("cuda")
-    _pipeline = pipe
-    return _pipeline
+    return pipe
+
+
+def _load_pipeline():
+    global _pipeline, _active_model_id, _active_is_flux, _fallback_reason
+    if _pipeline is not None:
+        return _pipeline
+
+    hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip() or None
+    actual_vram_gb = _detect_vram_gb()
+    target_model = REQUESTED_MODEL_ID
+
+    if target_model != FALLBACK_MODEL_ID:
+        if _is_gated_model(target_model) and not hf_token:
+            _fallback_reason = (
+                f"No HF_TOKEN set for gated model {target_model}; "
+                f"auto-falling back to {FALLBACK_MODEL_ID}"
+            )
+            print(f"[colab-forge] {_fallback_reason}", file=sys.stderr, flush=True)
+            target_model = FALLBACK_MODEL_ID
+        elif "flux" in target_model.lower() and actual_vram_gb < 20.0:
+            _fallback_reason = (
+                f"Detected GPU VRAM {actual_vram_gb:.1f} GB < 20 GB for {target_model}; "
+                f"auto-falling back to {FALLBACK_MODEL_ID}"
+            )
+            print(f"[colab-forge] {_fallback_reason}", file=sys.stderr, flush=True)
+            target_model = FALLBACK_MODEL_ID
+
+    try:
+        pipe = _load_single_pipeline(target_model, actual_vram_gb, hf_token)
+        _pipeline = pipe
+        _active_model_id = target_model
+        _active_is_flux = "flux" in target_model.lower()
+        return _pipeline
+    except Exception as err:
+        if target_model == FALLBACK_MODEL_ID:
+            raise
+        err_str = str(err)
+        _fallback_reason = (
+            f"Failed to load {target_model} ({err_str}); "
+            f"falling back to {FALLBACK_MODEL_ID}"
+        )
+        print(f"[colab-forge] WARNING: {_fallback_reason}", file=sys.stderr, flush=True)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        pipe = _load_single_pipeline(FALLBACK_MODEL_ID, actual_vram_gb, None)
+        _pipeline = pipe
+        _active_model_id = FALLBACK_MODEL_ID
+        _active_is_flux = False
+        return _pipeline
+
 
 class ImageGenerationRequest(BaseModel):
     prompt: str
@@ -94,8 +184,9 @@ class ImageGenerationRequest(BaseModel):
     guidance_scale: Optional[float] = None
     seed: Optional[int] = None
 
+
 def _parse_size(size: Optional[str]) -> tuple[int, int]:
-    default_dim = 1024 if IS_FLUX else 512
+    default_dim = 1024 if _active_is_flux else 512
     if not size or "x" not in size:
         return default_dim, default_dim
     try:
@@ -106,19 +197,24 @@ def _parse_size(size: Optional[str]) -> tuple[int, int]:
     except ValueError:
         return default_dim, default_dim
 
+
 @app.on_event("startup")
 def _on_startup() -> None:
     start_watchdog_thread()
     _load_pipeline()
+
 
 @app.get("/health")
 def health():
     return {
         "status": "ok",
         "recipe": "image-flux",
-        "model": MODEL_ID,
+        "model": _active_model_id,
+        "requested_model": REQUESTED_MODEL_ID,
         "ready": _pipeline is not None,
+        "fallback_reason": _fallback_reason,
     }
+
 
 @app.get("/v1/models")
 def list_models():
@@ -127,12 +223,13 @@ def list_models():
         "object": "list",
         "data": [
             {
-                "id": MODEL_ID,
+                "id": _active_model_id,
                 "object": "model",
                 "owned_by": "colab-forge",
             }
         ],
     }
+
 
 @app.post("/v1/images/generations")
 def generate_images(req: ImageGenerationRequest):
@@ -142,7 +239,7 @@ def generate_images(req: ImageGenerationRequest):
 
     pipe = _load_pipeline()
     width, height = _parse_size(req.size)
-    steps = req.num_inference_steps if req.num_inference_steps is not None else (4 if IS_FLUX else 2)
+    steps = req.num_inference_steps if req.num_inference_steps is not None else 4
     guidance = req.guidance_scale if req.guidance_scale is not None else 0.0
     count = max(1, min(4, req.n))
 
@@ -165,13 +262,19 @@ def generate_images(req: ImageGenerationRequest):
     for image in result.images:
         buf = io.BytesIO()
         image.save(buf, format="PNG")
-        data.append({"b64_json": base64.b64encode(buf.getvalue()).decode("ascii")})
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        if b64:
+            data.append({"b64_json": b64})
+
+    if not data:
+        raise HTTPException(status_code=500, detail="Image pipeline produced empty output")
 
     touch_activity()
     return {
         "created": int(time.time()),
         "data": data,
     }
+
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=REMOTE_PORT, log_level="info")
@@ -183,7 +286,7 @@ export const imageFluxRecipe = defineRecipe({
     id: "image-flux",
     name: "Image Generation (FLUX.1 / SDXL Turbo)",
     description:
-      "Serves an OpenAI-compatible /v1/images/generations FastAPI worker on Colab using FLUX.1-schnell (>=20 GB VRAM) or SDXL-Turbo on 15 GB T4.",
+      "Serves an OpenAI-compatible /v1/images/generations FastAPI worker on Colab using FLUX.1-schnell (>=20 GB VRAM + HF_TOKEN) with automatic SDXL-Turbo fallback.",
     kind: "service",
     capability: "image",
     gpuPreferences: ["L4", "A100", "G4", "T4"],

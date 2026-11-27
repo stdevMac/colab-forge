@@ -6,9 +6,11 @@ export type SessionStatus =
   | "stopping"
   | "stopped"
   | "error";
+export type SessionStage = "provisioning" | "bootstrapping" | "tunneling" | "ready" | "stopping";
 export type JobState =
   | "queued"
   | "provisioning"
+  | "bootstrapping"
   | "uploading"
   | "running"
   | "downloading"
@@ -25,11 +27,11 @@ export interface AccountUsage {
 
 export interface AuthStatus {
   colabInstalled: boolean;
-  colabVersion: string | null;
+  colabVersion?: string | null;
   authenticated: boolean;
-  email: string | null;
+  email?: string | null;
   sshKeyReady: boolean;
-  sshKeyPath: string;
+  sshKeyPath?: string;
   issues: string[];
 }
 
@@ -47,7 +49,7 @@ export interface SessionRecord {
   estimatedCuSpent: number;
   endpoint: string | null;
   urls: Record<string, string>;
-  stage?: string;
+  stage?: SessionStage | string;
   error?: string;
 }
 
@@ -95,9 +97,11 @@ export interface CostPolicy {
 }
 
 export interface DaemonStatus {
-  usage: AccountUsage;
+  usage?: AccountUsage;
   sessions: SessionRecord[];
-  jobs: JobRecord[];
+  jobs?: JobRecord[];
+  activeJobs?: number;
+  totalJobs?: number;
   policy: CostPolicy;
   version: string;
   port: number;
@@ -152,6 +156,22 @@ export interface SpeechResult {
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
   content: string;
+}
+
+export interface PreflightDatasetResult {
+  ok: boolean;
+  isLocal: boolean;
+  lineCount?: number;
+  format?: string;
+  error?: string;
+  unsupported?: boolean;
+}
+
+export interface TranscriptionResult {
+  text: string;
+  language?: string;
+  duration?: number;
+  local_path?: string;
 }
 
 async function readError(res: Response): Promise<string> {
@@ -320,4 +340,123 @@ export async function sendChatCompletion(params: {
     choices?: Array<{ message?: { content?: string } }>;
   };
   return data.choices?.[0]?.message?.content ?? "(empty response)";
+}
+
+export async function preflightDataset(dataset: string): Promise<PreflightDatasetResult> {
+  const res = await fetch("/api/preflight/dataset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ dataset }),
+  });
+
+  if (res.status === 404) {
+    return { ok: true, isLocal: false, unsupported: true };
+  }
+
+  const text = await res.text().catch(() => "");
+  if (text) {
+    try {
+      const parsed = JSON.parse(text) as Omit<Partial<PreflightDatasetResult>, "error"> & {
+        error?: string | { message?: string };
+      };
+      if (typeof parsed.ok === "boolean") {
+        return {
+          ok: parsed.ok,
+          isLocal: parsed.isLocal ?? true,
+          lineCount: parsed.lineCount,
+          format: parsed.format,
+          error:
+            typeof parsed.error === "string"
+              ? parsed.error
+              : parsed.error && typeof parsed.error === "object"
+                ? parsed.error.message
+                : undefined,
+        };
+      }
+      if (!res.ok) {
+        const msg =
+          typeof parsed.error === "string"
+            ? parsed.error
+            : parsed.error && typeof parsed.error === "object" && parsed.error.message
+              ? parsed.error.message
+              : `HTTP ${res.status} ${res.statusText}`;
+        return { ok: false, isLocal: true, error: msg };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  if (!res.ok) {
+    return { ok: false, isLocal: true, error: text.slice(0, 300) || `HTTP ${res.status}` };
+  }
+
+  return { ok: true, isLocal: false };
+}
+
+export async function fileToBase64(file: File): Promise<string> {
+  if (typeof file.arrayBuffer === "function") {
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    let binary = "";
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  }
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("Failed to read file"));
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function transcribeAudio(params: {
+  audioBase64?: string;
+  filename?: string;
+  filePath?: string;
+  language?: string;
+  prompt?: string;
+}): Promise<TranscriptionResult> {
+  const payload: Record<string, string> = {};
+  if (params.audioBase64) {
+    payload.audio_base64 = params.audioBase64;
+    payload.filename = params.filename?.trim() || "audio.wav";
+  } else if (params.filePath?.trim()) {
+    payload.filePath = params.filePath.trim();
+  } else {
+    throw new Error("Please select an audio file or provide a local file path.");
+  }
+
+  if (params.language?.trim()) {
+    payload.language = params.language.trim();
+  }
+  if (params.prompt?.trim()) {
+    payload.prompt = params.prompt.trim();
+  }
+
+  const res = await fetch("/v1/audio/transcriptions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+
+  const contentType = res.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    return (await res.json()) as TranscriptionResult;
+  }
+
+  const rawText = await res.text();
+  try {
+    return JSON.parse(rawText) as TranscriptionResult;
+  } catch {
+    return { text: rawText };
+  }
 }

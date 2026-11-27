@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 import { runConnectCommand } from "./cli/connect.js";
+import { runDashboardCommand } from "./cli/dashboard.js";
 import { runDoctorCommand } from "./cli/doctor.js";
+import { runGenerateCommand } from "./cli/generate.js";
+import { runJobsCommand } from "./cli/jobs.js";
 import { runRecipesCommand } from "./cli/recipes.js";
 import { runServiceCommand } from "./cli/service.js";
 import { runStartCommand } from "./cli/start.js";
@@ -17,9 +20,12 @@ Usage:
 Commands:
   doctor                          Check Node, colab CLI, OAuth, CU balance, and SSH key
   start [--port 7860] [--open]    Start local daemon (Web Studio, MCP, OpenAI gateway)
+  dashboard [--port 7860]         Open (or --print) the Web Studio dashboard URL
   status [--port 7860]            Show live CU balance, active GPUs, and recent jobs
   recipes                         List built-in and user YAML recipes
+  generate <image|speech|transcribe|chat>  Run GenAI inference via the local gateway
   train <lora|script> [options]   Run a LoRA fine-tuning or custom Python training job
+  jobs <list|status|logs|cancel>  Inspect or cancel training jobs (offline fallback supported)
   up <recipe> [options]           Start an on-demand GPU service recipe
   stop [name | --all]             Stop an active Colab GPU session or all sessions
   connect <client> [options]      Configure MCP in claude-code, cursor, codex, or claude-desktop
@@ -48,12 +54,18 @@ async function main(argv: string[]): Promise<number> {
       return runDoctorCommand(rest);
     case "start":
       return runStartCommand(rest);
+    case "dashboard":
+      return runDashboardCommand(rest);
     case "status":
       return runStatusCommand(rest);
     case "recipes":
       return runRecipesCommand(rest);
+    case "generate":
+      return runGenerateCommand(rest);
     case "train":
       return runTrainCommand(rest);
+    case "jobs":
+      return runJobsCommand(rest);
     case "up":
       return runUpCommand(rest);
     case "stop":

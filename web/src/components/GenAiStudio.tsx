@@ -1,12 +1,16 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   type ChatMessage,
   type SessionRecord,
   type SpeechResult,
+  type TranscriptionResult,
+  fileToBase64,
   generateImage,
   generateSpeech,
   sendChatCompletion,
+  transcribeAudio,
 } from "../api";
+import { ColdStartProgress } from "./ColdStartProgress";
 
 interface GenAiStudioProps {
   sessions: SessionRecord[];
@@ -20,8 +24,14 @@ interface GalleryItem {
   localPath?: string;
 }
 
+function findActiveSession(sessions: SessionRecord[], recipeId: string): SessionRecord | undefined {
+  return sessions.find(
+    (item) => item.recipeId === recipeId && item.status !== "stopped" && item.status !== "error",
+  );
+}
+
 function sessionStatusLabel(sessions: SessionRecord[], recipeId: string): string {
-  const s = sessions.find((item) => item.recipeId === recipeId && item.status !== "stopped");
+  const s = findActiveSession(sessions, recipeId);
   if (!s) return "Cold (will lazy-boot on request)";
   return `${s.gpu} · ${s.status}${s.stage ? ` (${s.stage})` : ""}`;
 }
@@ -46,12 +56,50 @@ export function GenAiStudio({ sessions, onRefresh }: GenAiStudioProps) {
   const [ttsError, setTtsError] = useState<string | null>(null);
   const [speech, setSpeech] = useState<SpeechResult | null>(null);
 
+  // Whisper STT state
+  const [sttFile, setSttFile] = useState<File | null>(null);
+  const [sttFilePath, setSttFilePath] = useState("");
+  const [sttLanguage, setSttLanguage] = useState("");
+  const [sttPrompt, setSttPrompt] = useState("");
+  const [sttDragOver, setSttDragOver] = useState(false);
+  const [sttLoading, setSttLoading] = useState(false);
+  const [sttError, setSttError] = useState<string | null>(null);
+  const [transcript, setTranscript] = useState<TranscriptionResult | null>(null);
+  const [copiedSttKey, setCopiedSttKey] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   // LLM Chat state
   const [chatModel, setChatModel] = useState("Qwen/Qwen2.5-7B-Instruct");
   const [chatInput, setChatInput] = useState("");
   const [chatLoading, setChatLoading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+
+  const anyLoading = imgLoading || ttsLoading || sttLoading || chatLoading;
+
+  // Poll status more frequently while a request is cold-starting a GPU
+  useEffect(() => {
+    if (!anyLoading) return;
+    const id = window.setInterval(() => {
+      void onRefresh();
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [anyLoading, onRefresh]);
+
+  const imgSession = findActiveSession(sessions, "image-flux");
+  const ttsSession = findActiveSession(sessions, "voice-tts");
+  const sttSession = findActiveSession(sessions, "whisper-stt");
+  const chatSession = findActiveSession(sessions, "llm-serve");
+
+  async function copySttText(key: string, value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedSttKey(key);
+      window.setTimeout(() => setCopiedSttKey(null), 1600);
+    } catch {
+      // Clipboard API unavailable
+    }
+  }
 
   async function handleGenerateImage(e: React.FormEvent) {
     e.preventDefault();
@@ -100,6 +148,36 @@ export function GenAiStudio({ sessions, onRefresh }: GenAiStudioProps) {
       setTtsError(err instanceof Error ? err.message : String(err));
     } finally {
       setTtsLoading(false);
+    }
+  }
+
+  async function handleTranscribeAudio(e: React.FormEvent) {
+    e.preventDefault();
+    if (!sttFile && !sttFilePath.trim()) {
+      setSttError("Select an audio file or enter a local audio file path.");
+      return;
+    }
+    setSttLoading(true);
+    setSttError(null);
+    try {
+      const res = sttFile
+        ? await transcribeAudio({
+            audioBase64: await fileToBase64(sttFile),
+            filename: sttFile.name,
+            language: sttLanguage.trim() || undefined,
+            prompt: sttPrompt.trim() || undefined,
+          })
+        : await transcribeAudio({
+            filePath: sttFilePath.trim(),
+            language: sttLanguage.trim() || undefined,
+            prompt: sttPrompt.trim() || undefined,
+          });
+      setTranscript(res);
+      await onRefresh();
+    } catch (err: unknown) {
+      setSttError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSttLoading(false);
     }
   }
 
@@ -177,11 +255,11 @@ export function GenAiStudio({ sessions, onRefresh }: GenAiStudioProps) {
             </div>
           </form>
 
-          {imgLoading && (
-            <div className="banner info" style={{ marginTop: 12 }}>
-              Cold-starting GPU if idle (usually 20–45s first run, &lt;5s while warm)...
-            </div>
-          )}
+          <ColdStartProgress
+            recipeId="image-flux"
+            session={imgSession}
+            isRequestActive={imgLoading}
+          />
 
           {gallery.length > 0 && (
             <div className="image-gallery">
@@ -259,6 +337,12 @@ export function GenAiStudio({ sessions, onRefresh }: GenAiStudioProps) {
             </button>
           </form>
 
+          <ColdStartProgress
+            recipeId="voice-tts"
+            session={ttsSession}
+            isRequestActive={ttsLoading}
+          />
+
           {speech && (
             <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 6 }}>
               {/* biome-ignore lint/a11y/useMediaCaption: synthetic TTS audio clip */}
@@ -271,71 +355,254 @@ export function GenAiStudio({ sessions, onRefresh }: GenAiStudioProps) {
         </section>
       </div>
 
-      {/* Quick LLM Chat */}
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">Quick LLM Chat (llm-serve)</h2>
-            <p className="card-sub">POST /v1/chat/completions · OpenAI-compatible vLLM worker</p>
+      <div className="grid-equal">
+        {/* Audio Transcription (Whisper STT) */}
+        <section className="card">
+          <div className="card-header">
+            <div>
+              <h2 className="card-title">Whisper STT (Audio Transcription)</h2>
+              <p className="card-sub">POST /v1/audio/transcriptions · T4/L4 (faster-whisper)</p>
+            </div>
+            <span className="badge accent">{sessionStatusLabel(sessions, "whisper-stt")}</span>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span className="badge accent">{sessionStatusLabel(sessions, "llm-serve")}</span>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => setMessages([])}
-              disabled={messages.length === 0}
-            >
-              Clear
-            </button>
-          </div>
-        </div>
 
-        {chatError && (
-          <div className="banner error" style={{ marginBottom: 10 }}>
-            {chatError}
-          </div>
-        )}
-
-        <div className="chat-thread">
-          {messages.length === 0 ? (
-            <span className="card-sub">
-              Send a message below to test your Colab-hosted OpenAI chat endpoint.
-            </span>
-          ) : (
-            messages.map((m, idx) => (
-              <div key={`${m.role}-${idx}`} className={`chat-msg ${m.role}`}>
-                {m.content}
-              </div>
-            ))
+          {sttError && (
+            <div className="banner error" style={{ marginBottom: 10 }}>
+              {sttError}
+            </div>
           )}
-        </div>
 
-        <form
-          onSubmit={(e) => void handleSendChat(e)}
-          style={{ display: "flex", gap: 8, flexWrap: "wrap" }}
-        >
-          <input
-            className="input"
-            style={{ width: 220 }}
-            value={chatModel}
-            onChange={(e) => setChatModel(e.target.value)}
-            aria-label="Model ID"
-            placeholder="Model ID"
+          <form className="form-stack" onSubmit={(e) => void handleTranscribeAudio(e)}>
+            <div className="field">
+              <label htmlFor="stt-file">Audio File (.wav, .mp3, .m4a, .ogg, .flac)</label>
+              <div
+                className={`dropzone ${sttDragOver ? "drag-over" : ""}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setSttDragOver(true);
+                }}
+                onDragLeave={() => setSttDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setSttDragOver(false);
+                  const dropped = e.dataTransfer.files?.[0];
+                  if (dropped) {
+                    setSttFile(dropped);
+                    setSttError(null);
+                  }
+                }}
+              >
+                <input
+                  ref={fileInputRef}
+                  id="stt-file"
+                  type="file"
+                  accept=".wav,.mp3,.m4a,.ogg,.flac,audio/*"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const picked = e.target.files?.[0] ?? null;
+                    setSttFile(picked);
+                    setSttError(null);
+                  }}
+                />
+                {sttFile ? (
+                  <>
+                    <strong>{sttFile.name}</strong>
+                    <span className="card-sub">{(sttFile.size / 1024).toFixed(1)} KB</span>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        Replace file
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => {
+                          setSttFile(null);
+                          if (fileInputRef.current) fileInputRef.current.value = "";
+                        }}
+                      >
+                        Clear file
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <strong>Drop an audio file here</strong>
+                    <span className="card-sub">Supports .wav, .mp3, .m4a, .ogg, .flac</span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      Browse Audio File
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="field">
+              <label htmlFor="stt-filepath">Or Local Audio File Path</label>
+              <input
+                id="stt-filepath"
+                className="input"
+                value={sttFilePath}
+                onChange={(e) => {
+                  setSttFilePath(e.target.value);
+                  setSttError(null);
+                }}
+                placeholder="./outputs/voice-sample.wav"
+              />
+            </div>
+
+            <div className="form-row">
+              <div className="field">
+                <label htmlFor="stt-language">Language Code (optional)</label>
+                <input
+                  id="stt-language"
+                  className="input"
+                  value={sttLanguage}
+                  onChange={(e) => setSttLanguage(e.target.value)}
+                  placeholder="auto (e.g. en, es, fr)"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="stt-prompt">Prompt Hint (optional)</label>
+                <input
+                  id="stt-prompt"
+                  className="input"
+                  value={sttPrompt}
+                  onChange={(e) => setSttPrompt(e.target.value)}
+                  placeholder="Domain vocabulary or context..."
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={sttLoading || (!sttFile && !sttFilePath.trim())}
+            >
+              {sttLoading ? "Booting / Transcribing..." : "Transcribe Audio"}
+            </button>
+          </form>
+
+          <ColdStartProgress
+            recipeId="whisper-stt"
+            session={sttSession}
+            isRequestActive={sttLoading}
           />
-          <input
-            className="input"
-            style={{ flex: 1, minWidth: 220 }}
-            value={chatInput}
-            onChange={(e) => setChatInput(e.target.value)}
-            placeholder="Ask the GPU-hosted model anything..."
-            aria-label="Chat message"
+
+          {transcript && (
+            <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+              <div className="chart-meta" style={{ marginBottom: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <strong>Transcript</strong>
+                  {transcript.language && <span className="badge">{transcript.language}</span>}
+                  {typeof transcript.duration === "number" && (
+                    <span className="badge">{transcript.duration.toFixed(1)}s</span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void copySttText("transcript", transcript.text)}
+                >
+                  {copiedSttKey === "transcript" ? "Copied!" : "Copy Transcript"}
+                </button>
+              </div>
+              <div className="transcript-box">{transcript.text}</div>
+              {transcript.local_path && (
+                <div className="artifact-copy-inline">
+                  <span className="mono-truncate">Archived: {transcript.local_path}</span>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => void copySttText("path", transcript.local_path ?? "")}
+                  >
+                    {copiedSttKey === "path" ? "Copied!" : "Copy Path"}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* Quick LLM Chat */}
+        <section className="card">
+          <div className="card-header">
+            <div>
+              <h2 className="card-title">Quick LLM Chat (llm-serve)</h2>
+              <p className="card-sub">POST /v1/chat/completions · OpenAI-compatible vLLM worker</p>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span className="badge accent">{sessionStatusLabel(sessions, "llm-serve")}</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setMessages([])}
+                disabled={messages.length === 0}
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+
+          {chatError && (
+            <div className="banner error" style={{ marginBottom: 10 }}>
+              {chatError}
+            </div>
+          )}
+
+          <div className="chat-thread">
+            {messages.length === 0 ? (
+              <span className="card-sub">
+                Send a message below to test your Colab-hosted OpenAI chat endpoint.
+              </span>
+            ) : (
+              messages.map((m, idx) => (
+                <div key={`${m.role}-${idx}`} className={`chat-msg ${m.role}`}>
+                  {m.content}
+                </div>
+              ))
+            )}
+          </div>
+
+          <form
+            onSubmit={(e) => void handleSendChat(e)}
+            style={{ display: "flex", gap: 8, flexWrap: "wrap" }}
+          >
+            <input
+              className="input"
+              style={{ width: 220 }}
+              value={chatModel}
+              onChange={(e) => setChatModel(e.target.value)}
+              aria-label="Model ID"
+              placeholder="Model ID"
+            />
+            <input
+              className="input"
+              style={{ flex: 1, minWidth: 180 }}
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              placeholder="Ask the GPU-hosted model anything..."
+              aria-label="Chat message"
+            />
+            <button type="submit" className="btn btn-primary" disabled={chatLoading}>
+              {chatLoading ? "Thinking..." : "Send"}
+            </button>
+          </form>
+
+          <ColdStartProgress
+            recipeId="llm-serve"
+            session={chatSession}
+            isRequestActive={chatLoading}
           />
-          <button type="submit" className="btn btn-primary" disabled={chatLoading}>
-            {chatLoading ? "Thinking..." : "Send"}
-          </button>
-        </form>
-      </section>
+        </section>
+      </div>
     </div>
   );
 }

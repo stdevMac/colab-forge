@@ -29,14 +29,18 @@ function buildTtsWorkerPython(
   const watchdogCode = buildRemoteWatchdogPython(idleTimeoutSec);
 
   return `import io
-from typing import Optional
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any, Optional
 
 import numpy as np
 import soundfile as sf
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
-from kokoro import KPipeline
 from pydantic import BaseModel
 
 ${watchdogCode}
@@ -48,13 +52,64 @@ REMOTE_PORT = ${port}
 SAMPLE_RATE = 24000
 
 app = FastAPI(title="colab-forge voice-tts worker")
-_pipeline: Optional[KPipeline] = None
+_pipeline: Any = None
+_backend: str = "uninitialized"
+_fallback_reason: Optional[str] = None
 
-def _get_pipeline() -> KPipeline:
-    global _pipeline
-    if _pipeline is None:
+
+def _get_pipeline():
+    global _pipeline, _backend, _fallback_reason
+    if _pipeline is not None or _backend == "espeak-ng":
+        return _pipeline
+
+    if not shutil.which("espeak-ng"):
+        print(
+            "[colab-forge] WARNING: espeak-ng binary not found on PATH; Kokoro phonemizer may fail",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    try:
+        from kokoro import KPipeline
+
         _pipeline = KPipeline(lang_code=LANG_CODE)
-    return _pipeline
+        _backend = "kokoro"
+        _fallback_reason = None
+        return _pipeline
+    except Exception as err:
+        _fallback_reason = f"Kokoro-82M initialization failed: {err}"
+        print(
+            f"[colab-forge] WARNING: {_fallback_reason}; falling back to espeak-ng synthesis",
+            file=sys.stderr,
+            flush=True,
+        )
+        if shutil.which("espeak-ng"):
+            _backend = "espeak-ng"
+            return None
+        raise
+
+
+def _synthesize_espeak_fallback(text: str, speed: float) -> bytes:
+    wpm = max(80, min(360, int(round(175 * speed))))
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
+            tmp_path = tmp_wav.name
+        subprocess.run(
+            ["espeak-ng", "-s", str(wpm), "-w", tmp_path, text],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        with open(tmp_path, "rb") as fh:
+            return fh.read()
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
 
 class SpeechRequest(BaseModel):
     input: str
@@ -63,19 +118,25 @@ class SpeechRequest(BaseModel):
     speed: float = 1.0
     response_format: str = "wav"
 
+
 @app.on_event("startup")
 def _on_startup() -> None:
     start_watchdog_thread()
     _get_pipeline()
+
 
 @app.get("/health")
 def health():
     return {
         "status": "ok",
         "recipe": "voice-tts",
+        "backend": _backend,
         "model": MODEL_ID,
-        "ready": _pipeline is not None,
+        "ready": _pipeline is not None or _backend == "espeak-ng",
+        "espeak_ng": bool(shutil.which("espeak-ng")),
+        "fallback_reason": _fallback_reason,
     }
+
 
 @app.get("/v1/models")
 def list_models():
@@ -91,6 +152,7 @@ def list_models():
         ],
     }
 
+
 @app.post("/v1/audio/speech")
 def synthesize_speech(req: SpeechRequest):
     touch_activity()
@@ -102,6 +164,11 @@ def synthesize_speech(req: SpeechRequest):
     speed = max(0.5, min(2.0, float(req.speed)))
 
     pipeline = _get_pipeline()
+    if _backend == "espeak-ng" or pipeline is None:
+        wav_bytes = _synthesize_espeak_fallback(text, speed)
+        touch_activity()
+        return Response(content=wav_bytes, media_type="audio/wav")
+
     chunks = []
     for _graphemes, _phonemes, audio in pipeline(text, voice=voice, speed=speed):
         if audio is not None and len(audio) > 0:
@@ -115,6 +182,7 @@ def synthesize_speech(req: SpeechRequest):
     sf.write(buf, waveform, SAMPLE_RATE, format="WAV")
     touch_activity()
     return Response(content=buf.getvalue(), media_type="audio/wav")
+
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=REMOTE_PORT, log_level="info")
@@ -148,8 +216,7 @@ export const voiceTtsRecipe = defineRecipe({
       env.HUGGING_FACE_HUB_TOKEN = params.hfToken;
     }
 
-    const installSnippet = buildUvInstallMissingSnippet([
-      { spec: "kokoro>=0.9.2", importName: "kokoro" },
+    const coreSnippet = buildUvInstallMissingSnippet([
       { spec: "soundfile", importName: "soundfile" },
       { spec: "hf_transfer", importName: "hf_transfer" },
       { spec: "fastapi", importName: "fastapi" },
@@ -159,9 +226,12 @@ export const voiceTtsRecipe = defineRecipe({
     return [
       buildColabPreamble(env),
       "if ! command -v espeak-ng >/dev/null 2>&1; then",
-      "  apt-get -qq update && apt-get -qq install -y espeak-ng",
+      "  apt-get update -qq && apt-get install -y -qq espeak-ng",
       "fi",
-      installSnippet,
+      coreSnippet,
+      "if ! python3 -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(\"kokoro\") else 1)' 2>/dev/null; then",
+      "  uv pip install --system --quiet 'kokoro>=0.9.2' || echo '[colab-forge] WARNING: kokoro install failed; worker will fall back to espeak-ng synthesis' >&2",
+      "fi",
     ]
       .filter(Boolean)
       .join("\n");
