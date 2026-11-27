@@ -50,6 +50,8 @@ export class CostGuard {
   private cachedUsage: AccountUsage | null = null;
   private cachedAtMs = 0;
   private inFlightUsage: Promise<AccountUsage> | null = null;
+  private lastUsageError?: string;
+  private preflightLock: Promise<void> = Promise.resolve();
 
   constructor(
     provider: ComputeProvider,
@@ -81,6 +83,10 @@ export class CostGuard {
     this.cachedAtMs = 0;
   }
 
+  getLastUsageError(): string | undefined {
+    return this.lastUsageError;
+  }
+
   async getUsage(forceRefresh = false): Promise<AccountUsage> {
     const now = Date.now();
     if (
@@ -101,7 +107,12 @@ export class CostGuard {
       .then((usage) => {
         this.cachedUsage = { ...usage };
         this.cachedAtMs = Date.now();
+        this.lastUsageError = undefined;
         return { ...usage };
+      })
+      .catch((err) => {
+        this.lastUsageError = err instanceof Error ? err.message : String(err);
+        throw err;
       })
       .finally(() => {
         if (this.inFlightUsage === request) {
@@ -114,24 +125,39 @@ export class CostGuard {
   }
 
   async assertCanProvision(gpuPreferences: GpuTier[]): Promise<AccountUsage> {
-    // Always fetch live balance before committing to a billable GPU allocation.
-    const usage = await this.getUsage(true);
-    if (usage.balanceCu <= this.policy.balanceFloorCu) {
-      const requested = gpuPreferences.length > 0 ? gpuPreferences.join(", ") : "GPU";
-      const minRate =
-        gpuPreferences.length > 0
-          ? Math.min(...gpuPreferences.map((tier) => GPU_SPECS[tier].estCuPerHr))
-          : 0;
-      throw new CostGuardError(
-        `Refusing to provision (${requested}, from ${minRate.toFixed(2)} CU/hr): Compute Unit balance ${usage.balanceCu.toFixed(2)} CU is at or below balance floor ${this.policy.balanceFloorCu.toFixed(2)} CU.`,
-        {
-          code: "BALANCE_FLOOR_EXCEEDED",
-          balanceCu: usage.balanceCu,
-          balanceFloorCu: this.policy.balanceFloorCu,
-        },
-      );
+    return this.preflightCheck(gpuPreferences);
+  }
+
+  async preflightCheck(gpuPreferences: GpuTier[]): Promise<AccountUsage> {
+    let release!: () => void;
+    const prev = this.preflightLock;
+    this.preflightLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+
+    try {
+      // Always fetch live balance before committing to a billable GPU allocation.
+      const usage = await this.getUsage(true);
+      if (usage.balanceCu <= this.policy.balanceFloorCu) {
+        const requested = gpuPreferences.length > 0 ? gpuPreferences.join(", ") : "GPU";
+        const minRate =
+          gpuPreferences.length > 0
+            ? Math.min(...gpuPreferences.map((tier) => GPU_SPECS[tier].estCuPerHr))
+            : 0;
+        throw new CostGuardError(
+          `Refusing to provision (${requested}, from ${minRate.toFixed(2)} CU/hr): Compute Unit balance ${usage.balanceCu.toFixed(2)} CU is at or below balance floor ${this.policy.balanceFloorCu.toFixed(2)} CU.`,
+          {
+            code: "BALANCE_FLOOR_EXCEEDED",
+            balanceCu: usage.balanceCu,
+            balanceFloorCu: this.policy.balanceFloorCu,
+          },
+        );
+      }
+      return usage;
+    } finally {
+      release();
     }
-    return usage;
   }
 
   estimateSessionCu(gpu: GpuTier, startedAtIso: string, nowMs = Date.now()): number {

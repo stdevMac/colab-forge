@@ -1,5 +1,16 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { access, chmod, mkdir, stat, writeFile } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  lstat,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -24,6 +35,7 @@ import {
   type RunScriptOptions,
   type RunScriptResult,
   type TunnelHandle,
+  type TunnelOptions,
 } from "./base.js";
 
 // ---------------------------------------------------------------------------
@@ -82,6 +94,34 @@ const REMOTE_PATH_PREAMBLE =
 const DEFAULT_WAIT_DELAYS_MS = [15_000, 30_000, 45_000, 60_000, 90_000];
 
 const VALID_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SESSION_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const ORPHAN_ID_RE = /^[a-zA-Z0-9._:-]+$/;
+
+const COLAB_QUICK_TIMEOUT_MS = 25_000;
+const COLAB_PROVISION_TIMEOUT_MS = 120_000;
+const MAX_RECONNECT_ATTEMPTS = 3;
+
+export function assertValidSessionName(sessionName: string): void {
+  if (!SESSION_NAME_RE.test(sessionName)) {
+    throw new ProviderError(
+      `Invalid session name "${sessionName}". Must match ${SESSION_NAME_RE.source}.`,
+      { code: "BAD_REQUEST", retryable: false },
+    );
+  }
+}
+
+function assertValidOrphanId(endpointOrName: string): void {
+  if (!ORPHAN_ID_RE.test(endpointOrName) || endpointOrName.startsWith("-")) {
+    throw new ProviderError(
+      `Invalid orphan session identifier "${endpointOrName}". Must match ${ORPHAN_ID_RE.source} and not start with '-'.`,
+      { code: "BAD_REQUEST", retryable: false },
+    );
+  }
+}
+
+function escapeSshPercent(value: string): string {
+  return value.replaceAll("%", "%%");
+}
 
 function shellQuote(value: string): string {
   if (/^[A-Za-z0-9_./:@=-]+$/.test(value)) {
@@ -180,13 +220,14 @@ export function classifyColabError(output: string): ClassifiedColabError {
   const message = flat || "Unknown Colab CLI error";
   const httpStatus = extractHttpStatus(flat);
 
-  // 1. Auth failures (401 / 403 / OAuth token errors) — hard stop
+  // 1. Auth failures (401 / 403 / OAuth token errors / interactive OAuth EOF) — hard stop
   if (
     httpStatus === 401 ||
     httpStatus === 403 ||
-    /\b(unauthorized|forbidden|invalid_grant|not authenticated|login required|re-authenticate|credentials?.*(?:invalid|expired|missing)|token.*expired)\b/i.test(
+    /\b(unauthorized|forbidden|invalid_grant|not authenticated|login required|re-authenticate|credentials?.*(?:invalid|expired|missing)|token.*expired|EOFError)\b/i.test(
       flat,
-    )
+    ) ||
+    /To authorize colab-cli|Enter the authorization code|visit this URL/i.test(flat)
   ) {
     return {
       code: "NOT_AUTHENTICATED",
@@ -335,14 +376,16 @@ export function parseColabStatusOutput(output: string): ProviderSessionInfo[] {
       continue;
     }
 
-    // Standard `colab status` / `colab sessions` format: `[name] endpoint | Hardware: ...`
+    // Standard `colab status` / `colab sessions` format:
+    //   `[name] endpoint | Hardware: ...`
+    //   `[?] endpoint | Hardware: ...` (server-side orphaned assignment)
     const bracketMatch = line.match(/^\[([^\]]+)\]\s+(\S+)(?:\s*\|\s*(.*))?$/);
     if (bracketMatch) {
-      const name = bracketMatch[1]!.trim();
+      const bracketName = bracketMatch[1]!.trim();
       const endpoint = bracketMatch[2]!.trim();
       const rest = bracketMatch[3] ?? "";
 
-      const hwMatch = rest.match(/Hardware:\s*([^|]+)/i);
+      const hwMatch = rest.match(/(?:Hardware|GPU|Accelerator):\s*([^|]+)/i);
       const statusMatch = rest.match(/Status:\s*([^|]+)/i);
       const startedMatch = rest.match(/Started:\s*([^|]+)/i);
 
@@ -350,13 +393,24 @@ export function parseColabStatusOutput(output: string): ProviderSessionInfo[] {
       const status = statusMatch?.[1]?.trim() || "ACTIVE";
       const startedAt = startedMatch?.[1]?.trim();
 
-      sessions.push({
-        name,
+      const isOrphan =
+        bracketName === "?" ||
+        bracketName.toLowerCase() === "orphan" ||
+        bracketName.toLowerCase() === "untracked" ||
+        /\borphan(?:ed)?\b/i.test(rest);
+
+      const info: ProviderSessionInfo = {
+        name: bracketName === "?" ? endpoint : bracketName,
         gpu,
         status,
         endpoint,
         startedAt,
-      });
+      };
+      if (isOrphan) {
+        info.orphaned = true;
+      }
+
+      sessions.push(info);
     }
   }
 
@@ -464,6 +518,15 @@ function buildColabEnv(
   };
 }
 
+function buildSshEnv(
+  extra?: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  return {
+    ...buildColabEnv(extra),
+    SHELL: "/bin/sh",
+  };
+}
+
 function attachLineReader(
   stream: NodeJS.ReadableStream | null,
   onLine: (line: string) => void,
@@ -495,7 +558,9 @@ async function defaultExecFn(
 ): Promise<ExecResult> {
   const subprocess = execa(command, args, {
     env: options.env,
-    input: options.input,
+    ...(options.input !== undefined
+      ? { input: options.input, stdio: ["pipe", "pipe", "pipe"] as const }
+      : { stdio: ["ignore", "pipe", "pipe"] as const }),
     timeout: options.timeoutMs,
     cancelSignal: options.signal,
     reject: false,
@@ -696,6 +761,54 @@ async function runPipedProcesses(
   });
 }
 
+async function sanitizeExtractedTree(rootDir: string): Promise<void> {
+  const realRoot = await realpath(rootDir);
+  const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+
+  async function walk(currentDir: string): Promise<void> {
+    const names = await readdir(currentDir);
+    for (const name of names) {
+      const fullPath = path.join(currentDir, name);
+      const st = await lstat(fullPath);
+
+      if (
+        st.isSymbolicLink() ||
+        st.isFIFO() ||
+        st.isSocket() ||
+        st.isCharacterDevice() ||
+        st.isBlockDevice()
+      ) {
+        await rm(fullPath, { recursive: true, force: true }).catch(() => undefined);
+        throw new ProviderError(
+          `Refused unsafe archive entry (symlink or special file) in download: ${fullPath}`,
+          { code: "TRANSFER_FAILED", retryable: false },
+        );
+      }
+
+      const resolvedReal = await realpath(fullPath);
+      if (resolvedReal !== realRoot && !resolvedReal.startsWith(rootPrefix)) {
+        await rm(fullPath, { recursive: true, force: true }).catch(() => undefined);
+        throw new ProviderError(
+          `Refused archive entry escaping destination directory: ${fullPath}`,
+          { code: "TRANSFER_FAILED", retryable: false },
+        );
+      }
+
+      if (st.isDirectory()) {
+        await walk(fullPath);
+      } else if (!st.isFile()) {
+        await rm(fullPath, { recursive: true, force: true }).catch(() => undefined);
+        throw new ProviderError(`Refused unsupported archive entry type: ${fullPath}`, {
+          code: "TRANSFER_FAILED",
+          retryable: false,
+        });
+      }
+    }
+  }
+
+  await walk(realRoot);
+}
+
 // ---------------------------------------------------------------------------
 // ColabCliProvider
 // ---------------------------------------------------------------------------
@@ -736,11 +849,53 @@ export class ColabCliProvider implements ComputeProvider {
   private async runColab(args: string[], options: ExecCallOptions = {}): Promise<ExecResult> {
     return this.execFn(this.colabBin, args, {
       ...options,
+      timeoutMs: options.timeoutMs ?? COLAB_QUICK_TIMEOUT_MS,
       env: buildColabEnv(options.env),
     });
   }
 
+  private async enforceConfigPermissions(): Promise<void> {
+    await mkdir(this.configDir, { recursive: true, mode: 0o700 });
+    await chmod(this.configDir, 0o700).catch(() => undefined);
+    await chmod(this.sessionsJsonPath, 0o600).catch(() => undefined);
+  }
+
+  private async isSessionPresentInConfig(sessionName: string): Promise<boolean> {
+    try {
+      const raw = await readFile(this.sessionsJsonPath, "utf8");
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return true;
+      if (Array.isArray(parsed)) {
+        return parsed.some(
+          (item) =>
+            item &&
+            typeof item === "object" &&
+            ((item as Record<string, unknown>).name === sessionName ||
+              (item as Record<string, unknown>).session === sessionName),
+        );
+      }
+      const obj = parsed as Record<string, unknown>;
+      if (obj.sessions && typeof obj.sessions === "object") {
+        if (Array.isArray(obj.sessions)) {
+          return obj.sessions.some(
+            (item) =>
+              item &&
+              typeof item === "object" &&
+              ((item as Record<string, unknown>).name === sessionName ||
+                (item as Record<string, unknown>).session === sessionName),
+          );
+        }
+        return Object.prototype.hasOwnProperty.call(obj.sessions, sessionName);
+      }
+      return Object.prototype.hasOwnProperty.call(obj, sessionName);
+    } catch {
+      // If sessions.json does not exist or is unreadable, don't spuriously declare session gone.
+      return true;
+    }
+  }
+
   private buildSshArgs(sessionName: string, extraArgs: string[] = []): string[] {
+    assertValidSessionName(sessionName);
     const proxyCommand = [
       shellQuote(this.colabBin),
       "--config",
@@ -769,7 +924,7 @@ export class ColabCliProvider implements ComputeProvider {
       "-o",
       "ConnectTimeout=30",
       "-o",
-      `ProxyCommand=${proxyCommand}`,
+      `ProxyCommand=${escapeSshPercent(proxyCommand)}`,
       ...extraArgs,
       "root@colab",
     ];
@@ -826,6 +981,7 @@ export class ColabCliProvider implements ComputeProvider {
     let sshKeyReady = false;
 
     try {
+      await this.enforceConfigPermissions();
       await ensureEd25519Key(this.sshKeyPath);
       sshKeyReady = true;
     } catch (err) {
@@ -837,7 +993,7 @@ export class ColabCliProvider implements ComputeProvider {
     let colabInstalled = false;
     let colabVersion: string | null = null;
     try {
-      const versionRes = await this.runColab(["version"]);
+      const versionRes = await this.runColab(["version"], { timeoutMs: COLAB_QUICK_TIMEOUT_MS });
       if (versionRes.exitCode === 0) {
         colabInstalled = true;
         const m = versionRes.stdout.match(/Version:\s*([0-9][^\s]*)/i);
@@ -869,7 +1025,9 @@ export class ColabCliProvider implements ComputeProvider {
     let authenticated = false;
     let email: string | null = null;
     try {
-      const usageRes = await this.runColab(["--config", this.sessionsJsonPath, "usage"]);
+      const usageRes = await this.runColab(["--config", this.sessionsJsonPath, "usage"], {
+        timeoutMs: COLAB_QUICK_TIMEOUT_MS,
+      });
       if (usageRes.exitCode === 0) {
         parseColabUsageOutput(usageRes.stdout);
         authenticated = true;
@@ -897,7 +1055,9 @@ export class ColabCliProvider implements ComputeProvider {
   }
 
   async getUsage(): Promise<AccountUsage> {
-    const res = await this.runColab(["--config", this.sessionsJsonPath, "usage"]);
+    const res = await this.runColab(["--config", this.sessionsJsonPath, "usage"], {
+      timeoutMs: COLAB_QUICK_TIMEOUT_MS,
+    });
     if (res.exitCode !== 0) {
       const classified = classifyColabError(`${res.stdout}\n${res.stderr}`);
       throw new ProviderError(classified.message, {
@@ -910,8 +1070,22 @@ export class ColabCliProvider implements ComputeProvider {
   }
 
   async listSessions(): Promise<ProviderSessionInfo[]> {
-    const res = await this.runColab(["--config", this.sessionsJsonPath, "status"]);
-    const combined = `${res.stdout}\n${res.stderr}`;
+    let res = await this.runColab(["--config", this.sessionsJsonPath, "sessions"], {
+      timeoutMs: COLAB_QUICK_TIMEOUT_MS,
+    });
+    let combined = `${res.stdout}\n${res.stderr}`;
+
+    // Fall back to `status` only if the installed CLI does not recognize `sessions`.
+    if (
+      res.exitCode !== 0 &&
+      /no such command|unrecognized|unknown command|invalid choice|usage:/i.test(combined)
+    ) {
+      res = await this.runColab(["--config", this.sessionsJsonPath, "status"], {
+        timeoutMs: COLAB_QUICK_TIMEOUT_MS,
+      });
+      combined = `${res.stdout}\n${res.stderr}`;
+    }
+
     if (res.exitCode !== 0 && !/no active sessions/i.test(combined)) {
       const classified = classifyColabError(combined);
       throw new ProviderError(classified.message, {
@@ -923,8 +1097,52 @@ export class ColabCliProvider implements ComputeProvider {
     return parseColabStatusOutput(res.stdout);
   }
 
+  async stopOrphan(endpointOrName: string): Promise<void> {
+    assertValidOrphanId(endpointOrName);
+
+    const first = await this.runColab(["--config", this.sessionsJsonPath, "stop", endpointOrName], {
+      timeoutMs: COLAB_QUICK_TIMEOUT_MS,
+    });
+    const firstCombined = `${first.stdout}\n${first.stderr}`;
+    if (
+      first.exitCode === 0 ||
+      /not found|no active sessions|does not exist/i.test(firstCombined)
+    ) {
+      await this.enforceConfigPermissions().catch(() => undefined);
+      return;
+    }
+
+    // Best-effort fallback without --config for untracked server-side assignments.
+    const second = await this.runColab(["stop", endpointOrName], {
+      timeoutMs: COLAB_QUICK_TIMEOUT_MS,
+    });
+    const secondCombined = `${second.stdout}\n${second.stderr}`;
+    if (
+      second.exitCode === 0 ||
+      /not found|no active sessions|does not exist/i.test(secondCombined)
+    ) {
+      return;
+    }
+
+    const classified = classifyColabError(secondCombined || firstCombined);
+    this.logger?.warn(
+      { endpointOrName, code: classified.code, message: classified.message },
+      "Best-effort orphan stop returned non-zero exit code",
+    );
+    if (classified.code === "NOT_AUTHENTICATED") {
+      throw new ProviderError(classified.message, {
+        code: classified.code,
+        httpStatus: classified.httpStatus,
+        retryable: false,
+      });
+    }
+  }
+
   async getSessionUrl(sessionName: string): Promise<string | null> {
-    const res = await this.runColab(["--config", this.sessionsJsonPath, "url", "-s", sessionName]);
+    assertValidSessionName(sessionName);
+    const res = await this.runColab(["--config", this.sessionsJsonPath, "url", "-s", sessionName], {
+      timeoutMs: COLAB_QUICK_TIMEOUT_MS,
+    });
     if (res.exitCode !== 0) {
       return null;
     }
@@ -937,7 +1155,8 @@ export class ColabCliProvider implements ComputeProvider {
     gpuPreferences: GpuTier[],
     opts: ProvisionOptions = {},
   ): Promise<ProvisionResult> {
-    await mkdir(this.configDir, { recursive: true, mode: 0o700 });
+    assertValidSessionName(sessionName);
+    await this.enforceConfigPermissions();
     await ensureEd25519Key(this.sshKeyPath);
 
     const preferences: GpuTier[] = gpuPreferences.length > 0 ? gpuPreferences : ["T4"];
@@ -972,7 +1191,10 @@ export class ColabCliProvider implements ComputeProvider {
         });
 
         this.logger?.info({ sessionName, gpu, round }, "Provisioning Colab runtime");
-        const res = await this.runColab(args, { signal: opts.signal });
+        const res = await this.runColab(args, {
+          signal: opts.signal,
+          timeoutMs: COLAB_PROVISION_TIMEOUT_MS,
+        });
         const combined = `${res.stdout}\n${res.stderr}`;
 
         const looksFailed =
@@ -982,6 +1204,7 @@ export class ColabCliProvider implements ComputeProvider {
           );
 
         if (!looksFailed) {
+          await this.enforceConfigPermissions().catch(() => undefined);
           const spec = GPU_SPECS[gpu];
           this.activeSessions.set(sessionName, gpu);
           this.syncCaffeinate();
@@ -1043,6 +1266,11 @@ export class ColabCliProvider implements ComputeProvider {
   }
 
   async stop(sessionName: string): Promise<void> {
+    assertValidSessionName(sessionName);
+
+    // Remove from activeSessions first so no tunnel attempts to reconnect while stopping.
+    this.activeSessions.delete(sessionName);
+
     const tunnels = this.activeTunnels.get(sessionName);
     if (tunnels) {
       const toClose = [...tunnels];
@@ -1051,13 +1279,10 @@ export class ColabCliProvider implements ComputeProvider {
     }
 
     try {
-      const res = await this.runColab([
-        "--config",
-        this.sessionsJsonPath,
-        "stop",
-        "-s",
-        sessionName,
-      ]);
+      const res = await this.runColab(
+        ["--config", this.sessionsJsonPath, "stop", "-s", sessionName],
+        { timeoutMs: COLAB_QUICK_TIMEOUT_MS },
+      );
       const combined = `${res.stdout}\n${res.stderr}`;
       if (res.exitCode !== 0 && !/not found|no active sessions|does not exist/i.test(combined)) {
         const classified = classifyColabError(combined);
@@ -1067,6 +1292,7 @@ export class ColabCliProvider implements ComputeProvider {
           retryable: classified.retryable,
         });
       }
+      await this.enforceConfigPermissions().catch(() => undefined);
     } finally {
       this.activeSessions.delete(sessionName);
       this.syncCaffeinate();
@@ -1078,6 +1304,7 @@ export class ColabCliProvider implements ComputeProvider {
     script: string,
     opts: RunScriptOptions = {},
   ): Promise<RunScriptResult> {
+    assertValidSessionName(sessionName);
     await ensureEd25519Key(this.sshKeyPath);
 
     const headerParts: string[] = [REMOTE_PATH_PREAMBLE];
@@ -1096,7 +1323,7 @@ export class ColabCliProvider implements ComputeProvider {
     const sshArgs = [...this.buildSshArgs(sessionName, ["-T"]), "bash -s"];
     const startMs = Date.now();
     const res = await this.execFn(this.sshBin, sshArgs, {
-      env: buildColabEnv(),
+      env: buildSshEnv(),
       input: fullScript,
       timeoutMs: opts.timeoutMs,
       signal: opts.signal,
@@ -1113,17 +1340,30 @@ export class ColabCliProvider implements ComputeProvider {
   }
 
   async uploadPath(sessionName: string, localPath: string, remotePath: string): Promise<void> {
+    assertValidSessionName(sessionName);
     await ensureEd25519Key(this.sshKeyPath);
 
     const resolvedLocal = path.resolve(expandHome(localPath));
     const stats = await stat(resolvedLocal);
-    const env = buildColabEnv();
+    const tarEnv = buildColabEnv();
+    const sshEnv = buildSshEnv();
 
     let tarArgs: string[];
     let remoteCmd: string;
 
     if (stats.isDirectory()) {
-      tarArgs = ["-czf", "-", "-C", resolvedLocal, "."];
+      tarArgs = [
+        "--exclude=.git",
+        "--exclude=node_modules",
+        "--exclude=.venv",
+        "--exclude=__pycache__",
+        "--exclude=.DS_Store",
+        "-czf",
+        "-",
+        "-C",
+        resolvedLocal,
+        ".",
+      ];
       remoteCmd = `mkdir -p ${shellQuote(remotePath)} && tar -xzf - -C ${shellQuote(remotePath)}`;
     } else {
       const localDir = path.dirname(resolvedLocal);
@@ -1146,32 +1386,58 @@ export class ColabCliProvider implements ComputeProvider {
 
     const sshArgs = [...this.buildSshArgs(sessionName, ["-T"]), remoteCmd];
     await runPipedProcesses(
-      { command: "tar", args: tarArgs, env },
-      { command: this.sshBin, args: sshArgs, env },
+      { command: "tar", args: tarArgs, env: tarEnv },
+      { command: this.sshBin, args: sshArgs, env: sshEnv },
     );
   }
 
   async downloadPath(sessionName: string, remotePath: string, localPath: string): Promise<void> {
+    assertValidSessionName(sessionName);
     await ensureEd25519Key(this.sshKeyPath);
 
     const resolvedLocal = path.resolve(expandHome(localPath));
     await mkdir(resolvedLocal, { recursive: true });
-    const env = buildColabEnv();
+    const tarEnv = buildColabEnv();
+    const sshEnv = buildSshEnv();
 
     const remoteCmd = `tar -czf - -C ${shellQuote(remotePath)} .`;
     const sshArgs = [...this.buildSshArgs(sessionName, ["-T"]), remoteCmd];
 
-    await runPipedProcesses(
-      { command: this.sshBin, args: sshArgs, env },
-      { command: "tar", args: ["-xzf", "-", "-C", resolvedLocal], env },
-    );
+    try {
+      await runPipedProcesses(
+        { command: this.sshBin, args: sshArgs, env: sshEnv },
+        {
+          command: "tar",
+          args: ["-xzf", "-", "--no-same-owner", "--no-same-permissions", "-C", resolvedLocal],
+          env: tarEnv,
+        },
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/unrecognized option|unknown option|illegal option/i.test(msg)) {
+        await runPipedProcesses(
+          { command: this.sshBin, args: sshArgs, env: sshEnv },
+          {
+            command: "tar",
+            args: ["-xzm", "-f", "-", "-C", resolvedLocal],
+            env: tarEnv,
+          },
+        );
+      } else {
+        throw err;
+      }
+    }
+
+    await sanitizeExtractedTree(resolvedLocal);
   }
 
   async openTunnel(
     sessionName: string,
     remotePort: number,
     localPort?: number,
+    opts?: TunnelOptions,
   ): Promise<TunnelHandle> {
+    assertValidSessionName(sessionName);
     await ensureEd25519Key(this.sshKeyPath);
 
     const resolvedLocalPort =
@@ -1188,27 +1454,63 @@ export class ColabCliProvider implements ComputeProvider {
 
     const tunnelState: {
       open: boolean;
+      deadNotified: boolean;
       currentProc: ChildProcess | null;
       reconnectTimer: NodeJS.Timeout | null;
+      stabilityTimer: NodeJS.Timeout | null;
       initialExitError: string | null;
       initialConnected: boolean;
       reconnectAttempt: number;
     } = {
       open: true,
+      deadNotified: false,
       currentProc: null,
       reconnectTimer: null,
+      stabilityTimer: null,
       initialExitError: null,
       initialConnected: false,
       reconnectAttempt: 0,
     };
 
+    let handleRef: TunnelHandle | null = null;
+
+    const markDead = (reason: string) => {
+      tunnelState.open = false;
+      if (tunnelState.reconnectTimer) {
+        clearTimeout(tunnelState.reconnectTimer);
+        tunnelState.reconnectTimer = null;
+      }
+      if (tunnelState.stabilityTimer) {
+        clearTimeout(tunnelState.stabilityTimer);
+        tunnelState.stabilityTimer = null;
+      }
+      if (handleRef) {
+        this.activeTunnels.get(sessionName)?.delete(handleRef);
+      }
+      if (!tunnelState.deadNotified) {
+        tunnelState.deadNotified = true;
+        this.logger?.warn({ sessionName, reason }, "SSH tunnel marked dead; stopping reconnects");
+        opts?.onDead?.(reason);
+      }
+    };
+
     const spawnTunnelProc = () => {
       if (!tunnelState.open) return;
       const proc = spawn(this.sshBin, sshArgs, {
-        env: buildColabEnv() as NodeJS.ProcessEnv,
+        env: buildSshEnv() as NodeJS.ProcessEnv,
         stdio: ["ignore", "pipe", "pipe"],
       });
       tunnelState.currentProc = proc;
+
+      if (tunnelState.initialConnected) {
+        tunnelState.stabilityTimer = setTimeout(() => {
+          tunnelState.stabilityTimer = null;
+          if (tunnelState.open && tunnelState.currentProc === proc) {
+            tunnelState.reconnectAttempt = 0;
+          }
+        }, 10_000);
+        tunnelState.stabilityTimer.unref();
+      }
 
       let stderrBuf = "";
       proc.stderr.on("data", (chunk: Buffer) => {
@@ -1226,6 +1528,10 @@ export class ColabCliProvider implements ComputeProvider {
       });
 
       proc.on("exit", (code, signal) => {
+        if (tunnelState.stabilityTimer) {
+          clearTimeout(tunnelState.stabilityTimer);
+          tunnelState.stabilityTimer = null;
+        }
         if (tunnelState.currentProc === proc) {
           tunnelState.currentProc = null;
         }
@@ -1236,15 +1542,46 @@ export class ColabCliProvider implements ComputeProvider {
           return;
         }
 
+        if (!this.activeSessions.has(sessionName)) {
+          markDead("session_gone");
+          return;
+        }
+
+        if (tunnelState.reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+          markDead("reconnect_exhausted");
+          return;
+        }
+
         tunnelState.reconnectAttempt += 1;
         const backoffMs = Math.min(10_000, 1500 * tunnelState.reconnectAttempt);
         this.logger?.warn(
-          { sessionName, localPort: resolvedLocalPort, remotePort, code, backoffMs },
+          {
+            sessionName,
+            localPort: resolvedLocalPort,
+            remotePort,
+            code,
+            attempt: tunnelState.reconnectAttempt,
+            maxAttempts: MAX_RECONNECT_ATTEMPTS,
+            backoffMs,
+          },
           "SSH tunnel dropped; scheduling reconnect",
         );
         tunnelState.reconnectTimer = setTimeout(() => {
           tunnelState.reconnectTimer = null;
-          spawnTunnelProc();
+          void (async () => {
+            if (!tunnelState.open) return;
+            if (!this.activeSessions.has(sessionName)) {
+              markDead("session_gone");
+              return;
+            }
+            const stillInConfig = await this.isSessionPresentInConfig(sessionName);
+            if (!tunnelState.open) return;
+            if (!stillInConfig) {
+              markDead("session_gone");
+              return;
+            }
+            spawnTunnelProc();
+          })();
         }, backoffMs);
         tunnelState.reconnectTimer.unref();
       });
@@ -1274,6 +1611,7 @@ export class ColabCliProvider implements ComputeProvider {
     if (!tunnelState.initialConnected) {
       tunnelState.open = false;
       if (tunnelState.reconnectTimer) clearTimeout(tunnelState.reconnectTimer);
+      if (tunnelState.stabilityTimer) clearTimeout(tunnelState.stabilityTimer);
       if (tunnelState.currentProc) {
         try {
           tunnelState.currentProc.kill("SIGTERM");
@@ -1300,6 +1638,10 @@ export class ColabCliProvider implements ComputeProvider {
         if (tunnelState.reconnectTimer) {
           clearTimeout(tunnelState.reconnectTimer);
           tunnelState.reconnectTimer = null;
+        }
+        if (tunnelState.stabilityTimer) {
+          clearTimeout(tunnelState.stabilityTimer);
+          tunnelState.stabilityTimer = null;
         }
         const proc = tunnelState.currentProc;
         tunnelState.currentProc = null;
@@ -1329,6 +1671,7 @@ export class ColabCliProvider implements ComputeProvider {
         this.activeTunnels.get(sessionName)?.delete(handle);
       },
     };
+    handleRef = handle;
 
     let set = this.activeTunnels.get(sessionName);
     if (!set) {
@@ -1338,5 +1681,25 @@ export class ColabCliProvider implements ComputeProvider {
     set.add(handle);
 
     return handle;
+  }
+
+  async dispose(): Promise<void> {
+    const allTunnels: TunnelHandle[] = [];
+    for (const set of this.activeTunnels.values()) {
+      for (const handle of set) {
+        allTunnels.push(handle);
+      }
+    }
+    this.activeTunnels.clear();
+    await Promise.allSettled(allTunnels.map((t) => t.close()));
+
+    if (this.caffeinateProc) {
+      try {
+        this.caffeinateProc.kill("SIGTERM");
+      } catch {
+        // Already exited.
+      }
+      this.caffeinateProc = null;
+    }
   }
 }

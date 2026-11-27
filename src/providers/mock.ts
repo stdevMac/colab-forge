@@ -11,6 +11,7 @@ import {
   type RunScriptOptions,
   type RunScriptResult,
   type TunnelHandle,
+  type TunnelOptions,
 } from "./base.js";
 
 // Valid 1x1 PNG (RGBA) encoded as base64
@@ -359,6 +360,7 @@ export class MockComputeProvider implements ComputeProvider {
     sessionName: string,
     remotePort: number,
     localPort?: number,
+    _opts?: TunnelOptions,
   ): Promise<TunnelHandle> {
     const session = this.sessions.get(sessionName);
     const gpu: GpuTier = session?.gpu ?? "T4";
@@ -371,6 +373,12 @@ export class MockComputeProvider implements ComputeProvider {
       if (method === "GET" && urlPath === "/health") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ status: "ok", sessionName, gpu }));
+        return;
+      }
+
+      if (method === "POST" && urlPath === "/_watchdog/touch") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
         return;
       }
 
@@ -512,5 +520,16 @@ export class MockComputeProvider implements ComputeProvider {
     set.add(handle);
 
     return handle;
+  }
+
+  async dispose(): Promise<void> {
+    const allTunnels: TunnelHandle[] = [];
+    for (const set of this.tunnels.values()) {
+      for (const handle of set) {
+        allTunnels.push(handle);
+      }
+    }
+    this.tunnels.clear();
+    await Promise.allSettled(allTunnels.map((t) => t.close()));
   }
 }

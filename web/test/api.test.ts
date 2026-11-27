@@ -146,7 +146,11 @@ describe("api helpers", () => {
     );
 
     const job = await cancelJob("job-42");
-    expect(fetchSpy).toHaveBeenCalledWith("/api/jobs/job-42/cancel", { method: "POST" });
+    expect(fetchSpy).toHaveBeenCalledWith("/api/jobs/job-42/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
     expect(job.state).toBe("cancelled");
   });
 });

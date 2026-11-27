@@ -46,11 +46,30 @@ export interface SessionRecord {
   startedAt: string;
   lastActivityAt: string;
   idleTimeoutSec: number;
+  idleDeadlineAt?: string;
+  inFlightRequests?: number;
+  activeModel?: string;
   estimatedCuSpent: number;
   endpoint: string | null;
   urls: Record<string, string>;
   stage?: SessionStage | string;
   error?: string;
+}
+
+export interface OrphanSession {
+  name: string;
+  gpu?: GpuTier;
+  status: string;
+  endpoint?: string;
+  startedAt?: string;
+}
+
+export interface SecretMetadata {
+  name: string;
+  isSet: boolean;
+  preview?: string;
+  updatedAt?: string;
+  description?: string;
 }
 
 export interface JobMetricPoint {
@@ -98,7 +117,9 @@ export interface CostPolicy {
 
 export interface DaemonStatus {
   usage?: AccountUsage;
+  usageError?: string;
   sessions: SessionRecord[];
+  orphans?: OrphanSession[];
   jobs?: JobRecord[];
   activeJobs?: number;
   totalJobs?: number;
@@ -175,7 +196,7 @@ export interface TranscriptionResult {
 }
 
 export interface ArchivedOutputItem {
-  kind: "image" | "audio" | "transcript" | "other";
+  kind: "image" | "audio" | "music" | "video" | "transcript" | "other";
   filename: string;
   relativePath: string;
   url: string;
@@ -270,6 +291,8 @@ export async function submitJob(body: {
 export async function cancelJob(jobId: string): Promise<JobRecord> {
   const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
   });
   if (!res.ok) throw new Error(await readError(res));
   const data = (await res.json()) as { job: JobRecord };
@@ -290,15 +313,57 @@ export async function extendSession(name: string, extraSeconds = 600): Promise<S
 export async function stopSession(name: string): Promise<{ stopped: boolean; name: string }> {
   const res = await fetch(`/api/sessions/${encodeURIComponent(name)}/stop`, {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
   });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as { stopped: boolean; name: string };
 }
 
 export async function stopAllSessions(): Promise<{ stopped: string[] }> {
-  const res = await fetch("/api/sessions/stop-all", { method: "POST" });
+  const res = await fetch("/api/sessions/stop-all", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as { stopped: string[] };
+}
+
+export async function stopOrphanSession(target: string): Promise<{ stopped: string }> {
+  const res = await fetch(`/api/orphans/${encodeURIComponent(target)}/stop`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as { stopped: string };
+}
+
+export async function fetchSecrets(): Promise<SecretMetadata[]> {
+  const res = await fetch("/api/secrets");
+  if (!res.ok) throw new Error(await readError(res));
+  const data = (await res.json()) as { secrets: SecretMetadata[] };
+  return data.secrets;
+}
+
+export async function saveSecret(name: string, value: string): Promise<SecretMetadata> {
+  const res = await fetch(`/api/secrets/${encodeURIComponent(name)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ value }),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  const data = (await res.json()) as { secret: SecretMetadata };
+  return data.secret;
+}
+
+export async function deleteSecret(name: string): Promise<{ deleted: boolean }> {
+  const res = await fetch(`/api/secrets/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as { deleted: boolean };
 }
 
 export async function generateImage(params: {

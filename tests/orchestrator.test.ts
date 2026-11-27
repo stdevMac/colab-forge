@@ -115,15 +115,18 @@ describe("CostGuard, StateStore & Orchestrator", () => {
       expect(stoppedEarly).toEqual([]);
       expect(orchestrator.listSessions()).toHaveLength(1);
 
-      // Extend by 120s -> total idleTimeoutSec becomes 180s.
+      // Extend by 120s -> idleTimeoutSec remains 60 while idleDeadlineAt advances by ~120s.
       const extended = orchestrator.extendSession(session.name, 120);
-      expect(extended?.idleTimeoutSec).toBe(180);
+      expect(extended?.idleTimeoutSec).toBe(60);
+      expect(extended?.idleDeadlineAt).toBeTruthy();
 
       const extendedBaseMs = Date.parse(extended!.lastActivityAt);
+      const deadlineMs = Date.parse(extended!.idleDeadlineAt!);
+      expect(deadlineMs - extendedBaseMs).toBeGreaterThanOrEqual(170_000);
       expect(await orchestrator.runIdleCheck(extendedBaseMs + 100_000)).toEqual([]);
 
-      // Past 180s -> automatically stopped.
-      const stopped = await orchestrator.runIdleCheck(extendedBaseMs + 185_000);
+      // Past deadline (~180s) -> automatically stopped.
+      const stopped = await orchestrator.runIdleCheck(deadlineMs + 5_000);
       expect(stopped).toEqual([session.name]);
       expect(provider.stopCalls).toContain(session.name);
       expect(orchestrator.listSessions()).toHaveLength(0);

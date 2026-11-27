@@ -1,12 +1,42 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import express, { type Request, type Response, type Router } from "express";
+import express, { type NextFunction, type Request, type Response, type Router } from "express";
 import { ulid } from "ulid";
 import { CostGuardError } from "../core/cost-guard.js";
 import type { Orchestrator } from "../core/orchestrator.js";
+import { assertSafeLocalPath, sanitizeFilename } from "../core/path-safety.js";
+import { redactSensitiveText } from "../core/secrets-store.js";
 import type { GpuTier, SessionRecord } from "../core/types.js";
 import { ProviderError } from "../providers/base.js";
+
+const GENERIC_MODEL_ALIASES = new Set([
+  "llm-serve",
+  "default",
+  "image-flux",
+  "flux",
+  "voice-tts",
+  "kokoro",
+  "tts-1",
+  "tts-1-hd",
+  "whisper-1",
+  "whisper-stt",
+]);
+
+function extractServiceModelParams(model?: string): Record<string, unknown> | undefined {
+  const trimmed = typeof model === "string" ? model.trim() : "";
+  if (!trimmed || GENERIC_MODEL_ALIASES.has(trimmed.toLowerCase())) {
+    return undefined;
+  }
+  return { model: trimmed };
+}
+
+function clampSteps(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  return Math.min(100, Math.max(1, Math.round(value)));
+}
 
 export interface ImageGenerationItem {
   b64_json?: string;
@@ -27,6 +57,7 @@ export interface GenerateImageParams {
   model?: string;
   size?: string;
   steps?: number;
+  num_inference_steps?: number;
   seed?: number;
   n?: number;
   response_format?: string;
@@ -85,7 +116,7 @@ function sendOpenAiError(res: Response, err: unknown): void {
   if (err instanceof CostGuardError) {
     res.status(402).json({
       error: {
-        message: err.message,
+        message: redactSensitiveText(err.message),
         type: "cost_guard_error",
         code: err.code,
       },
@@ -96,8 +127,8 @@ function sendOpenAiError(res: Response, err: unknown): void {
     const status = err.httpStatus ?? (err.retryable ? 503 : 502);
     res.status(status).json({
       error: {
-        message: err.message,
-        type: "provider_error",
+        message: redactSensitiveText(err.message),
+        type: status === 409 ? "conflict_error" : "provider_error",
         code: err.code,
       },
     });
@@ -113,18 +144,47 @@ function sendOpenAiError(res: Response, err: unknown): void {
     const code =
       "code" in err && typeof (err as { code?: unknown }).code === "string"
         ? (err as { code: string }).code
-        : "invalid_request_error";
-    const message = err instanceof Error ? err.message : String(err);
+        : statusCode === 409
+          ? "session_busy"
+          : "invalid_request_error";
+    const message = redactSensitiveText(err instanceof Error ? err.message : String(err));
     res.status(statusCode).json({
       error: {
         message,
-        type: statusCode >= 400 && statusCode < 500 ? "invalid_request_error" : "server_error",
+        type:
+          statusCode === 409
+            ? "conflict_error"
+            : statusCode >= 400 && statusCode < 500
+              ? "invalid_request_error"
+              : "server_error",
         code,
       },
     });
     return;
   }
-  const message = err instanceof Error ? err.message : String(err);
+  const errCode =
+    err &&
+    typeof err === "object" &&
+    "code" in err &&
+    typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code
+      : undefined;
+  const message = redactSensitiveText(err instanceof Error ? err.message : String(err));
+  if (
+    errCode === "SESSION_BUSY" ||
+    errCode === "SERVICE_BUSY" ||
+    errCode === "MODEL_SWITCH_CONFLICT" ||
+    /busy.*(?:another|different)\s+model|in-flight.*model|cannot switch model while/i.test(message)
+  ) {
+    res.status(409).json({
+      error: {
+        message,
+        type: "conflict_error",
+        code: errCode ?? "session_busy",
+      },
+    });
+    return;
+  }
   res.status(500).json({
     error: {
       message,
@@ -161,51 +221,63 @@ export async function generateImageViaOrchestrator(
   payload: ImageGenerationResponse;
   archivedFiles: Array<{ localPath: string; url: string }>;
 }> {
-  const { gpuPreferences, recipeId, ...upstreamBody } = body;
+  const { gpuPreferences, recipeId, ...restBody } = body;
+  const clampedSteps = clampSteps(restBody.num_inference_steps ?? restBody.steps);
+  const upstreamBody: Record<string, unknown> = {
+    ...restBody,
+    ...(clampedSteps !== undefined
+      ? { steps: clampedSteps, num_inference_steps: clampedSteps }
+      : {}),
+  };
+  const serviceParams = extractServiceModelParams(body.model);
   const session = await orchestrator.ensureService(recipeId ?? "image-flux", {
     gpuPreferences,
+    ...(serviceParams ? { params: serviceParams } : {}),
   });
-  orchestrator.touchSession(session.name);
 
   if (!session.endpoint) {
     throw new Error(`Service session "${session.name}" has no active tunnel endpoint.`);
   }
 
-  const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/images/generations`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(upstreamBody),
-  });
+  orchestrator.beginServiceRequest(session.name);
+  try {
+    const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/images/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(upstreamBody),
+    });
 
-  if (!upstream.ok) {
-    const errText = await upstream.text().catch(() => "");
-    throw new Error(
-      `Upstream image worker failed (${upstream.status}): ${errText || upstream.statusText}`,
-    );
-  }
+    if (!upstream.ok) {
+      const errText = await upstream.text().catch(() => "");
+      throw new Error(
+        `Upstream image worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      );
+    }
 
-  const payload = (await upstream.json()) as ImageGenerationResponse;
-  const imagesDir = path.join(orchestrator.getOutputsDir(), "images");
-  await mkdir(imagesDir, { recursive: true });
+    const payload = (await upstream.json()) as ImageGenerationResponse;
+    const imagesDir = path.join(orchestrator.getOutputsDir(), "images");
+    await mkdir(imagesDir, { recursive: true });
 
-  const archivedFiles: Array<{ localPath: string; url: string }> = [];
-  if (Array.isArray(payload.data)) {
-    for (const item of payload.data) {
-      if (typeof item.b64_json === "string" && item.b64_json.length > 0) {
-        const filename = `${ulid()}.png`;
-        const localPath = path.join(imagesDir, filename);
-        const bytes = Buffer.from(item.b64_json, "base64");
-        await writeFile(localPath, bytes);
-        const publicUrl = `/outputs/images/${filename}`;
-        item.local_path = localPath;
-        item.url = publicUrl;
-        archivedFiles.push({ localPath, url: publicUrl });
+    const archivedFiles: Array<{ localPath: string; url: string }> = [];
+    if (Array.isArray(payload.data)) {
+      for (const item of payload.data) {
+        if (typeof item.b64_json === "string" && item.b64_json.length > 0) {
+          const filename = `${ulid()}.png`;
+          const localPath = path.join(imagesDir, filename);
+          const bytes = Buffer.from(item.b64_json, "base64");
+          await writeFile(localPath, bytes);
+          const publicUrl = `/outputs/images/${filename}`;
+          item.local_path = localPath;
+          item.url = publicUrl;
+          archivedFiles.push({ localPath, url: publicUrl });
+        }
       }
     }
-  }
 
-  orchestrator.touchSession(session.name);
-  return { session, payload, archivedFiles };
+    return { session, payload, archivedFiles };
+  } finally {
+    orchestrator.endServiceRequest(session.name);
+  }
 }
 
 export async function generateSpeechViaOrchestrator(
@@ -219,41 +291,46 @@ export async function generateSpeechViaOrchestrator(
   url: string;
 }> {
   const { gpuPreferences, recipeId, ...upstreamBody } = body;
+  const serviceParams = extractServiceModelParams(body.model);
   const session = await orchestrator.ensureService(recipeId ?? "voice-tts", {
     gpuPreferences,
+    ...(serviceParams ? { params: serviceParams } : {}),
   });
-  orchestrator.touchSession(session.name);
 
   if (!session.endpoint) {
     throw new Error(`Service session "${session.name}" has no active tunnel endpoint.`);
   }
 
-  const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/audio/speech`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(upstreamBody),
-  });
+  orchestrator.beginServiceRequest(session.name);
+  try {
+    const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/audio/speech`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(upstreamBody),
+    });
 
-  if (!upstream.ok) {
-    const errText = await upstream.text().catch(() => "");
-    throw new Error(
-      `Upstream TTS worker failed (${upstream.status}): ${errText || upstream.statusText}`,
-    );
+    if (!upstream.ok) {
+      const errText = await upstream.text().catch(() => "");
+      throw new Error(
+        `Upstream TTS worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      );
+    }
+
+    const contentType = upstream.headers.get("content-type") ?? "audio/wav";
+    const audioBuffer = Buffer.from(await upstream.arrayBuffer());
+    const ext = audioExtension(upstreamBody.response_format, contentType);
+    const audioDir = path.join(orchestrator.getOutputsDir(), "audio");
+    await mkdir(audioDir, { recursive: true });
+
+    const filename = `${ulid()}.${ext}`;
+    const localPath = path.join(audioDir, filename);
+    await writeFile(localPath, audioBuffer);
+    const url = `/outputs/audio/${filename}`;
+
+    return { session, audioBuffer, contentType, localPath, url };
+  } finally {
+    orchestrator.endServiceRequest(session.name);
   }
-
-  const contentType = upstream.headers.get("content-type") ?? "audio/wav";
-  const audioBuffer = Buffer.from(await upstream.arrayBuffer());
-  const ext = audioExtension(upstreamBody.response_format, contentType);
-  const audioDir = path.join(orchestrator.getOutputsDir(), "audio");
-  await mkdir(audioDir, { recursive: true });
-
-  const filename = `${ulid()}.${ext}`;
-  const localPath = path.join(audioDir, filename);
-  await writeFile(localPath, audioBuffer);
-  const url = `/outputs/audio/${filename}`;
-
-  orchestrator.touchSession(session.name);
-  return { session, audioBuffer, contentType, localPath, url };
 }
 
 export async function chatCompletionViaOrchestrator(
@@ -264,31 +341,36 @@ export async function chatCompletionViaOrchestrator(
   payload: Record<string, unknown>;
 }> {
   const { gpuPreferences, recipeId, ...upstreamBody } = body;
+  const serviceParams = extractServiceModelParams(body.model);
   const session = await orchestrator.ensureService(recipeId ?? "llm-serve", {
     gpuPreferences,
+    ...(serviceParams ? { params: serviceParams } : {}),
   });
-  orchestrator.touchSession(session.name);
 
   if (!session.endpoint) {
     throw new Error(`Service session "${session.name}" has no active tunnel endpoint.`);
   }
 
-  const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/chat/completions`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ...upstreamBody, stream: false }),
-  });
+  orchestrator.beginServiceRequest(session.name);
+  try {
+    const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...upstreamBody, stream: false }),
+    });
 
-  if (!upstream.ok) {
-    const errText = await upstream.text().catch(() => "");
-    throw new Error(
-      `Upstream LLM worker failed (${upstream.status}): ${errText || upstream.statusText}`,
-    );
+    if (!upstream.ok) {
+      const errText = await upstream.text().catch(() => "");
+      throw new Error(
+        `Upstream LLM worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      );
+    }
+
+    const payload = (await upstream.json()) as Record<string, unknown>;
+    return { session, payload };
+  } finally {
+    orchestrator.endServiceRequest(session.name);
   }
-
-  const payload = (await upstream.json()) as Record<string, unknown>;
-  orchestrator.touchSession(session.name);
-  return { session, payload };
 }
 
 export async function transcribeAudioViaOrchestrator(
@@ -306,12 +388,16 @@ export async function transcribeAudioViaOrchestrator(
 
   const localSourcePath = body.filePath ?? body.audioPath;
   if ((!audioBase64 || audioBase64.trim().length === 0) && localSourcePath) {
-    const resolvedPath = path.resolve(expandHomePath(localSourcePath));
+    const safePath = await assertSafeLocalPath(expandHomePath(localSourcePath), {
+      kind: "file",
+      maxBytes: 100 * 1024 * 1024,
+      label: "Audio file",
+    });
     try {
-      const bytes = await readFile(resolvedPath);
+      const bytes = await readFile(safePath.realPath);
       audioBase64 = bytes.toString("base64");
       if (!filename) {
-        filename = path.basename(resolvedPath);
+        filename = path.basename(safePath.resolvedPath);
       }
     } catch (err) {
       const e = new Error(
@@ -332,11 +418,13 @@ export async function transcribeAudioViaOrchestrator(
     throw e;
   }
 
-  const resolvedFilename = filename && filename.trim().length > 0 ? filename.trim() : "audio.wav";
+  const resolvedFilename =
+    filename && filename.trim().length > 0 ? sanitizeFilename(filename.trim()) : "audio.wav";
+  const serviceParams = extractServiceModelParams(body.model);
   const session = await orchestrator.ensureService(body.recipeId ?? "whisper-stt", {
     gpuPreferences: body.gpuPreferences,
+    ...(serviceParams ? { params: serviceParams } : {}),
   });
-  orchestrator.touchSession(session.name);
 
   if (!session.endpoint) {
     throw new Error(`Service session "${session.name}" has no active tunnel endpoint.`);
@@ -351,64 +439,68 @@ export async function transcribeAudioViaOrchestrator(
     ...(body.response_format ? { response_format: body.response_format } : {}),
   };
 
-  const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/audio/transcriptions`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(upstreamPayload),
-  });
+  orchestrator.beginServiceRequest(session.name);
+  try {
+    const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/audio/transcriptions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(upstreamPayload),
+    });
 
-  if (!upstream.ok) {
-    const errText = await upstream.text().catch(() => "");
-    throw new Error(
-      `Upstream STT worker failed (${upstream.status}): ${errText || upstream.statusText}`,
-    );
+    if (!upstream.ok) {
+      const errText = await upstream.text().catch(() => "");
+      throw new Error(
+        `Upstream STT worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      );
+    }
+
+    const upstreamContentType = (upstream.headers.get("content-type") ?? "").toLowerCase();
+    const wantsPlainText =
+      body.response_format?.toLowerCase() === "text" ||
+      (upstreamContentType.includes("text/plain") && !upstreamContentType.includes("json"));
+
+    let payload: TranscriptionResponse;
+    if (wantsPlainText && !upstreamContentType.includes("json")) {
+      const text = await upstream.text();
+      payload = { text };
+    } else {
+      const rawJson = (await upstream.json()) as Record<string, unknown>;
+      const text = typeof rawJson.text === "string" ? rawJson.text : "";
+      payload = { ...rawJson, text };
+    }
+
+    const transcriptsDir = path.join(orchestrator.getOutputsDir(), "transcripts");
+    await mkdir(transcriptsDir, { recursive: true });
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const archiveFilename = `${stamp}-${ulid()}.json`;
+    const localPath = path.join(transcriptsDir, archiveFilename);
+    const url = `/outputs/transcripts/${archiveFilename}`;
+
+    const archiveRecord = {
+      ...payload,
+      filename: resolvedFilename,
+      ...(body.model ? { model: body.model } : {}),
+      ...(body.language && !payload.language ? { language: body.language } : {}),
+      sessionName: session.name,
+      gpu: session.gpu,
+      createdAt: new Date().toISOString(),
+    };
+    await writeFile(localPath, `${JSON.stringify(archiveRecord, null, 2)}\n`, "utf8");
+
+    payload.local_path = localPath;
+    payload.url = url;
+
+    return {
+      session,
+      payload,
+      localPath,
+      url,
+      isPlainText: body.response_format?.toLowerCase() === "text",
+    };
+  } finally {
+    orchestrator.endServiceRequest(session.name);
   }
-
-  const upstreamContentType = (upstream.headers.get("content-type") ?? "").toLowerCase();
-  const wantsPlainText =
-    body.response_format?.toLowerCase() === "text" ||
-    (upstreamContentType.includes("text/plain") && !upstreamContentType.includes("json"));
-
-  let payload: TranscriptionResponse;
-  if (wantsPlainText && !upstreamContentType.includes("json")) {
-    const text = await upstream.text();
-    payload = { text };
-  } else {
-    const rawJson = (await upstream.json()) as Record<string, unknown>;
-    const text = typeof rawJson.text === "string" ? rawJson.text : "";
-    payload = { ...rawJson, text };
-  }
-
-  const transcriptsDir = path.join(orchestrator.getOutputsDir(), "transcripts");
-  await mkdir(transcriptsDir, { recursive: true });
-
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const archiveFilename = `${stamp}-${ulid()}.json`;
-  const localPath = path.join(transcriptsDir, archiveFilename);
-  const url = `/outputs/transcripts/${archiveFilename}`;
-
-  const archiveRecord = {
-    ...payload,
-    filename: resolvedFilename,
-    ...(body.model ? { model: body.model } : {}),
-    ...(body.language && !payload.language ? { language: body.language } : {}),
-    sessionName: session.name,
-    gpu: session.gpu,
-    createdAt: new Date().toISOString(),
-  };
-  await writeFile(localPath, `${JSON.stringify(archiveRecord, null, 2)}\n`, "utf8");
-
-  payload.local_path = localPath;
-  payload.url = url;
-
-  orchestrator.touchSession(session.name);
-  return {
-    session,
-    payload,
-    localPath,
-    url,
-    isPlainText: body.response_format?.toLowerCase() === "text",
-  };
 }
 
 export function createOpenAiProxyRouter(orchestrator: Orchestrator): Router {
@@ -470,91 +562,129 @@ export function createOpenAiProxyRouter(orchestrator: Orchestrator): Router {
   });
 
   const multipartRaw = express.raw({ type: "multipart/form-data", limit: "50mb" });
-  router.post("/audio/transcriptions", multipartRaw, async (req: Request, res: Response) => {
-    try {
-      let params: TranscribeAudioParams;
-      const contentType = req.headers["content-type"] ?? "";
-
-      if (contentType.toLowerCase().includes("multipart/form-data")) {
-        if (!Buffer.isBuffer(req.body) || req.body.byteLength === 0) {
-          res.status(400).json({
+  router.post(
+    "/audio/transcriptions",
+    (req: Request, res: Response, next: NextFunction) => {
+      multipartRaw(req, res, (err: unknown) => {
+        if (err) {
+          const status =
+            err &&
+            typeof err === "object" &&
+            "status" in err &&
+            typeof (err as { status?: unknown }).status === "number"
+              ? (err as { status: number }).status
+              : 400;
+          res.status(status >= 400 && status < 500 ? status : 400).json({
             error: {
-              message: "Empty or unreadable multipart/form-data request body.",
+              message: `Malformed multipart/form-data request: ${err instanceof Error ? err.message : String(err)}`,
               type: "invalid_request_error",
+              code: "INVALID_MULTIPART",
             },
           });
           return;
         }
-        const bytes = new Uint8Array(req.body.buffer, req.body.byteOffset, req.body.byteLength);
-        const formData = await new globalThis.Response(bytes, {
-          headers: { "content-type": contentType },
-        }).formData();
+        next();
+      });
+    },
+    async (req: Request, res: Response) => {
+      try {
+        let params: TranscribeAudioParams;
+        const contentType = req.headers["content-type"] ?? "";
 
-        const fileEntry = formData.get("file");
-        if (!fileEntry || typeof fileEntry === "string") {
-          res.status(400).json({
-            error: {
-              message: "Missing required multipart field: file",
-              type: "invalid_request_error",
-            },
-          });
-          return;
+        if (contentType.toLowerCase().includes("multipart/form-data")) {
+          if (!Buffer.isBuffer(req.body) || req.body.byteLength === 0) {
+            res.status(400).json({
+              error: {
+                message: "Empty or unreadable multipart/form-data request body.",
+                type: "invalid_request_error",
+                code: "INVALID_MULTIPART",
+              },
+            });
+            return;
+          }
+          const bytes = new Uint8Array(req.body.buffer, req.body.byteOffset, req.body.byteLength);
+          let formData: FormData;
+          try {
+            formData = await new globalThis.Response(bytes, {
+              headers: { "content-type": contentType },
+            }).formData();
+          } catch (parseErr) {
+            res.status(400).json({
+              error: {
+                message: `Malformed multipart/form-data payload: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+                type: "invalid_request_error",
+                code: "INVALID_MULTIPART",
+              },
+            });
+            return;
+          }
+
+          const fileEntry = formData.get("file");
+          if (!fileEntry || typeof fileEntry === "string") {
+            res.status(400).json({
+              error: {
+                message: "Missing required multipart field: file",
+                type: "invalid_request_error",
+              },
+            });
+            return;
+          }
+
+          const audioBuf = Buffer.from(await fileEntry.arrayBuffer());
+          const filename =
+            "name" in fileEntry && typeof fileEntry.name === "string" && fileEntry.name.length > 0
+              ? sanitizeFilename(fileEntry.name)
+              : "audio.wav";
+
+          const getStringField = (key: string): string | undefined => {
+            const val = formData.get(key);
+            return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
+          };
+
+          params = {
+            audio_base64: audioBuf.toString("base64"),
+            filename,
+            model: getStringField("model"),
+            language: getStringField("language"),
+            prompt: getStringField("prompt"),
+            response_format: getStringField("response_format"),
+          };
+        } else {
+          const body = (req.body ?? {}) as TranscribeAudioParams;
+          const hasAudio =
+            (typeof body.audio_base64 === "string" && body.audio_base64.trim().length > 0) ||
+            (typeof body.audioBase64 === "string" && body.audioBase64.trim().length > 0) ||
+            (typeof body.filePath === "string" && body.filePath.trim().length > 0) ||
+            (typeof body.audioPath === "string" && body.audioPath.trim().length > 0);
+          if (!hasAudio) {
+            res.status(400).json({
+              error: {
+                message:
+                  "Missing required audio input: provide multipart 'file', JSON 'audio_base64', or JSON 'filePath'.",
+                type: "invalid_request_error",
+              },
+            });
+            return;
+          }
+          params = body;
         }
 
-        const audioBuf = Buffer.from(await fileEntry.arrayBuffer());
-        const filename =
-          "name" in fileEntry && typeof fileEntry.name === "string" && fileEntry.name.length > 0
-            ? fileEntry.name
-            : "audio.wav";
-
-        const getStringField = (key: string): string | undefined => {
-          const val = formData.get(key);
-          return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
-        };
-
-        params = {
-          audio_base64: audioBuf.toString("base64"),
-          filename,
-          model: getStringField("model"),
-          language: getStringField("language"),
-          prompt: getStringField("prompt"),
-          response_format: getStringField("response_format"),
-        };
-      } else {
-        const body = (req.body ?? {}) as TranscribeAudioParams;
-        const hasAudio =
-          (typeof body.audio_base64 === "string" && body.audio_base64.trim().length > 0) ||
-          (typeof body.audioBase64 === "string" && body.audioBase64.trim().length > 0) ||
-          (typeof body.filePath === "string" && body.filePath.trim().length > 0) ||
-          (typeof body.audioPath === "string" && body.audioPath.trim().length > 0);
-        if (!hasAudio) {
-          res.status(400).json({
-            error: {
-              message:
-                "Missing required audio input: provide multipart 'file', JSON 'audio_base64', or JSON 'filePath'.",
-              type: "invalid_request_error",
-            },
-          });
+        const result = await transcribeAudioViaOrchestrator(orchestrator, params);
+        res.setHeader("X-Colab-Forge-Local-Path", result.localPath);
+        res.setHeader("X-Colab-Forge-Url", result.url);
+        if (result.isPlainText) {
+          res
+            .status(200)
+            .setHeader("Content-Type", "text/plain; charset=utf-8")
+            .send(result.payload.text);
           return;
         }
-        params = body;
+        res.status(200).json(result.payload);
+      } catch (err) {
+        sendOpenAiError(res, err);
       }
-
-      const result = await transcribeAudioViaOrchestrator(orchestrator, params);
-      res.setHeader("X-Colab-Forge-Local-Path", result.localPath);
-      res.setHeader("X-Colab-Forge-Url", result.url);
-      if (result.isPlainText) {
-        res
-          .status(200)
-          .setHeader("Content-Type", "text/plain; charset=utf-8")
-          .send(result.payload.text);
-        return;
-      }
-      res.status(200).json(result.payload);
-    } catch (err) {
-      sendOpenAiError(res, err);
-    }
-  });
+    },
+  );
 
   router.post("/chat/completions", async (req: Request, res: Response) => {
     try {
@@ -570,67 +700,77 @@ export function createOpenAiProxyRouter(orchestrator: Orchestrator): Router {
       }
 
       const { gpuPreferences, recipeId, ...upstreamBody } = body;
+      const serviceParams = extractServiceModelParams(body.model);
       const session = await orchestrator.ensureService(recipeId ?? "llm-serve", {
         gpuPreferences,
+        ...(serviceParams ? { params: serviceParams } : {}),
       });
-      orchestrator.touchSession(session.name);
 
       if (!session.endpoint) {
         throw new Error(`Service session "${session.name}" has no active tunnel endpoint.`);
       }
 
       const abort = new AbortController();
-      req.on("close", () => abort.abort());
-
-      const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/chat/completions`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(upstreamBody),
-        signal: abort.signal,
-      });
-
-      const contentType = upstream.headers.get("content-type") ?? "application/json";
-      const isStream = upstreamBody.stream === true || contentType.includes("text/event-stream");
-
-      if (!upstream.ok) {
-        const errText = await upstream.text().catch(() => "");
-        res.status(upstream.status).json({
-          error: {
-            message: errText || `Upstream LLM error (${upstream.status})`,
-            type: "upstream_error",
-          },
-        });
-        return;
-      }
-
-      if (isStream && upstream.body) {
-        res.status(200);
-        res.setHeader("Content-Type", "text/event-stream");
-        res.setHeader("Cache-Control", "no-cache");
-        res.setHeader("Connection", "keep-alive");
-        res.flushHeaders?.();
-
-        const reader = upstream.body.getReader();
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (res.writableEnded || res.destroyed) break;
-            res.write(Buffer.from(value));
-          }
-        } finally {
-          reader.releaseLock();
-          if (!res.writableEnded) {
-            res.end();
-          }
-          orchestrator.touchSession(session.name);
+      const onResClose = () => {
+        if (!res.writableEnded) {
+          abort.abort();
         }
-        return;
-      }
+      };
+      res.on("close", onResClose);
 
-      const text = await upstream.text();
-      orchestrator.touchSession(session.name);
-      res.status(upstream.status).setHeader("Content-Type", contentType).send(text);
+      orchestrator.beginServiceRequest(session.name);
+      try {
+        const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(upstreamBody),
+          signal: abort.signal,
+        });
+
+        const contentType = upstream.headers.get("content-type") ?? "application/json";
+        const isStream = upstreamBody.stream === true || contentType.includes("text/event-stream");
+
+        if (!upstream.ok) {
+          const errText = await upstream.text().catch(() => "");
+          res.status(upstream.status).json({
+            error: {
+              message: errText || `Upstream LLM error (${upstream.status})`,
+              type: "upstream_error",
+            },
+          });
+          return;
+        }
+
+        if (isStream && upstream.body) {
+          res.status(200);
+          res.setHeader("Content-Type", "text/event-stream");
+          res.setHeader("Cache-Control", "no-cache");
+          res.setHeader("Connection", "keep-alive");
+          res.flushHeaders?.();
+
+          const reader = upstream.body.getReader();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (res.writableEnded || res.destroyed) break;
+              res.write(Buffer.from(value));
+            }
+          } finally {
+            reader.releaseLock();
+            if (!res.writableEnded) {
+              res.end();
+            }
+          }
+          return;
+        }
+
+        const text = await upstream.text();
+        res.status(upstream.status).setHeader("Content-Type", contentType).send(text);
+      } finally {
+        res.off("close", onResClose);
+        orchestrator.endServiceRequest(session.name);
+      }
     } catch (err) {
       if (res.headersSent) {
         if (!res.writableEnded) res.end();

@@ -7,6 +7,7 @@
 import { DEFAULT_REMOTE_PORT, defineRecipe, z } from "../src/core/recipe-api.js";
 import {
   REMOTE_WORKER_LOG_FILE,
+  REMOTE_WORKER_PID_FILE,
   assertSafeRemotePort,
   buildColabPreamble,
   buildRemoteWatchdogPython,
@@ -28,12 +29,15 @@ function buildWhisperWorkerPython(
 ): string {
   const watchdogCode = buildRemoteWatchdogPython(idleTimeoutSec);
 
-  return `import base64
+  return `import asyncio
+import base64
+import functools
 import inspect
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import Any, Optional
 
 import torch
@@ -53,6 +57,12 @@ _engine: Any = None
 _backend: str = "uninitialized"
 _loaded_model: str = REQUESTED_MODEL
 _fallback_reason: Optional[str] = None
+_transcribe_lock = threading.Lock()
+
+
+def _is_english_only_model(model_id: str) -> bool:
+    lower = (model_id or "").strip().lower()
+    return lower.endswith(".en") or ".en" in lower
 
 
 def _resolve_hf_whisper_model(model_name: str) -> str:
@@ -131,6 +141,7 @@ def _load_transformers_backend(reason: Optional[str] = None):
 
     _backend = "transformers"
     _loaded_model = hf_model
+    touch_heartbeat()
     return _engine
 
 
@@ -162,6 +173,7 @@ def _load_backend():
                 _backend = "faster-whisper"
                 _loaded_model = REQUESTED_MODEL
                 _fallback_reason = None
+                touch_heartbeat()
                 return _engine
             except Exception as err:
                 last_err = err
@@ -265,58 +277,75 @@ def _transcribe_file(
     language: Optional[str] = None,
     prompt: Optional[str] = None,
 ) -> dict[str, Any]:
-    engine = _load_backend()
     waveform, sr, duration = _read_audio_waveform(file_path, target_sr=16000)
 
-    if _backend == "faster-whisper":
-        kwargs: dict[str, Any] = {}
-        if language:
-            kwargs["language"] = language
-        if prompt:
-            kwargs["initial_prompt"] = prompt
+    with _transcribe_lock:
+        engine = _load_backend()
+        english_only = _is_english_only_model(_loaded_model) or _is_english_only_model(
+            REQUESTED_MODEL
+        )
+
+        if _backend == "faster-whisper":
+            kwargs: dict[str, Any] = {}
+            if language and not english_only:
+                kwargs["language"] = language
+            if prompt:
+                kwargs["initial_prompt"] = prompt
+            try:
+                # Pass pre-decoded 16kHz float32 waveform to bypass PyAV open(metadata_errors=...) bugs.
+                segments, info = engine.transcribe(waveform, **kwargs)
+                text = " ".join(
+                    seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()
+                ).strip()
+                detected_lang = (
+                    "en" if english_only else (getattr(info, "language", None) or language or "en")
+                )
+                fw_duration = round(float(getattr(info, "duration", 0.0) or 0.0), 3)
+                return {
+                    "text": text,
+                    "language": detected_lang,
+                    "duration": fw_duration or duration,
+                }
+            except Exception as fw_rt_err:
+                engine = _load_transformers_backend(f"faster-whisper runtime error: {fw_rt_err}")
+                english_only = _is_english_only_model(_loaded_model) or _is_english_only_model(
+                    REQUESTED_MODEL
+                )
+
+        # transformers ASR fallback
+        generate_kwargs: dict[str, Any] = {}
+        if language and not english_only:
+            generate_kwargs["language"] = language
+        call_kwargs: dict[str, Any] = {}
+        if generate_kwargs:
+            call_kwargs["generate_kwargs"] = generate_kwargs
+        if duration > 30.0:
+            call_kwargs["return_timestamps"] = True
+
         try:
-            # Pass pre-decoded 16kHz float32 waveform to bypass PyAV open(metadata_errors=...) bugs.
-            segments, info = engine.transcribe(waveform, **kwargs)
-            text = " ".join(
-                seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()
-            ).strip()
-            detected_lang = getattr(info, "language", None) or language or "en"
-            fw_duration = round(float(getattr(info, "duration", 0.0) or 0.0), 3)
-            return {
-                "text": text,
-                "language": detected_lang,
-                "duration": fw_duration or duration,
-            }
-        except Exception as fw_rt_err:
-            engine = _load_transformers_backend(f"faster-whisper runtime error: {fw_rt_err}")
+            result = engine({"array": waveform, "sampling_rate": sr}, **call_kwargs)
+        except Exception:
+            result = engine(file_path, **call_kwargs)
 
-    # transformers ASR fallback
-    generate_kwargs: dict[str, Any] = {}
-    if language:
-        generate_kwargs["language"] = language
-    call_kwargs: dict[str, Any] = {}
-    if generate_kwargs:
-        call_kwargs["generate_kwargs"] = generate_kwargs
-    if duration > 30.0:
-        call_kwargs["return_timestamps"] = True
-
-    try:
-        result = engine({"array": waveform, "sampling_rate": sr}, **call_kwargs)
-    except Exception:
-        result = engine(file_path, **call_kwargs)
-
-    text = str(result.get("text", "") if isinstance(result, dict) else result).strip()
-    return {
-        "text": text,
-        "language": language or "en",
-        "duration": duration,
-    }
+        text = str(result.get("text", "") if isinstance(result, dict) else result).strip()
+        return {
+            "text": text,
+            "language": "en" if english_only else (language or "en"),
+            "duration": duration,
+        }
 
 
 @app.on_event("startup")
 def _on_startup() -> None:
     start_watchdog_thread()
     _load_backend()
+    touch_heartbeat()
+
+
+@app.post("/_watchdog/touch")
+def watchdog_touch():
+    touch_heartbeat()
+    return {"ok": True}
 
 
 @app.get("/health")
@@ -420,7 +449,11 @@ async def transcribe_audio(request: Request):
             tmp_file.write(audio_bytes)
             tmp_path = tmp_file.name
 
-        result = _transcribe_file(tmp_path, language=language, prompt=prompt)
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(
+            None,
+            functools.partial(_transcribe_file, tmp_path, language=language, prompt=prompt),
+        )
     except HTTPException:
         raise
     except Exception as err:
@@ -513,7 +546,9 @@ export const whisperSttRecipe = defineRecipe({
       workerPy,
       "__COLAB_FORGE_WHISPER_EOF__",
       `nohup python3 -u /tmp/colab_forge_whisper_worker.py > ${REMOTE_WORKER_LOG_FILE} 2>&1 < /dev/null &`,
-      `echo "colab-forge whisper-stt worker started (pid=$!, bind=127.0.0.1:${port})"`,
+      "WORKER_PID=$!",
+      `echo "$WORKER_PID" > ${REMOTE_WORKER_PID_FILE}`,
+      `echo "colab-forge whisper-stt worker started (pid=$WORKER_PID, bind=127.0.0.1:${port})"`,
     ].join("\n");
   },
 });

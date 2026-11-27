@@ -15,6 +15,12 @@ import {
 import { CostGuardError } from "../core/cost-guard.js";
 import type { JobEvent, Orchestrator } from "../core/orchestrator.js";
 import {
+  type SafePathResult,
+  assertSafeLocalPath,
+  isSafeOutputExtension,
+} from "../core/path-safety.js";
+import { SECRET_NAME_RE, redactSensitiveText } from "../core/secrets-store.js";
+import {
   CostPolicySchema,
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
@@ -49,6 +55,11 @@ const SubmitJobBodySchema = z.object({
 
 const PreflightDatasetBodySchema = z.object({
   dataset: z.string().trim().min(1),
+  textField: z.string().trim().min(1).optional(),
+});
+
+const SetSecretBodySchema = z.object({
+  value: z.string().trim().min(1),
 });
 
 export interface DatasetPreflightResult {
@@ -60,6 +71,8 @@ export interface DatasetPreflightResult {
 }
 
 const TERMINAL_STATES = new Set<JobState>(["completed", "failed", "cancelled"]);
+const LOCAL_DATASET_EXT_RE = /\.(jsonl|json|csv)$/i;
+type DatasetRecordFormat = "text" | "messages" | "instruction" | "prompt";
 
 function expandHomePath(rawPath: string): string {
   if (rawPath === "~") return os.homedir();
@@ -75,16 +88,20 @@ function looksLikeLocalPath(dataset: string): boolean {
     dataset.startsWith(".") ||
     dataset.startsWith("/") ||
     dataset.startsWith("~") ||
-    /\.jsonl?$/i.test(dataset)
+    LOCAL_DATASET_EXT_RE.test(dataset)
   ) {
     return true;
   }
   return existsSync(path.resolve(expanded));
 }
 
-function detectJsonlRecordFormat(
+function detectDatasetRecordFormat(
   record: Record<string, unknown>,
-): "text" | "messages" | "instruction" | null {
+  textField?: string,
+): DatasetRecordFormat | null {
+  if (textField && typeof record[textField] === "string" && record[textField].trim().length > 0) {
+    return "text";
+  }
   if (typeof record.text === "string" && record.text.trim().length > 0) {
     return "text";
   }
@@ -110,69 +127,24 @@ function detectJsonlRecordFormat(
   ) {
     return "instruction";
   }
+  if (
+    typeof record.prompt === "string" &&
+    record.prompt.trim().length > 0 &&
+    typeof record.completion === "string"
+  ) {
+    return "prompt";
+  }
   return null;
 }
 
-export async function preflightDatasetInput(dataset: string): Promise<DatasetPreflightResult> {
-  const trimmed = dataset.trim();
-  if (!trimmed) {
-    return { ok: false, isLocal: false, error: "Dataset path or Hugging Face ID is required." };
-  }
-
-  if (!looksLikeLocalPath(trimmed)) {
-    // Hugging Face Hub dataset IDs look like "org/name" (or canonical single-name IDs).
-    if (/^[a-zA-Z0-9._-]+(\/[a-zA-Z0-9._-]+)?$/.test(trimmed)) {
-      return { ok: true, isLocal: false, format: "huggingface" };
-    }
-    return {
-      ok: false,
-      isLocal: false,
-      error: `Invalid dataset identifier "${trimmed}". Provide a local .jsonl file path or a Hugging Face dataset ID (e.g. "org/dataset-name").`,
-    };
-  }
-
-  const resolvedPath = path.resolve(expandHomePath(trimmed));
-  let fileInfo: Awaited<ReturnType<typeof stat>>;
-  try {
-    fileInfo = await stat(resolvedPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === "ENOENT") {
-      return {
-        ok: false,
-        isLocal: true,
-        error: `Dataset file not found: ${trimmed}`,
-      };
-    }
-    return {
-      ok: false,
-      isLocal: true,
-      error: `Unable to access dataset file "${trimmed}": ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-
-  if (!fileInfo.isFile()) {
-    return {
-      ok: false,
-      isLocal: true,
-      error: `Dataset path is not a file: ${trimmed}`,
-    };
-  }
-
-  let rawContent: string;
-  try {
-    rawContent = await readFile(resolvedPath, "utf8");
-  } catch (err) {
-    return {
-      ok: false,
-      isLocal: true,
-      error: `Dataset file is not readable: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-
+function validateJsonlContent(
+  rawContent: string,
+  trimmed: string,
+  textField?: string,
+): DatasetPreflightResult {
   const lines = rawContent.split(/\r?\n/);
   let lineCount = 0;
-  const formats = new Set<"text" | "messages" | "instruction">();
+  const formats = new Set<DatasetRecordFormat>();
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]?.trim() ?? "";
@@ -198,12 +170,13 @@ export async function preflightDatasetInput(dataset: string): Promise<DatasetPre
       };
     }
 
-    const fmt = detectJsonlRecordFormat(parsed as Record<string, unknown>);
+    const fmt = detectDatasetRecordFormat(parsed as Record<string, unknown>, textField);
     if (!fmt) {
+      const customHint = textField ? `a non-empty "${textField}" string, ` : "";
       return {
         ok: false,
         isLocal: true,
-        error: `Line ${i + 1}: Record must include a non-empty "text" string, a non-empty "messages" array of {role, content}, or "instruction" and "output" strings.`,
+        error: `Line ${i + 1}: Record must include ${customHint}a non-empty "text" string, a non-empty "messages" array of {role, content}, "instruction" and "output" strings, or "prompt" and "completion" strings.`,
       };
     }
     formats.add(fmt);
@@ -226,6 +199,127 @@ export async function preflightDatasetInput(dataset: string): Promise<DatasetPre
   };
 }
 
+export async function preflightDatasetInput(
+  dataset: string,
+  textField?: string,
+): Promise<DatasetPreflightResult> {
+  const trimmed = dataset.trim();
+  if (!trimmed) {
+    return { ok: false, isLocal: false, error: "Dataset path or Hugging Face ID is required." };
+  }
+
+  if (!looksLikeLocalPath(trimmed)) {
+    // Hugging Face Hub dataset IDs look like "org/name" (or canonical single-name IDs).
+    if (/^[a-zA-Z0-9._-]+(\/[a-zA-Z0-9._-]+)?$/.test(trimmed)) {
+      return { ok: true, isLocal: false, format: "huggingface" };
+    }
+    return {
+      ok: false,
+      isLocal: false,
+      error: `Invalid dataset identifier "${trimmed}". Provide a local .jsonl/.json/.csv file path or a Hugging Face dataset ID (e.g. "org/dataset-name").`,
+    };
+  }
+
+  let safePath: SafePathResult;
+  try {
+    safePath = await assertSafeLocalPath(expandHomePath(trimmed), {
+      kind: "file",
+      maxBytes: 50 * 1024 * 1024,
+      label: "Dataset file",
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      isLocal: true,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  let rawContent: string;
+  try {
+    rawContent = await readFile(safePath.realPath, "utf8");
+  } catch (err) {
+    return {
+      ok: false,
+      isLocal: true,
+      error: `Dataset file is not readable: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const lowerExt = path.extname(safePath.realPath).toLowerCase();
+  if (lowerExt === ".csv") {
+    const nonEmptyLines = rawContent
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    if (nonEmptyLines.length < 2) {
+      return {
+        ok: false,
+        isLocal: true,
+        error: `CSV dataset file "${trimmed}" must contain a header row and at least one data row.`,
+      };
+    }
+    return {
+      ok: true,
+      isLocal: true,
+      lineCount: nonEmptyLines.length - 1,
+      format: "csv",
+    };
+  }
+
+  if (lowerExt === ".json") {
+    try {
+      const parsedWhole = JSON.parse(rawContent) as unknown;
+      if (Array.isArray(parsedWhole)) {
+        if (parsedWhole.length === 0) {
+          return {
+            ok: false,
+            isLocal: true,
+            error: `Dataset file "${trimmed}" is empty (no JSON records found).`,
+          };
+        }
+        const formats = new Set<DatasetRecordFormat>();
+        for (let i = 0; i < parsedWhole.length; i++) {
+          const entry = parsedWhole[i];
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+            return {
+              ok: false,
+              isLocal: true,
+              error: `Record ${i + 1}: Expected a JSON object.`,
+            };
+          }
+          const fmt = detectDatasetRecordFormat(entry as Record<string, unknown>, textField);
+          if (!fmt) {
+            const customHint = textField ? `a non-empty "${textField}" string, ` : "";
+            return {
+              ok: false,
+              isLocal: true,
+              error: `Record ${i + 1}: Record must include ${customHint}a non-empty "text" string, a non-empty "messages" array of {role, content}, "instruction" and "output" strings, or "prompt" and "completion" strings.`,
+            };
+          }
+          formats.add(fmt);
+        }
+        const format = formats.size === 1 ? [...formats][0]! : "mixed";
+        return {
+          ok: true,
+          isLocal: true,
+          lineCount: parsedWhole.length,
+          format,
+        };
+      }
+      return {
+        ok: false,
+        isLocal: true,
+        error: `JSON dataset file "${trimmed}" must be a JSON array of objects (or use .jsonl).`,
+      };
+    } catch {
+      // Fall back to JSONL parsing for newline-delimited .json files
+    }
+  }
+
+  return validateJsonlContent(rawContent, trimmed, textField);
+}
+
 function sendApiError(res: Response, err: unknown): void {
   if (err instanceof z.ZodError) {
     res.status(400).json({
@@ -236,7 +330,7 @@ function sendApiError(res: Response, err: unknown): void {
   }
   if (err instanceof CostGuardError) {
     res.status(402).json({
-      error: err.message,
+      error: redactSensitiveText(err.message),
       code: err.code,
     });
     return;
@@ -244,7 +338,7 @@ function sendApiError(res: Response, err: unknown): void {
   if (err instanceof ProviderError) {
     const status = err.httpStatus ?? (err.retryable ? 503 : 500);
     res.status(status).json({
-      error: err.message,
+      error: redactSensitiveText(err.message),
       code: err.code,
     });
     return;
@@ -260,14 +354,14 @@ function sendApiError(res: Response, err: unknown): void {
       "code" in err && typeof (err as { code?: unknown }).code === "string"
         ? (err as { code: string }).code
         : undefined;
-    const message = err instanceof Error ? err.message : String(err);
+    const message = redactSensitiveText(err instanceof Error ? err.message : String(err));
     res.status(statusCode).json({
       error: message,
       ...(code ? { code } : {}),
     });
     return;
   }
-  const message = err instanceof Error ? err.message : String(err);
+  const message = redactSensitiveText(err instanceof Error ? err.message : String(err));
   const status = /unknown recipe|not found/i.test(message) ? 404 : 500;
   res.status(status).json({ error: message });
 }
@@ -285,7 +379,7 @@ const CLIENT_LABELS: Record<ConnectClientId, string> = {
 };
 
 interface ListedOutputFile {
-  kind: "image" | "audio" | "transcript" | "other";
+  kind: "image" | "audio" | "music" | "video" | "transcript" | "other";
   filename: string;
   relativePath: string;
   url: string;
@@ -294,10 +388,14 @@ interface ListedOutputFile {
   createdAt: string;
 }
 
-function classifyOutputKind(filename: string): ListedOutputFile["kind"] {
+function classifyOutputKind(filename: string, relativePath?: string): ListedOutputFile["kind"] {
   const ext = path.extname(filename).toLowerCase();
+  const relLower = (relativePath ?? "").toLowerCase();
   if ([".png", ".jpg", ".jpeg", ".webp"].includes(ext)) return "image";
-  if ([".wav", ".mp3", ".ogg", ".flac", ".m4a"].includes(ext)) return "audio";
+  if ([".mp4", ".webm"].includes(ext) || relLower.startsWith("videos/")) return "video";
+  if ([".wav", ".mp3", ".ogg", ".flac", ".m4a"].includes(ext)) {
+    return relLower.startsWith("music/") ? "music" : "audio";
+  }
   if ([".txt", ".json", ".srt", ".vtt"].includes(ext)) return "transcript";
   return "other";
 }
@@ -321,6 +419,7 @@ async function listArchivedOutputs(outputsDir: string, limit = 40): Promise<List
       if (entry.isDirectory()) {
         await walk(full, rel, depth + 1);
       } else if (entry.isFile()) {
+        if (!isSafeOutputExtension(entry.name)) continue;
         try {
           const st = await stat(full);
           const encodedRel = rel
@@ -328,7 +427,7 @@ async function listArchivedOutputs(outputsDir: string, limit = 40): Promise<List
             .map((seg) => encodeURIComponent(seg))
             .join("/");
           results.push({
-            kind: classifyOutputKind(entry.name),
+            kind: classifyOutputKind(entry.name, rel),
             filename: entry.name,
             relativePath: rel,
             url: `/outputs/${encodedRel}`,
@@ -377,8 +476,15 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
   const router = express.Router();
   const startedAtMs = Date.now();
   const version = opts.version ?? "0.1.0";
-  const effectivePort = opts.port ?? DEFAULT_DAEMON_PORT;
-  const defaultMcpUrl = `http://${DEFAULT_DAEMON_HOST}:${effectivePort}/mcp`;
+  const resolveMcpUrl = (req?: Request): string => {
+    const port =
+      opts.port && opts.port > 0
+        ? opts.port
+        : req?.socket?.localPort && req.socket.localPort > 0
+          ? req.socket.localPort
+          : DEFAULT_DAEMON_PORT;
+    return `http://${DEFAULT_DAEMON_HOST}:${port}/mcp`;
+  };
 
   router.get("/health", (_req: Request, res: Response) => {
     res.json({
@@ -439,8 +545,64 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
   router.post("/preflight/dataset", async (req: Request, res: Response) => {
     try {
       const parsed = PreflightDatasetBodySchema.parse(req.body ?? {});
-      const result = await preflightDatasetInput(parsed.dataset);
+      const result = await preflightDatasetInput(parsed.dataset, parsed.textField);
       res.status(200).json(result);
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  });
+
+  router.get("/secrets", async (_req: Request, res: Response) => {
+    try {
+      const secrets = await orchestrator.secretsStore.listMetadata();
+      res.json({ secrets });
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  });
+
+  router.put("/secrets/:name", async (req: Request, res: Response) => {
+    try {
+      const name = String(req.params.name ?? "").trim();
+      if (!SECRET_NAME_RE.test(name)) {
+        res.status(400).json({
+          error: `Invalid secret name "${name}". Must match ${SECRET_NAME_RE.source}.`,
+        });
+        return;
+      }
+      const parsed = SetSecretBodySchema.parse(req.body ?? {});
+      const secret = await orchestrator.secretsStore.set(name, parsed.value);
+      res.json({ secret });
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  });
+
+  router.delete("/secrets/:name", async (req: Request, res: Response) => {
+    try {
+      const name = String(req.params.name ?? "").trim();
+      if (!SECRET_NAME_RE.test(name)) {
+        res.status(400).json({
+          error: `Invalid secret name "${name}". Must match ${SECRET_NAME_RE.source}.`,
+        });
+        return;
+      }
+      const deleted = await orchestrator.secretsStore.delete(name);
+      res.json({ deleted });
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  });
+
+  router.post("/orphans/:target/stop", async (req: Request, res: Response) => {
+    try {
+      const target = String(req.params.target ?? "").trim();
+      if (!target) {
+        res.status(400).json({ error: "Missing orphan GPU target." });
+        return;
+      }
+      await orchestrator.stopOrphan(target);
+      res.json({ stopped: target });
     } catch (err) {
       sendApiError(res, err);
     }
@@ -524,8 +686,8 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
     const rawLimit = req.query.limit;
     const limit =
       typeof rawLimit === "string" && /^\d+$/.test(rawLimit)
-        ? Number.parseInt(rawLimit, 10)
-        : undefined;
+        ? Math.min(200, Math.max(1, Number.parseInt(rawLimit, 10)))
+        : 50;
     res.json({ jobs: orchestrator.listJobs(limit) });
   });
 
@@ -539,7 +701,7 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
     res.json({ job });
   });
 
-  router.get("/jobs/:id/events", (req: Request, res: Response) => {
+  const streamJobEventsHandler = (req: Request, res: Response) => {
     const id = String(req.params.id ?? "");
     const job = orchestrator.getJob(id);
     if (!job) {
@@ -612,7 +774,10 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
     }, 15_000);
     keepAlive.unref();
 
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearInterval(keepAlive);
       unsubscribe();
     };
@@ -627,8 +792,11 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
       }
     });
 
-    req.on("close", cleanup);
-  });
+    res.on("close", cleanup);
+  };
+
+  router.get("/jobs/:id/events", streamJobEventsHandler);
+  router.get("/jobs/:id/logs", streamJobEventsHandler);
 
   router.post("/jobs/:id/cancel", async (req: Request, res: Response) => {
     try {
@@ -658,8 +826,9 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
     }
   });
 
-  router.get("/clients", (_req: Request, res: Response) => {
+  router.get("/clients", (req: Request, res: Response) => {
     try {
+      const defaultMcpUrl = resolveMcpUrl(req);
       res.json({
         mcpUrl: defaultMcpUrl,
         clients: inspectClientStatuses(defaultMcpUrl),
@@ -678,13 +847,18 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
         });
         return;
       }
-      const url =
-        typeof req.body?.url === "string" && req.body.url.trim().length > 0
-          ? req.body.url.trim()
-          : defaultMcpUrl;
+      const defaultMcpUrl = resolveMcpUrl(req);
+      if (req.body?.url !== undefined) {
+        if (typeof req.body.url !== "string" || req.body.url.trim() !== defaultMcpUrl) {
+          res.status(400).json({
+            error: `Custom MCP URLs are not permitted via HTTP API. Expected "${defaultMcpUrl}".`,
+          });
+          return;
+        }
+      }
       const result = applyClientConnect({
         client: rawClient,
-        url,
+        url: defaultMcpUrl,
         remove: false,
       });
       res.json({
@@ -709,6 +883,7 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
         });
         return;
       }
+      const defaultMcpUrl = resolveMcpUrl(req);
       const result = applyClientConnect({
         client: rawClient,
         url: defaultMcpUrl,

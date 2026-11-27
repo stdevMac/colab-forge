@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
@@ -12,10 +13,12 @@ import {
 import type { CostGuard } from "./cost-guard.js";
 import type { RecipeBuildContext, RecipePlugin, SerializedRecipeSpec } from "./recipe-api.js";
 import type { RecipeRegistry } from "./recipes/registry.js";
+import { SecretsStore, redactSensitiveParams, redactSensitiveText } from "./secrets-store.js";
 import type { StateStore } from "./state-store.js";
 import {
   type AccountUsage,
   type AuthStatus,
+  type CostPolicy,
   DEFAULT_COST_POLICY,
   DEFAULT_DAEMON_PORT,
   DEFAULT_REMOTE_PORT,
@@ -26,15 +29,28 @@ import {
   type JobMetricPoint,
   type JobRecord,
   type JobState,
+  type OrphanSession,
   type SessionRecord,
   type TraySummary,
 } from "./types.js";
+
+export class ServiceConflictError extends Error {
+  readonly statusCode = 409;
+  readonly code = "SERVICE_BUSY_MODEL_MISMATCH";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "ServiceConflictError";
+  }
+}
 
 export interface OrchestratorOptions {
   provider: ComputeProvider;
   registry: RecipeRegistry;
   costGuard: CostGuard;
   stateStore: StateStore;
+  secretsStore?: SecretsStore;
+  configDir?: string;
   runsDir?: string;
   outputsDir?: string;
   watchdogIntervalMs?: number;
@@ -63,16 +79,40 @@ export interface JobEvent {
   data: unknown;
 }
 
+export interface StatusEvent {
+  type: "session_dead" | "session_stopped" | "orphans_updated";
+  timestamp: string;
+  data: unknown;
+}
+
 interface ManagedSession {
   record: SessionRecord;
   tunnel?: TunnelHandle;
+}
+
+interface InFlightService {
+  promise: Promise<SessionRecord>;
+  abortController: AbortController;
+  sessionName: string;
+  recipeId: string;
 }
 
 const DEFAULT_WATCHDOG_INTERVAL_MS = 15_000;
 const DEFAULT_HEALTH_POLL_INTERVAL_MS = 500;
 const DEFAULT_HEALTH_TIMEOUT_MS = 300_000;
 const MAX_IN_MEMORY_LOGS = 2000;
+const METRIC_PERSIST_INTERVAL_MS = 2_000;
+const ORPHAN_CACHE_TTL_MS = 15_000;
+const IN_FLIGHT_ABORT_WAIT_MS = 5_000;
 const TERMINAL_JOB_STATES = new Set<JobState>(["completed", "failed", "cancelled"]);
+const SERVICE_CONFIG_PARAM_KEYS = [
+  "model",
+  "quantization",
+  "voice",
+  "modelSize",
+  "dtype",
+  "maxModelLen",
+] as const;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -81,8 +121,47 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
+async function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw new ProviderError("Operation cancelled", { code: "CANCELLED", retryable: false });
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref();
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new ProviderError("Operation cancelled", { code: "CANCELLED", retryable: false }));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return redactSensitiveText(err instanceof Error ? err.message : String(err));
+}
+
+function computeServiceConfig(params: Record<string, unknown>): {
+  activeModel?: string;
+  configKey: string;
+} {
+  const activeModel =
+    typeof params.model === "string" && params.model.trim().length > 0
+      ? params.model.trim()
+      : undefined;
+  const keyEntries: Record<string, unknown> = {};
+  for (const key of SERVICE_CONFIG_PARAM_KEYS) {
+    if (params[key] !== undefined) {
+      keyEntries[key] = params[key];
+    }
+  }
+  const configKey = createHash("sha256")
+    .update(JSON.stringify(keyEntries))
+    .digest("hex")
+    .slice(0, 16);
+  return { activeModel, configKey };
 }
 
 function isAbortError(err: unknown, signal?: AbortSignal): boolean {
@@ -121,6 +200,8 @@ function fallbackParseProgressLine(
 }
 
 export class Orchestrator {
+  public readonly secretsStore: SecretsStore;
+
   private readonly provider: ComputeProvider;
   private readonly registry: RecipeRegistry;
   private readonly costGuard: CostGuard;
@@ -134,17 +215,22 @@ export class Orchestrator {
   private readonly startedAtMs = Date.now();
 
   private readonly sessions = new Map<string, ManagedSession>();
-  private readonly inFlightServices = new Map<string, Promise<SessionRecord>>();
+  private readonly inFlightServices = new Map<string, InFlightService>();
   private readonly jobPromises = new Map<string, Promise<JobRecord>>();
   private readonly jobAborts = new Map<string, AbortController>();
   private readonly jobEvents = new EventEmitter();
+  private readonly statusEvents = new EventEmitter();
   private watchdogTimer: NodeJS.Timeout | null = null;
+  private idleCheckInFlight = false;
+  private cachedOrphans: OrphanSession[] = [];
+  private lastOrphansCheckedAtMs = 0;
 
   constructor(opts: OrchestratorOptions) {
     this.provider = opts.provider;
     this.registry = opts.registry;
     this.costGuard = opts.costGuard;
     this.stateStore = opts.stateStore;
+    this.secretsStore = opts.secretsStore ?? new SecretsStore(opts.configDir);
     this.runsDir = opts.runsDir ?? path.resolve(process.cwd(), "runs");
     this.outputsDir = opts.outputsDir ?? path.resolve(process.cwd(), "outputs");
     const policyIdleSec = opts.costGuard.getPolicy().defaultServiceIdleSec;
@@ -157,6 +243,31 @@ export class Orchestrator {
     this.healthTimeoutMs = opts.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
     this.logger = opts.logger ?? pino({ enabled: false });
     this.jobEvents.setMaxListeners(100);
+    this.statusEvents.setMaxListeners(100);
+  }
+
+  async init(): Promise<void> {
+    await this.secretsStore.load().catch((err) => {
+      this.logger.warn({ err: errorMessage(err) }, "failed to load secrets store");
+    });
+
+    // Reconcile any stale non-terminal jobs left behind by a previous daemon shutdown.
+    const now = new Date().toISOString();
+    const persistedJobs = this.stateStore.listJobs();
+    for (const job of persistedJobs) {
+      if (!TERMINAL_JOB_STATES.has(job.state) && !this.jobPromises.has(job.jobId)) {
+        const reconciled: JobRecord = {
+          ...job,
+          state: "failed",
+          error: "Interrupted by previous daemon shutdown",
+          finishedAt: now,
+          updatedAt: now,
+        };
+        await this.stateStore.saveJob(reconciled);
+      }
+    }
+
+    await this.refreshOrphans(true).catch(() => undefined);
   }
 
   getRunsDir(): string {
@@ -169,6 +280,12 @@ export class Orchestrator {
 
   getCostGuard(): CostGuard {
     return this.costGuard;
+  }
+
+  async updatePolicy(patch: Partial<CostPolicy>): Promise<CostPolicy> {
+    const updated = this.costGuard.updatePolicy(patch);
+    await this.stateStore.savePolicy(updated);
+    return updated;
   }
 
   listRecipes(): SerializedRecipeSpec[] {
@@ -186,6 +303,46 @@ export class Orchestrator {
   listSessions(): SessionRecord[] {
     const nowMs = Date.now();
     return [...this.sessions.values()].map((managed) => this.snapshotSession(managed, nowMs));
+  }
+
+  getOrphans(): OrphanSession[] {
+    return this.cachedOrphans.map((o) => ({ ...o }));
+  }
+
+  async refreshOrphans(force = false): Promise<OrphanSession[]> {
+    const nowMs = Date.now();
+    if (!force && nowMs - this.lastOrphansCheckedAtMs < ORPHAN_CACHE_TTL_MS) {
+      return this.getOrphans();
+    }
+
+    const providerSessions = await this.provider.listSessions();
+    const orphans: OrphanSession[] = providerSessions
+      .filter((s) => s.orphaned === true)
+      .map((s) => ({
+        name: s.name,
+        ...(s.gpu ? { gpu: s.gpu } : {}),
+        status: s.status,
+        ...(s.endpoint ? { endpoint: s.endpoint } : {}),
+        ...(s.startedAt ? { startedAt: s.startedAt } : {}),
+      }));
+
+    this.cachedOrphans = orphans;
+    this.lastOrphansCheckedAtMs = Date.now();
+    return this.getOrphans();
+  }
+
+  async stopOrphan(endpointOrName: string): Promise<void> {
+    if (this.provider.stopOrphan) {
+      await this.provider.stopOrphan(endpointOrName);
+    } else {
+      await this.provider.stop(endpointOrName);
+    }
+    this.cachedOrphans = this.cachedOrphans.filter(
+      (o) => o.endpoint !== endpointOrName && o.name !== endpointOrName,
+    );
+    this.costGuard.invalidateUsageCache();
+    await this.refreshOrphans(true).catch(() => undefined);
+    this.emitStatusEvent("orphans_updated", { orphans: this.getOrphans() });
   }
 
   getSession(nameOrRecipeId: string): SessionRecord | undefined {
@@ -208,36 +365,74 @@ export class Orchestrator {
     };
   }
 
+  subscribeStatusEvents(listener: (event: StatusEvent) => void): () => void {
+    this.statusEvents.on("status", listener);
+    return () => {
+      this.statusEvents.off("status", listener);
+    };
+  }
+
   async ensureService(recipeId: string, opts: EnsureServiceOptions = {}): Promise<SessionRecord> {
     const recipe = this.registry.require(recipeId);
     if (recipe.spec.kind !== "service") {
       throw new Error(`Recipe "${recipeId}" is a ${recipe.spec.kind}, not a service.`);
     }
 
+    const existingInFlight = this.inFlightServices.get(recipeId);
+    if (existingInFlight) {
+      const session = await existingInFlight.promise;
+      if (!this.hasModelMismatch(session, opts.params)) {
+        this.touchSession(session.name);
+        return this.getSession(session.name) ?? session;
+      }
+      // Re-evaluate once the in-flight boot completes if caller explicitly requested a different model.
+      return this.ensureService(recipeId, opts);
+    }
+
     const existing = this.findReadyService(recipeId);
+    let sessionToStop: string | null = null;
     if (existing) {
-      if (!this.costGuard.isSessionOverCap(existing.record)) {
+      const overCap = this.costGuard.isSessionOverCap(existing.record);
+      const modelMismatch = this.hasModelMismatch(existing.record, opts.params);
+
+      if (!overCap && !modelMismatch) {
         this.touchSession(existing.record.name);
         return this.snapshotSession(existing);
       }
-      await this.stopSession(existing.record.name);
+
+      if (modelMismatch && (existing.record.inFlightRequests ?? 0) > 0) {
+        const requestedModel = String(opts.params?.model ?? "").trim();
+        throw new ServiceConflictError(
+          `Service "${recipeId}" is currently busy handling ${existing.record.inFlightRequests} in-flight request(s) with model "${existing.record.activeModel}" and cannot switch to "${requestedModel}". Wait for active requests to finish or stop the session first.`,
+        );
+      }
+
+      sessionToStop = existing.record.name;
     }
 
-    const existingInFlight = this.inFlightServices.get(recipeId);
-    if (existingInFlight) {
-      return existingInFlight.then((session) => {
-        this.touchSession(session.name);
-        return this.getSession(session.name) ?? session;
-      });
-    }
+    // Register the in-flight slot synchronously BEFORE awaiting stopSession/bootService
+    // so concurrent callers serialize cleanly onto the same teardown + reboot cycle.
+    const abortController = new AbortController();
+    const sessionName = `cf-${recipe.spec.id}-${ulid().slice(-8).toLowerCase()}`;
 
-    const bootPromise = this.bootService(recipe, opts).finally(() => {
-      if (this.inFlightServices.get(recipeId) === bootPromise) {
+    const bootPromise = (async () => {
+      if (sessionToStop) {
+        await this.stopSession(sessionToStop);
+      }
+      return this.bootService(recipe, opts, sessionName, abortController);
+    })().finally(() => {
+      const current = this.inFlightServices.get(recipeId);
+      if (current?.promise === bootPromise) {
         this.inFlightServices.delete(recipeId);
       }
     });
 
-    this.inFlightServices.set(recipeId, bootPromise);
+    this.inFlightServices.set(recipeId, {
+      promise: bootPromise,
+      abortController,
+      sessionName,
+      recipeId,
+    });
     return bootPromise;
   }
 
@@ -265,7 +460,7 @@ export class Orchestrator {
       jobId,
       recipeId: recipe.spec.id,
       state: "queued",
-      params: validatedParams,
+      params: redactSensitiveParams(validatedParams),
       metrics: [],
       progress: 0,
       artifactsDir,
@@ -342,10 +537,26 @@ export class Orchestrator {
     return cancelled;
   }
 
+  beginServiceRequest(sessionName: string): void {
+    const managed = this.sessions.get(sessionName);
+    if (!managed) return;
+    const nowMs = Date.now();
+    managed.record.inFlightRequests = (managed.record.inFlightRequests ?? 0) + 1;
+    this.bumpSessionActivity(managed.record, nowMs);
+  }
+
+  endServiceRequest(sessionName: string): void {
+    const managed = this.sessions.get(sessionName);
+    if (!managed) return;
+    const nowMs = Date.now();
+    managed.record.inFlightRequests = Math.max(0, (managed.record.inFlightRequests ?? 1) - 1);
+    this.bumpSessionActivity(managed.record, nowMs);
+  }
+
   touchSession(sessionName: string): SessionRecord | undefined {
     const managed = this.sessions.get(sessionName);
     if (!managed) return undefined;
-    managed.record.lastActivityAt = new Date().toISOString();
+    this.bumpSessionActivity(managed.record, Date.now());
     return this.snapshotSession(managed);
   }
 
@@ -353,14 +564,57 @@ export class Orchestrator {
     const managed = this.findManagedSession(nameOrRecipeId);
     if (!managed) return undefined;
     const increment = Math.max(0, Math.trunc(extraSeconds));
-    managed.record.idleTimeoutSec += increment;
-    managed.record.lastActivityAt = new Date().toISOString();
+    const nowMs = Date.now();
+    const lastActivityMs = Date.parse(managed.record.lastActivityAt);
+    const currentDeadlineMs = managed.record.idleDeadlineAt
+      ? Date.parse(managed.record.idleDeadlineAt)
+      : Number.isFinite(lastActivityMs)
+        ? lastActivityMs + managed.record.idleTimeoutSec * 1000
+        : nowMs;
+    const baseDeadlineMs = Number.isFinite(currentDeadlineMs)
+      ? Math.max(nowMs, currentDeadlineMs)
+      : nowMs;
+
+    managed.record.idleDeadlineAt = new Date(baseDeadlineMs + increment * 1000).toISOString();
+    managed.record.lastActivityAt = new Date(nowMs).toISOString();
+
+    if (managed.record.localPort > 0) {
+      const touchUrl = `http://127.0.0.1:${managed.record.localPort}/_watchdog/touch`;
+      void fetch(touchUrl, {
+        method: "POST",
+        signal: AbortSignal.timeout(2_000),
+      }).catch(() => undefined);
+    }
+
     return this.snapshotSession(managed);
   }
 
   async stopSession(nameOrRecipeId: string): Promise<boolean> {
+    let cancelledInFlight = false;
+    const matchingInFlight: InFlightService[] = [];
+    for (const entry of this.inFlightServices.values()) {
+      if (entry.sessionName === nameOrRecipeId || entry.recipeId === nameOrRecipeId) {
+        matchingInFlight.push(entry);
+      }
+    }
+
+    for (const entry of matchingInFlight) {
+      cancelledInFlight = true;
+      entry.abortController.abort(new Error("Session stopped by user"));
+      await Promise.race([entry.promise.catch(() => undefined), sleep(IN_FLIGHT_ABORT_WAIT_MS)]);
+      if (!this.sessions.has(entry.sessionName)) {
+        await this.provider.stop(entry.sessionName).catch((err) => {
+          this.logger.warn(
+            { sessionName: entry.sessionName, err: errorMessage(err) },
+            "failed to stop aborted in-flight session",
+          );
+        });
+        this.costGuard.invalidateUsageCache();
+      }
+    }
+
     const managed = this.findManagedSession(nameOrRecipeId);
-    if (!managed) return false;
+    if (!managed) return cancelledInFlight;
 
     const sessionName = managed.record.name;
     managed.record.status = "stopping";
@@ -380,16 +634,32 @@ export class Orchestrator {
       this.costGuard.invalidateUsageCache();
     }
 
+    this.emitStatusEvent("session_stopped", { sessionName });
     return true;
   }
 
-  async stopAllSessions(): Promise<string[]> {
+  async stopAllSessions(opts: { includeOrphans?: boolean } = {}): Promise<string[]> {
+    const includeOrphans = opts.includeOrphans ?? true;
+
     for (const controller of this.jobAborts.values()) {
       controller.abort(new Error("All sessions stopped"));
     }
 
-    const names = [...this.sessions.keys()];
+    const inFlightEntries = [...this.inFlightServices.values()];
+    for (const entry of inFlightEntries) {
+      entry.abortController.abort(new Error("All sessions stopped"));
+    }
+    if (inFlightEntries.length > 0) {
+      await Promise.race([
+        Promise.allSettled(inFlightEntries.map((e) => e.promise)),
+        sleep(IN_FLIGHT_ABORT_WAIT_MS),
+      ]);
+    }
+
     const stopped: string[] = [];
+    const stoppedSet = new Set<string>();
+
+    const names = [...this.sessions.keys()];
     for (const name of names) {
       const didStop = await this.stopSession(name).catch((err) => {
         this.logger.warn({ sessionName: name, err: errorMessage(err) }, "failed to stop session");
@@ -397,72 +667,122 @@ export class Orchestrator {
       });
       if (didStop) {
         stopped.push(name);
+        stoppedSet.add(name);
       }
     }
+
+    // Guarantee provider.stop() ran for any aborted in-flight sessions not already stopped.
+    for (const entry of inFlightEntries) {
+      if (!stoppedSet.has(entry.sessionName)) {
+        await this.provider.stop(entry.sessionName).catch(() => undefined);
+        stopped.push(entry.sessionName);
+        stoppedSet.add(entry.sessionName);
+      }
+    }
+
+    if (includeOrphans) {
+      await this.refreshOrphans(true).catch(() => undefined);
+      const orphans = this.getOrphans();
+      for (const orphan of orphans) {
+        const target = orphan.endpoint ?? orphan.name;
+        if (stoppedSet.has(target)) continue;
+        try {
+          await this.stopOrphan(target);
+          stopped.push(target);
+          stoppedSet.add(target);
+        } catch (err) {
+          this.logger.warn(
+            { orphan: target, err: errorMessage(err) },
+            "failed to stop orphan session",
+          );
+        }
+      }
+    }
+
     return stopped;
   }
 
+  async checkIdleAndCaps(nowMs = Date.now()): Promise<string[]> {
+    return this.runIdleCheck(nowMs);
+  }
+
   async runIdleCheck(nowMs = Date.now()): Promise<string[]> {
-    const stopped: string[] = [];
-    const entries = [...this.sessions.values()];
+    if (this.idleCheckInFlight) {
+      return [];
+    }
+    this.idleCheckInFlight = true;
+    try {
+      const stopped: string[] = [];
+      const entries = [...this.sessions.values()];
 
-    for (const managed of entries) {
-      const { record } = managed;
-      if (record.status === "stopping" || record.status === "stopped") {
-        continue;
-      }
+      for (const managed of entries) {
+        const { record } = managed;
+        if (record.status === "stopping" || record.status === "stopped") {
+          continue;
+        }
 
-      record.estimatedCuSpent = this.costGuard.estimateSessionCu(
-        record.gpu,
-        record.startedAt,
-        nowMs,
-      );
-
-      const lastActivityMs = Date.parse(record.lastActivityAt);
-      const isIdleExpired =
-        record.kind === "service" &&
-        record.status === "ready" &&
-        record.idleTimeoutSec > 0 &&
-        Number.isFinite(lastActivityMs) &&
-        nowMs - lastActivityMs >= record.idleTimeoutSec * 1000;
-
-      const isOverCap = this.costGuard.isSessionOverCap(record, nowMs);
-
-      if (isIdleExpired || isOverCap) {
-        const reason = isOverCap ? "maxSessionCu cap reached" : "idle timeout exceeded";
-        this.logger.info(
-          {
-            sessionName: record.name,
-            recipeId: record.recipeId,
-            estimatedCuSpent: record.estimatedCuSpent,
-            reason,
-          },
-          "auto-stopping session",
+        record.estimatedCuSpent = this.costGuard.estimateSessionCu(
+          record.gpu,
+          record.startedAt,
+          nowMs,
         );
 
-        if (record.kind === "job") {
-          for (const [jobId, controller] of this.jobAborts.entries()) {
-            const job = this.stateStore.getJob(jobId);
-            if (job?.sessionName === record.name) {
-              controller.abort(new Error(`Session stopped: ${reason}`));
+        const lastActivityMs = Date.parse(record.lastActivityAt);
+        const deadlineMs = record.idleDeadlineAt
+          ? Date.parse(record.idleDeadlineAt)
+          : Number.isFinite(lastActivityMs)
+            ? lastActivityMs + record.idleTimeoutSec * 1000
+            : Number.NaN;
+        const hasInFlightRequests = (record.inFlightRequests ?? 0) > 0;
+
+        const isIdleExpired =
+          !hasInFlightRequests &&
+          record.kind === "service" &&
+          record.status === "ready" &&
+          record.idleTimeoutSec > 0 &&
+          Number.isFinite(deadlineMs) &&
+          nowMs >= deadlineMs;
+
+        const isOverCap = this.costGuard.isSessionOverCap(record, nowMs);
+
+        if (isIdleExpired || isOverCap) {
+          const reason = isOverCap ? "maxSessionCu cap reached" : "idle timeout exceeded";
+          this.logger.info(
+            {
+              sessionName: record.name,
+              recipeId: record.recipeId,
+              estimatedCuSpent: record.estimatedCuSpent,
+              reason,
+            },
+            "auto-stopping session",
+          );
+
+          if (record.kind === "job") {
+            for (const [jobId, controller] of this.jobAborts.entries()) {
+              const job = this.stateStore.getJob(jobId);
+              if (job?.sessionName === record.name) {
+                controller.abort(new Error(`Session stopped: ${reason}`));
+              }
             }
           }
-        }
 
-        const didStop = await this.stopSession(record.name).catch((err) => {
-          this.logger.warn(
-            { sessionName: record.name, err: errorMessage(err) },
-            "watchdog failed to stop session",
-          );
-          return false;
-        });
-        if (didStop) {
-          stopped.push(record.name);
+          const didStop = await this.stopSession(record.name).catch((err) => {
+            this.logger.warn(
+              { sessionName: record.name, err: errorMessage(err) },
+              "watchdog failed to stop session",
+            );
+            return false;
+          });
+          if (didStop) {
+            stopped.push(record.name);
+          }
         }
       }
-    }
 
-    return stopped;
+      return stopped;
+    } finally {
+      this.idleCheckInFlight = false;
+    }
   }
 
   startWatchdog(): void {
@@ -484,26 +804,39 @@ export class Orchestrator {
 
   async shutdown(): Promise<void> {
     this.stopWatchdog();
-    if (this.costGuard.getPolicy().stopOnDaemonExit) {
-      await this.stopAllSessions();
-      await Promise.allSettled([...this.jobPromises.values()]);
-      return;
-    }
-    for (const managed of this.sessions.values()) {
-      if (managed.tunnel) {
-        await managed.tunnel.close().catch(() => undefined);
-        managed.tunnel = undefined;
+    try {
+      if (this.costGuard.getPolicy().stopOnDaemonExit) {
+        await this.stopAllSessions({ includeOrphans: false });
+        await Promise.allSettled([...this.jobPromises.values()]);
+      } else {
+        for (const entry of this.inFlightServices.values()) {
+          entry.abortController.abort(new Error("Daemon shutting down"));
+        }
+        for (const managed of this.sessions.values()) {
+          if (managed.tunnel) {
+            await managed.tunnel.close().catch(() => undefined);
+            managed.tunnel = undefined;
+          }
+        }
       }
+    } finally {
+      await this.provider.dispose?.();
     }
   }
 
   async getStatus(meta?: { port?: number; version?: string }): Promise<DaemonStatus> {
     const sessions = this.listSessions();
     const jobs = this.listJobs(50);
+    await this.refreshOrphans(false).catch(() => undefined);
+    const orphans = this.getOrphans();
+
     let usage: AccountUsage;
+    let usageError: string | undefined;
     try {
       usage = await this.costGuard.getUsage(false);
-    } catch {
+      usageError = this.costGuard.getLastUsageError();
+    } catch (err) {
+      usageError = redactSensitiveText(this.costGuard.getLastUsageError() ?? errorMessage(err));
       usage = {
         balanceCu: 0,
         burnRateCuHr: 0,
@@ -514,7 +847,9 @@ export class Orchestrator {
 
     return {
       usage,
+      ...(usageError ? { usageError } : {}),
       sessions,
+      orphans,
       jobs,
       policy: this.costGuard.getPolicy(),
       version: meta?.version ?? "0.1.0",
@@ -529,6 +864,7 @@ export class Orchestrator {
       (s) => s.status === "ready" || s.status === "provisioning" || s.status === "bootstrapping",
     ).length;
     const activeJobsCount = this.listJobs().filter((j) => !TERMINAL_JOB_STATES.has(j.state)).length;
+    const orphansCount = this.cachedOrphans.length;
 
     try {
       const usage = await this.costGuard.getUsage(false);
@@ -538,16 +874,22 @@ export class Orchestrator {
         burnRateCuHr: usage.burnRateCuHr,
         activeSessionsCount,
         activeJobsCount,
+        orphansCount,
         sessions,
         checkedAt: usage.checkedAt,
       };
-    } catch {
+    } catch (err) {
+      const usageError = redactSensitiveText(
+        this.costGuard.getLastUsageError() ?? errorMessage(err),
+      );
       return {
         status: "error",
         balanceCu: 0,
         burnRateCuHr: 0,
         activeSessionsCount,
         activeJobsCount,
+        orphansCount,
+        usageError,
         sessions,
         checkedAt: new Date().toISOString(),
       };
@@ -557,7 +899,14 @@ export class Orchestrator {
   private async bootService(
     recipe: RecipePlugin,
     opts: EnsureServiceOptions,
+    sessionName: string,
+    abortController: AbortController,
   ): Promise<SessionRecord> {
+    const signal = abortController.signal;
+    if (signal.aborted) {
+      throw new ProviderError("Service startup cancelled", { code: "CANCELLED", retryable: false });
+    }
+
     const validatedParams = recipe.spec.paramsSchema.parse(opts.params ?? {}) as Record<
       string,
       unknown
@@ -582,8 +931,13 @@ export class Orchestrator {
 
     await this.costGuard.assertCanProvision(gpuPreferences);
 
-    const sessionName = `cf-${recipe.spec.id}-${ulid().slice(-8).toLowerCase()}`;
-    const now = new Date().toISOString();
+    if (signal.aborted) {
+      throw new ProviderError("Service startup cancelled", { code: "CANCELLED", retryable: false });
+    }
+
+    const { activeModel, configKey } = computeServiceConfig(validatedParams);
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
     const record: SessionRecord = {
       name: sessionName,
       recipeId: recipe.spec.id,
@@ -595,6 +949,11 @@ export class Orchestrator {
       startedAt: now,
       lastActivityAt: now,
       idleTimeoutSec,
+      idleDeadlineAt:
+        idleTimeoutSec > 0 ? new Date(nowMs + idleTimeoutSec * 1000).toISOString() : undefined,
+      inFlightRequests: 0,
+      ...(activeModel ? { activeModel } : {}),
+      configKey,
       estimatedCuSpent: 0,
       endpoint: null,
       urls: {},
@@ -604,19 +963,23 @@ export class Orchestrator {
     const managed: ManagedSession = { record };
     this.sessions.set(sessionName, managed);
 
+    let provisionAttempted = false;
     let provisioned = false;
 
     try {
+      provisionAttempted = true;
       const prov = await this.provider.provision(sessionName, gpuPreferences, {
         waitOnBusy: opts.waitOnBusy,
+        signal,
       });
       provisioned = true;
       record.gpu = prov.gpu;
       record.startedAt = prov.provisionedAt;
-      record.lastActivityAt = new Date().toISOString();
+      this.bumpSessionActivity(record, Date.now());
       record.status = "bootstrapping";
       record.stage = "bootstrapping";
 
+      const env = await this.buildRecipeEnv(validatedParams);
       const ctx: RecipeBuildContext = {
         sessionName,
         gpu: prov.gpu,
@@ -625,14 +988,20 @@ export class Orchestrator {
         idleTimeoutSec,
         remoteWorkDir: `/content/colab-forge/${sessionName}`,
         remoteOutputDir: recipe.remoteOutputDir ?? "/content/output",
+        env,
       };
 
       const bootstrapScript = recipe.buildBootstrapScript(validatedParams, ctx);
       if (bootstrapScript.trim().length > 0) {
-        const bootRes = await this.provider.runRemoteScript(sessionName, bootstrapScript);
+        const bootRes = await this.provider.runRemoteScript(sessionName, bootstrapScript, {
+          signal,
+          env,
+        });
         if (bootRes.exitCode !== 0) {
           throw new Error(
-            `Bootstrap failed for ${recipe.spec.id} (exit ${bootRes.exitCode}): ${bootRes.stderr || bootRes.stdout}`,
+            redactSensitiveText(
+              `Bootstrap failed for ${recipe.spec.id} (exit ${bootRes.exitCode}): ${bootRes.stderr || bootRes.stdout}`,
+            ),
           );
         }
       }
@@ -642,16 +1011,31 @@ export class Orchestrator {
       if (runScript.trim().length > 0) {
         const runRes = await this.provider.runRemoteScript(sessionName, runScript, {
           background: true,
+          signal,
+          env,
         });
         if (runRes.exitCode !== 0) {
           throw new Error(
-            `Worker startup failed for ${recipe.spec.id} (exit ${runRes.exitCode}): ${runRes.stderr || runRes.stdout}`,
+            redactSensitiveText(
+              `Worker startup failed for ${recipe.spec.id} (exit ${runRes.exitCode}): ${runRes.stderr || runRes.stdout}`,
+            ),
           );
         }
       }
 
+      if (signal.aborted) {
+        throw new ProviderError("Service startup cancelled", {
+          code: "CANCELLED",
+          retryable: false,
+        });
+      }
+
       record.stage = "opening-tunnel";
-      const tunnel = await this.provider.openTunnel(sessionName, remotePort);
+      const tunnel = await this.provider.openTunnel(sessionName, remotePort, undefined, {
+        onDead: (reason) => {
+          this.handleTunnelDead(sessionName, reason);
+        },
+      });
       managed.tunnel = tunnel;
       record.localPort = tunnel.localPort;
       record.endpoint = tunnel.url;
@@ -659,11 +1043,16 @@ export class Orchestrator {
 
       const normalizedHealthPath = healthPath.startsWith("/") ? healthPath : `/${healthPath}`;
       const healthUrl = `${tunnel.url.replace(/\/$/, "")}${normalizedHealthPath}`;
-      await this.waitForHealth(healthUrl, sessionName);
+      await this.waitForHealth(healthUrl, sessionName, signal);
 
+      const readyNowMs = Date.now();
       record.status = "ready";
       record.stage = "ready";
-      record.lastActivityAt = new Date().toISOString();
+      record.inFlightRequests = 0;
+      record.lastActivityAt = new Date(readyNowMs).toISOString();
+      if (record.idleTimeoutSec > 0) {
+        record.idleDeadlineAt = new Date(readyNowMs + record.idleTimeoutSec * 1000).toISOString();
+      }
       record.urls = {
         base: tunnel.url,
         health: healthUrl,
@@ -678,7 +1067,7 @@ export class Orchestrator {
         await managed.tunnel.close().catch(() => undefined);
         managed.tunnel = undefined;
       }
-      if (provisioned) {
+      if (provisioned || (provisionAttempted && isAbortError(err, signal))) {
         await this.provider.stop(sessionName).catch(() => undefined);
       }
       this.sessions.delete(sessionName);
@@ -687,22 +1076,43 @@ export class Orchestrator {
     }
   }
 
-  private async waitForHealth(healthUrl: string, sessionName?: string): Promise<void> {
+  private async waitForHealth(
+    healthUrl: string,
+    sessionName?: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
     const deadline = Date.now() + this.healthTimeoutMs;
     let lastError = "service did not respond";
     let nextLivenessCheckMs = Date.now() + 10_000;
 
     while (Date.now() < deadline) {
+      if (signal?.aborted) {
+        throw new ProviderError("Service startup cancelled", {
+          code: "CANCELLED",
+          retryable: false,
+        });
+      }
+
       try {
+        const timeoutSignal = AbortSignal.timeout(
+          Math.min(3000, Math.max(500, deadline - Date.now())),
+        );
+        const fetchSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
         const res = await fetch(healthUrl, {
           method: "GET",
-          signal: AbortSignal.timeout(Math.min(3000, Math.max(500, deadline - Date.now()))),
+          signal: fetchSignal,
         });
         if (res.ok) {
           return;
         }
         lastError = `HTTP ${res.status}`;
       } catch (err) {
+        if (signal?.aborted) {
+          throw new ProviderError("Service startup cancelled", {
+            code: "CANCELLED",
+            retryable: false,
+          });
+        }
         lastError = errorMessage(err);
       }
 
@@ -717,10 +1127,12 @@ export class Orchestrator {
               "  tail -n 40 /tmp/colab_forge_worker.log 2>/dev/null || true",
               "fi",
             ].join("\n"),
-            { timeoutMs: 10_000 },
+            { timeoutMs: 10_000, signal },
           );
           if (check.stdout.includes("COLAB_FORGE_WORKER_DEAD")) {
-            const logTail = check.stdout.replace("COLAB_FORGE_WORKER_DEAD", "").trim();
+            const logTail = redactSensitiveText(
+              check.stdout.replace("COLAB_FORGE_WORKER_DEAD", "").trim(),
+            );
             throw new ProviderError(
               `Remote worker exited before becoming healthy${logTail ? `:\n${logTail}` : ""}`,
               { code: "UNKNOWN", retryable: false },
@@ -729,14 +1141,14 @@ export class Orchestrator {
         } catch (checkErr) {
           if (
             checkErr instanceof ProviderError &&
-            checkErr.message.includes("Remote worker exited")
+            (checkErr.code === "CANCELLED" || checkErr.message.includes("Remote worker exited"))
           ) {
             throw checkErr;
           }
         }
       }
 
-      await sleep(this.healthPollIntervalMs);
+      await sleepWithSignal(this.healthPollIntervalMs, signal);
     }
 
     let remoteTail = "";
@@ -745,10 +1157,10 @@ export class Orchestrator {
         const logRes = await this.provider.runRemoteScript(
           sessionName,
           "tail -n 30 /tmp/colab_forge_worker.log 2>/dev/null || true",
-          { timeoutMs: 10_000 },
+          { timeoutMs: 10_000, signal },
         );
         if (logRes.stdout.trim()) {
-          remoteTail = `\nRemote worker log:\n${logRes.stdout.trim()}`;
+          remoteTail = `\nRemote worker log:\n${redactSensitiveText(logRes.stdout.trim())}`;
         }
       } catch {
         // Ignore diagnostics failure on timeout.
@@ -774,14 +1186,41 @@ export class Orchestrator {
   ): Promise<JobRecord> {
     const signal = abortController.signal;
     let sessionName: string | undefined;
+    let provisionAttempted = false;
     let provisioned = false;
     let provisionResult: ProvisionResult | undefined;
+    let lastMetricPersistMs = 0;
+    let pendingMetricTimer: NodeJS.Timeout | null = null;
+
+    const clearPendingMetricTimer = () => {
+      if (pendingMetricTimer !== null) {
+        clearTimeout(pendingMetricTimer);
+        pendingMetricTimer = null;
+      }
+    };
+
+    const scheduleMetricPersist = () => {
+      const nowMs = Date.now();
+      const elapsed = nowMs - lastMetricPersistMs;
+      if (elapsed >= METRIC_PERSIST_INTERVAL_MS) {
+        clearPendingMetricTimer();
+        lastMetricPersistMs = nowMs;
+        void this.stateStore.saveJob(job).catch(() => undefined);
+      } else if (pendingMetricTimer === null) {
+        pendingMetricTimer = setTimeout(() => {
+          pendingMetricTimer = null;
+          lastMetricPersistMs = Date.now();
+          void this.stateStore.saveJob(job).catch(() => undefined);
+        }, METRIC_PERSIST_INTERVAL_MS - elapsed);
+        pendingMetricTimer.unref();
+      }
+    };
 
     const appendLog = (stream: JobLogStream, line: string) => {
       const entry: JobLogEntry = {
         timestamp: new Date().toISOString(),
         stream,
-        line,
+        line: redactSensitiveText(line),
       };
       job.logs ??= [];
       job.logs.push(entry);
@@ -793,10 +1232,15 @@ export class Orchestrator {
     };
 
     const transition = async (state: JobState, patch: Partial<JobRecord> = {}) => {
+      clearPendingMetricTimer();
       const now = new Date().toISOString();
       job.state = state;
       job.updatedAt = now;
       Object.assign(job, patch);
+      if (job.error) {
+        job.error = redactSensitiveText(job.error);
+      }
+      lastMetricPersistMs = Date.now();
       await this.stateStore.saveJob(job);
       this.emitJobEvent(job.jobId, "state", {
         state: job.state,
@@ -818,6 +1262,7 @@ export class Orchestrator {
         startedAt: new Date().toISOString(),
       });
 
+      provisionAttempted = true;
       provisionResult = await this.provider.provision(sessionName, gpuPreferences, {
         waitOnBusy: opts.waitOnBusy,
         signal,
@@ -844,6 +1289,7 @@ export class Orchestrator {
       this.sessions.set(sessionName, { record: sessionRecord });
       this.costGuard.invalidateUsageCache();
 
+      const env = await this.buildRecipeEnv(validatedParams);
       const remoteWorkDir = `/content/colab-forge/jobs/${job.jobId}`;
       const remoteOutputDir = recipe.remoteOutputDir ?? "/content/output";
       const ctx: RecipeBuildContext = {
@@ -855,6 +1301,7 @@ export class Orchestrator {
         idleTimeoutSec: 0,
         remoteWorkDir,
         remoteOutputDir,
+        env,
       };
 
       const uploads = recipe.getUploadSpecs?.(validatedParams, ctx) ?? [];
@@ -876,12 +1323,15 @@ export class Orchestrator {
         appendLog("system", "Running bootstrap script");
         const bootRes = await this.provider.runRemoteScript(sessionName, bootstrapScript, {
           signal,
+          env,
           onStdout: (line) => appendLog("stdout", line),
           onStderr: (line) => appendLog("stderr", line),
         });
         if (bootRes.exitCode !== 0) {
           throw new Error(
-            `Bootstrap script exited with code ${bootRes.exitCode}: ${bootRes.stderr || bootRes.stdout}`,
+            redactSensitiveText(
+              `Bootstrap script exited with code ${bootRes.exitCode}: ${bootRes.stderr || bootRes.stdout}`,
+            ),
           );
         }
       }
@@ -923,12 +1373,13 @@ export class Orchestrator {
           }
           job.updatedAt = timestamp;
           this.emitJobEvent(job.jobId, "metric", point);
-          void this.stateStore.saveJob(job).catch(() => undefined);
+          scheduleMetricPersist();
         }
       };
 
       const runRes = await this.provider.runRemoteScript(sessionName, runScript, {
         signal,
+        env,
         onStdout: handleStdoutLine,
         onStderr: (line) => appendLog("stderr", line),
       });
@@ -938,7 +1389,9 @@ export class Orchestrator {
       }
       if (runRes.exitCode !== 0) {
         throw new Error(
-          `Training script exited with code ${runRes.exitCode}${runRes.stderr ? `: ${runRes.stderr.trim()}` : ""}`,
+          redactSensitiveText(
+            `Training script exited with code ${runRes.exitCode}${runRes.stderr ? `: ${runRes.stderr.trim()}` : ""}`,
+          ),
         );
       }
 
@@ -984,7 +1437,10 @@ export class Orchestrator {
         this.emitJobEvent(job.jobId, "error", { message: msg, job: structuredClone(job) });
       }
     } finally {
-      if (provisioned && sessionName && !opts.keepAlive) {
+      clearPendingMetricTimer();
+      const shouldStop =
+        sessionName && !opts.keepAlive && (provisioned || (provisionAttempted && signal.aborted));
+      if (shouldStop && sessionName) {
         try {
           await this.provider.stop(sessionName);
         } catch (stopErr) {
@@ -1002,6 +1458,79 @@ export class Orchestrator {
     return structuredClone(job);
   }
 
+  private async buildRecipeEnv(
+    validatedParams: Record<string, unknown>,
+  ): Promise<Record<string, string>> {
+    const vaultSecrets = await this.secretsStore
+      .getAll()
+      .catch(() => ({}) as Record<string, string>);
+    const env: Record<string, string> = { ...vaultSecrets };
+
+    const paramEnv = validatedParams.env;
+    if (paramEnv && typeof paramEnv === "object" && !Array.isArray(paramEnv)) {
+      for (const [key, value] of Object.entries(paramEnv as Record<string, unknown>)) {
+        if (typeof value === "string") {
+          env[key] = value;
+        }
+      }
+    }
+
+    if (typeof validatedParams.hfToken === "string" && validatedParams.hfToken.trim().length > 0) {
+      env.HF_TOKEN = validatedParams.hfToken.trim();
+    }
+
+    if (env.HF_TOKEN && env.HF_TOKEN.trim().length > 0) {
+      env.HUGGING_FACE_HUB_TOKEN = env.HF_TOKEN;
+    }
+
+    return env;
+  }
+
+  private handleTunnelDead(sessionName: string, reason: string): void {
+    const managed = this.sessions.get(sessionName);
+    if (!managed) return;
+    if (managed.record.status === "stopping" || managed.record.status === "stopped") {
+      return;
+    }
+
+    managed.record.status = "error";
+    managed.record.stage = "error";
+    managed.record.error = redactSensitiveText(reason);
+    const snapshot = this.snapshotSession(managed);
+    this.sessions.delete(sessionName);
+    this.costGuard.invalidateUsageCache();
+
+    this.logger.warn(
+      { sessionName, recipeId: managed.record.recipeId, reason },
+      "service tunnel died; removed from active sessions",
+    );
+    this.emitStatusEvent("session_dead", { session: snapshot, reason });
+  }
+
+  private bumpSessionActivity(record: SessionRecord, nowMs = Date.now()): void {
+    record.lastActivityAt = new Date(nowMs).toISOString();
+    if (record.idleTimeoutSec > 0) {
+      const standardDeadlineMs = nowMs + record.idleTimeoutSec * 1000;
+      const existingDeadlineMs = record.idleDeadlineAt ? Date.parse(record.idleDeadlineAt) : 0;
+      const nextDeadlineMs = Number.isFinite(existingDeadlineMs)
+        ? Math.max(existingDeadlineMs, standardDeadlineMs)
+        : standardDeadlineMs;
+      record.idleDeadlineAt = new Date(nextDeadlineMs).toISOString();
+    }
+  }
+
+  private hasModelMismatch(session: SessionRecord, params?: Record<string, unknown>): boolean {
+    if (!params) return false;
+    const requestedModel =
+      typeof params.model === "string" && params.model.trim().length > 0
+        ? params.model.trim()
+        : undefined;
+    if (!requestedModel || !session.activeModel) {
+      return false;
+    }
+    return requestedModel !== session.activeModel;
+  }
+
   private emitJobEvent(jobId: string, type: JobEvent["type"], data: unknown): void {
     const event: JobEvent = {
       type,
@@ -1010,6 +1539,15 @@ export class Orchestrator {
       data,
     };
     this.jobEvents.emit(jobId, event);
+  }
+
+  private emitStatusEvent(type: StatusEvent["type"], data: unknown): void {
+    const event: StatusEvent = {
+      type,
+      timestamp: new Date().toISOString(),
+      data,
+    };
+    this.statusEvents.emit("status", event);
   }
 
   private findReadyService(recipeId: string): ManagedSession | undefined {

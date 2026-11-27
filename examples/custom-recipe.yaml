@@ -3,6 +3,10 @@
 # Copy this file to `~/.config/colab-forge/recipes/my-recipe.yaml` to register
 # a custom GPU service or batch training job with zero TypeScript required.
 #
+# Validated parameters are automatically exported as base64-encoded JSON in
+# `COLAB_FORGE_PARAMS_JSON` so Python/shell scripts can decode them safely
+# without shell or code injection.
+#
 # Supported template variables inside `bootstrapScript` and `runScript`:
 #   {{sessionName}}     - Unique Colab session name
 #   {{jobId}}           - Job ID (for kind: job)
@@ -12,7 +16,7 @@
 #   {{idleTimeoutSec}}  - Configured idle auto-stop timeout in seconds
 #   {{remoteWorkDir}}   - Remote working directory (/content/colab-forge/...)
 #   {{remoteOutputDir}} - Remote artifact directory downloaded after job finishes
-#   {{params.<name>}}   - Validated parameter value from the `params` section
+#   {{params.<name>}}   - POSIX single-quoted parameter value for bash arguments
 
 id: custom-embeddings
 name: Custom Text Embeddings Service
@@ -65,20 +69,28 @@ params:
     description: L2-normalize returned embedding vectors
 
 # Optional extra shell commands run once after package installation
+# Note: {{params.<key>}} is POSIX single-quoted automatically, so pass it unquoted in bash.
 bootstrapScript: |
-  echo "Bootstrapping {{params.model}} on {{gpu}} ({{vramGb}} GB VRAM)"
+  echo "Bootstrapping" {{params.model}} "on {{gpu}} ({{vramGb}} GB VRAM)"
 
 # Required shell script executed to launch the worker (backgrounded for services)
+# Decode COLAB_FORGE_PARAMS_JSON inside Python for injection-proof parameter access.
 runScript: |
   pkill -f "/tmp/colab_forge_custom_embed.py" 2>/dev/null || true
   cat <<'__EMBED_EOF__' > /tmp/colab_forge_custom_embed.py
+  import base64
+  import json
+  import os
   import uvicorn
   from fastapi import FastAPI
   from pydantic import BaseModel
   from sentence_transformers import SentenceTransformer
 
-  MODEL_ID = "{{params.model}}"
-  NORMALIZE = "{{params.normalize}}".lower() == "true"
+  PARAMS = json.loads(
+      base64.b64decode(os.environ.get("COLAB_FORGE_PARAMS_JSON", "e30=")).decode("utf-8")
+  )
+  MODEL_ID = str(PARAMS.get("model", "BAAI/bge-small-en-v1.5"))
+  NORMALIZE = bool(PARAMS.get("normalize", True))
 
   app = FastAPI(title="colab-forge custom-embeddings")
   model = SentenceTransformer(MODEL_ID)
@@ -108,4 +120,5 @@ runScript: |
       uvicorn.run(app, host="127.0.0.1", port={{remotePort}}, log_level="info")
   __EMBED_EOF__
   nohup python3 -u /tmp/colab_forge_custom_embed.py > /tmp/colab_forge_worker.log 2>&1 < /dev/null &
+  echo "$!" > /tmp/colab_forge_worker.pid
   echo "custom-embeddings started on 127.0.0.1:{{remotePort}}"

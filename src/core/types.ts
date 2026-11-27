@@ -87,7 +87,18 @@ export const WORKLOAD_KINDS = ["service", "job"] as const;
 export const WorkloadKindSchema = z.enum(WORKLOAD_KINDS);
 export type WorkloadKind = z.infer<typeof WorkloadKindSchema>;
 
-export const CAPABILITIES = ["training", "image", "tts", "stt", "llm", "custom"] as const;
+export const CAPABILITIES = [
+  "training",
+  "image",
+  "tts",
+  "stt",
+  "llm",
+  "music",
+  "video",
+  "vision",
+  "embeddings",
+  "custom",
+] as const;
 export const CapabilitySchema = z.enum(CAPABILITIES);
 export type Capability = z.infer<typeof CapabilitySchema>;
 
@@ -140,6 +151,10 @@ export const SessionRecordSchema = z.object({
   startedAt: z.string(),
   lastActivityAt: z.string(),
   idleTimeoutSec: z.number().nonnegative(),
+  idleDeadlineAt: z.string().optional(),
+  inFlightRequests: z.number().int().nonnegative().optional(),
+  activeModel: z.string().optional(),
+  configKey: z.string().optional(),
   estimatedCuSpent: z.number().nonnegative(),
   endpoint: z.string().nullable(),
   urls: z.record(z.string(), z.string()),
@@ -147,6 +162,24 @@ export const SessionRecordSchema = z.object({
   error: z.string().optional(),
 });
 export type SessionRecord = z.infer<typeof SessionRecordSchema>;
+
+export const OrphanSessionSchema = z.object({
+  name: z.string(),
+  gpu: GpuTierSchema.optional(),
+  status: z.string(),
+  endpoint: z.string().optional(),
+  startedAt: z.string().optional(),
+});
+export type OrphanSession = z.infer<typeof OrphanSessionSchema>;
+
+export const SecretMetadataSchema = z.object({
+  name: z.string(),
+  isSet: z.boolean(),
+  preview: z.string().optional(),
+  updatedAt: z.string().optional(),
+  description: z.string().optional(),
+});
+export type SecretMetadata = z.infer<typeof SecretMetadataSchema>;
 
 // ---------------------------------------------------------------------------
 // Jobs, Metrics & Logs
@@ -239,6 +272,8 @@ export const TraySummarySchema = z.object({
   burnRateCuHr: z.number(),
   activeSessionsCount: z.number().int().nonnegative(),
   activeJobsCount: z.number().int().nonnegative(),
+  orphansCount: z.number().int().nonnegative().optional(),
+  usageError: z.string().optional(),
   sessions: z.array(SessionRecordSchema),
   checkedAt: z.string(),
 });
@@ -246,7 +281,9 @@ export type TraySummary = z.infer<typeof TraySummarySchema>;
 
 export const DaemonStatusSchema = z.object({
   usage: AccountUsageSchema,
+  usageError: z.string().optional(),
   sessions: z.array(SessionRecordSchema),
+  orphans: z.array(OrphanSessionSchema).optional(),
   jobs: z.array(JobRecordSchema),
   policy: CostPolicySchema,
   version: z.string(),

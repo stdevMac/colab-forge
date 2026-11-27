@@ -1,7 +1,7 @@
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { ulid } from "ulid";
 import {
   type CostPolicy,
   CostPolicySchema,
@@ -39,7 +39,8 @@ export class StateStore {
   }
 
   async init(): Promise<void> {
-    await mkdir(this.stateDir, { recursive: true });
+    await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
+    await chmod(this.stateDir, 0o700).catch(() => undefined);
     await this.loadJobsFromDisk();
     await this.loadPolicyFromDisk();
   }
@@ -89,53 +90,103 @@ export class StateStore {
   }
 
   private async writeAtomicJson(targetPath: string, data: unknown): Promise<void> {
-    await mkdir(this.stateDir, { recursive: true });
-    const tmpPath = `${targetPath}.${process.pid}.${ulid()}.tmp`;
+    await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
+    await chmod(this.stateDir, 0o700).catch(() => undefined);
+
+    try {
+      const st = await lstat(targetPath);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing to overwrite symlink state file: ${targetPath}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+
+    const tmpPath = `${targetPath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
     const serialized = `${JSON.stringify(data, null, 2)}\n`;
     try {
-      await writeFile(tmpPath, serialized, "utf8");
+      await writeFile(tmpPath, serialized, {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+      await chmod(tmpPath, 0o600).catch(() => undefined);
       await rename(tmpPath, targetPath);
+      await chmod(targetPath, 0o600).catch(() => undefined);
     } catch (err) {
       await unlink(tmpPath).catch(() => undefined);
       throw err;
     }
   }
 
+  private async backupCorruptFile(filePath: string): Promise<void> {
+    const backupPath = `${filePath}.corrupt.${Date.now()}`;
+    await rename(filePath, backupPath).catch(() => undefined);
+  }
+
   private async loadJobsFromDisk(): Promise<void> {
+    let raw: string;
     try {
-      const raw = await readFile(this.jobsPath, "utf8");
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return;
-      this.jobs.clear();
-      for (const item of parsed) {
-        const res = JobRecordSchema.safeParse(item);
-        if (res.success) {
-          this.jobs.set(res.data.jobId, res.data);
-        }
-      }
+      raw = await readFile(this.jobsPath, "utf8");
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
       if (code === "ENOENT") return;
-      // Ignore corrupted state file rather than blocking daemon boot.
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      await this.backupCorruptFile(this.jobsPath);
+      return;
+    }
+
+    if (!Array.isArray(parsed)) {
+      await this.backupCorruptFile(this.jobsPath);
+      return;
+    }
+
+    this.jobs.clear();
+    for (const item of parsed) {
+      const res = JobRecordSchema.safeParse(item);
+      if (res.success) {
+        this.jobs.set(res.data.jobId, res.data);
+      }
     }
   }
 
   private async loadPolicyFromDisk(): Promise<void> {
+    let raw: string;
     try {
-      const raw = await readFile(this.policyPath, "utf8");
-      const parsed: unknown = JSON.parse(raw);
-      if (parsed && typeof parsed === "object") {
-        const res = CostPolicySchema.safeParse({
-          ...DEFAULT_COST_POLICY,
-          ...(parsed as Record<string, unknown>),
-        });
-        if (res.success) {
-          this.policy = res.data;
-        }
-      }
+      raw = await readFile(this.policyPath, "utf8");
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
       if (code === "ENOENT") return;
+      return;
     }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      await this.backupCorruptFile(this.policyPath);
+      return;
+    }
+
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const res = CostPolicySchema.safeParse({
+        ...DEFAULT_COST_POLICY,
+        ...(parsed as Record<string, unknown>),
+      });
+      if (res.success) {
+        this.policy = res.data;
+        return;
+      }
+    }
+
+    await this.backupCorruptFile(this.policyPath);
   }
 }

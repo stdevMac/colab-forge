@@ -12,6 +12,7 @@ import {
 } from "../src/core/recipe-api.js";
 import {
   REMOTE_WORKER_LOG_FILE,
+  REMOTE_WORKER_PID_FILE,
   assertSafeRemotePort,
   buildColabPreamble,
   buildRemoteWatchdogPython,
@@ -51,6 +52,7 @@ import inspect
 import io
 import os
 import sys
+import threading
 import time
 from typing import Any, Optional
 
@@ -72,6 +74,7 @@ _pipeline: Any = None
 _active_model_id: str = REQUESTED_MODEL_ID
 _active_is_flux: bool = "flux" in REQUESTED_MODEL_ID.lower()
 _fallback_reason: Optional[str] = None
+_gen_lock = threading.Lock()
 
 
 def _is_gated_model(model_name: str) -> bool:
@@ -170,6 +173,7 @@ def _load_pipeline():
         _pipeline = pipe
         _active_model_id = target_model
         _active_is_flux = "flux" in target_model.lower()
+        touch_heartbeat()
         return _pipeline
     except Exception as err:
         if target_model == FALLBACK_MODEL_ID:
@@ -186,6 +190,7 @@ def _load_pipeline():
         _pipeline = pipe
         _active_model_id = FALLBACK_MODEL_ID
         _active_is_flux = False
+        touch_heartbeat()
         return _pipeline
 
 
@@ -194,6 +199,7 @@ class ImageGenerationRequest(BaseModel):
     model: Optional[str] = None
     n: int = 1
     size: Optional[str] = None
+    steps: Optional[int] = None
     num_inference_steps: Optional[int] = None
     guidance_scale: Optional[float] = None
     seed: Optional[int] = None
@@ -216,6 +222,13 @@ def _parse_size(size: Optional[str]) -> tuple[int, int]:
 def _on_startup() -> None:
     start_watchdog_thread()
     _load_pipeline()
+    touch_heartbeat()
+
+
+@app.post("/_watchdog/touch")
+def watchdog_touch():
+    touch_heartbeat()
+    return {"ok": True}
 
 
 @app.get("/health")
@@ -253,7 +266,12 @@ def generate_images(req: ImageGenerationRequest):
 
     pipe = _load_pipeline()
     width, height = _parse_size(req.size)
-    steps = req.num_inference_steps if req.num_inference_steps is not None else 4
+    raw_steps = (
+        req.num_inference_steps
+        if req.num_inference_steps is not None
+        else (req.steps if req.steps is not None else 4)
+    )
+    steps = max(1, min(100, int(raw_steps)))
     guidance = req.guidance_scale if req.guidance_scale is not None else 0.0
     count = max(1, min(4, req.n))
 
@@ -262,15 +280,31 @@ def generate_images(req: ImageGenerationRequest):
         device = "cuda" if torch.cuda.is_available() else "cpu"
         generator = torch.Generator(device=device).manual_seed(req.seed)
 
-    result = pipe(
-        prompt=req.prompt,
-        width=width,
-        height=height,
-        num_inference_steps=steps,
-        guidance_scale=guidance,
-        num_images_per_prompt=count,
-        generator=generator,
-    )
+    try:
+        with _gen_lock, torch.inference_mode():
+            result = pipe(
+                prompt=req.prompt,
+                width=width,
+                height=height,
+                num_inference_steps=steps,
+                guidance_scale=guidance,
+                num_images_per_prompt=count,
+                generator=generator,
+            )
+    except Exception as err:
+        if torch.cuda.is_available() and (
+            isinstance(err, torch.cuda.OutOfMemoryError)
+            or "out of memory" in str(err).lower()
+        ):
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=503,
+                detail=f"GPU out of memory during image generation: {err}",
+            ) from err
+        raise HTTPException(status_code=500, detail=f"Image generation failed: {err}") from err
 
     data = []
     for image in result.images:
@@ -358,7 +392,7 @@ export const imageFluxRecipe = defineRecipe({
       "__COLAB_FORGE_IMAGE_EOF__",
       `nohup python3 -u /tmp/colab_forge_image_worker.py > ${REMOTE_WORKER_LOG_FILE} 2>&1 < /dev/null &`,
       "WORKER_PID=$!",
-      'echo "$WORKER_PID" > /tmp/colab_forge_worker.pid',
+      `echo "$WORKER_PID" > ${REMOTE_WORKER_PID_FILE}`,
       `echo "colab-forge image-flux worker started (pid=$WORKER_PID, bind=127.0.0.1:${port})"`,
     ].join("\n");
   },

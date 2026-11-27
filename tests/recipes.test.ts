@@ -643,7 +643,7 @@ describe("custom user YAML recipes", () => {
     expect(bootstrap).toContain("uv pip install --system --quiet 'faster-whisper'");
 
     const run = customAsr.buildRunScript(parsedParams, ctx);
-    expect(run).toContain("--port 8095 --model large-v3-turbo");
+    expect(run).toContain("--port 8095 --model 'large-v3-turbo'");
 
     const evalJob = registry.require("eval-job");
     expect(evalJob.spec.defaultIdleTimeoutSec).toBe(0);
@@ -694,7 +694,9 @@ describe("custom user YAML recipes", () => {
     );
 
     const registry = new RecipeRegistry({ userRecipesDir: dir });
-    await expect(registry.load()).rejects.toThrow(/8080/);
+    await registry.load();
+    expect(registry.get("bad-port")).toBeUndefined();
+    expect(registry.getLoadWarnings().some((w) => /8080/.test(w))).toBe(true);
   });
 
   it("handles non-existent userRecipesDir gracefully", async () => {

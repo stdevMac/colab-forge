@@ -81,12 +81,25 @@ async function main(argv: string[]): Promise<number> {
   }
 }
 
+function isParseArgsError(err: unknown): boolean {
+  if (!err || typeof err !== "object" || !("code" in err)) {
+    return false;
+  }
+  const code = (err as { code?: unknown }).code;
+  return typeof code === "string" && code.startsWith("ERR_PARSE_ARGS_");
+}
+
 main(process.argv.slice(2))
   .then((code) => {
     process.exitCode = code;
   })
   .catch((err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
+    if (isParseArgsError(err)) {
+      console.error(`Invalid arguments: ${message}`);
+      process.exitCode = 2;
+      return;
+    }
     console.error(`colab-forge error: ${message}`);
     process.exitCode = 1;
   });

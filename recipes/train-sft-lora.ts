@@ -5,9 +5,10 @@
 // and Python 3.13 / PyTorch 2.14 / CUDA 13.0 / transformers 5.x resilience.
 
 import { existsSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { assertSafeLocalPath } from "../src/core/path-safety.js";
 import {
   type JobMetricPoint,
   PreflightValidationError,
@@ -25,6 +26,7 @@ import {
 export const TrainSftLoraParamsSchema = z.object({
   model: z.string().min(1).default("Qwen/Qwen2.5-3B-Instruct"),
   dataset: z.string().min(1),
+  textField: z.string().min(1).optional(),
   maxSteps: z.number().int().positive().default(50),
   epochs: z.number().positive().optional(),
   batchSize: z.number().int().positive().default(2),
@@ -34,21 +36,29 @@ export const TrainSftLoraParamsSchema = z.object({
   loraAlpha: z.number().int().positive().default(32),
   use4bit: z.boolean().default(true),
   maxSeqLen: z.number().int().positive().default(1024),
+  trustRemoteCode: z.boolean().default(false),
   hfToken: z.string().min(1).optional(),
   resumeFromCheckpoint: z.union([z.boolean(), z.string().min(1)]).optional(),
+  saveCheckpoints: z.boolean().optional(),
   pushToHub: z.union([z.boolean(), z.string().min(1)]).default(false),
   hubModelId: z.string().min(1).optional(),
 });
 
 export type TrainSftLoraParams = z.infer<typeof TrainSftLoraParamsSchema>;
 
-export type JsonlDatasetFormat = "text" | "messages" | "instruction" | "mixed";
+export type JsonlDatasetFormat =
+  | "text"
+  | "messages"
+  | "instruction"
+  | "prompt_completion"
+  | "mixed";
 
 export interface JsonlValidationResult {
   lineCount: number;
   format: JsonlDatasetFormat;
 }
 
+const MAX_LOCAL_DATASET_BYTES = 500 * 1024 * 1024;
 const LOCAL_DATASET_EXT_RE = /\.(jsonl|json|csv)$/i;
 
 export function expandHomePath(filePath: string): string {
@@ -75,9 +85,20 @@ export function isLocalDatasetPath(dataset: string): boolean {
   return existsSync(expandHomePath(trimmed));
 }
 
+type SingleRecordFormat = "text" | "messages" | "instruction" | "prompt_completion";
+
 function classifyJsonlRecord(
   record: Record<string, unknown>,
-): "text" | "messages" | "instruction" | null {
+  textField?: string,
+): SingleRecordFormat | null {
+  if (textField) {
+    const customVal = record[textField];
+    if (typeof customVal === "string" && customVal.trim().length > 0) {
+      return "text";
+    }
+    return null;
+  }
+
   if (typeof record.text === "string" && record.text.trim().length > 0) {
     return "text";
   }
@@ -103,45 +124,105 @@ function classifyJsonlRecord(
     return "instruction";
   }
 
+  if (typeof record.prompt === "string" && typeof record.completion === "string") {
+    return "prompt_completion";
+  }
+
   return null;
 }
 
+function expectedFieldsHint(textField?: string): string {
+  if (textField) {
+    return `a non-empty "${textField}" string`;
+  }
+  return 'a non-empty "text" string, a non-empty "messages" array of {role, content}, "instruction" and "output" strings, or "prompt" and "completion" strings';
+}
+
+function validateParsedRecordsArray(
+  records: unknown[],
+  filePath: string,
+  textField?: string,
+): JsonlValidationResult {
+  if (records.length === 0) {
+    throw new PreflightValidationError(`Dataset file is empty: "${filePath}"`);
+  }
+
+  const formats = new Set<SingleRecordFormat>();
+  for (let i = 0; i < records.length; i += 1) {
+    const item = records[i];
+    const entryNum = i + 1;
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new PreflightValidationError(
+        `Invalid dataset entry #${entryNum} of "${filePath}": expected a JSON object.`,
+      );
+    }
+    const kind = classifyJsonlRecord(item as Record<string, unknown>, textField);
+    if (!kind) {
+      throw new PreflightValidationError(
+        `Invalid dataset fields in entry #${entryNum} of "${filePath}": expected ${expectedFieldsHint(textField)}.`,
+      );
+    }
+    formats.add(kind);
+  }
+
+  const format: JsonlDatasetFormat =
+    formats.size === 1 ? ([...formats][0] as SingleRecordFormat) : "mixed";
+  return { lineCount: records.length, format };
+}
+
 /**
- * Validates a local JSONL dataset file before provisioning any GPU.
+ * Validates a local JSONL or JSON array dataset file before provisioning any GPU.
  * Throws PreflightValidationError (HTTP 400 / PREFLIGHT_FAILED) on any issue.
  */
-export async function validateJsonlDataset(filePath: string): Promise<JsonlValidationResult> {
-  const resolved = expandHomePath(filePath);
-
-  let fileStat: Awaited<ReturnType<typeof stat>>;
-  try {
-    fileStat = await stat(resolved);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") {
-      throw new PreflightValidationError(`Dataset file not found: "${filePath}"`);
-    }
-    throw new PreflightValidationError(
-      `Cannot access dataset file "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-
-  if (!fileStat.isFile()) {
-    throw new PreflightValidationError(`Dataset path is not a file: "${filePath}"`);
-  }
+export async function validateJsonlDataset(
+  filePath: string,
+  opts?: { textField?: string },
+): Promise<JsonlValidationResult> {
+  const expanded = expandHomePath(filePath);
+  const safePath = await assertSafeLocalPath(expanded, {
+    kind: "file",
+    maxBytes: MAX_LOCAL_DATASET_BYTES,
+    label: "Dataset",
+  });
 
   let content: string;
   try {
-    content = await readFile(resolved, "utf8");
+    content = await readFile(safePath.realPath, "utf8");
   } catch (err) {
     throw new PreflightValidationError(
       `Cannot read dataset file "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
     );
   }
 
+  const trimmedAll = content.trim();
+  if (!trimmedAll) {
+    throw new PreflightValidationError(`Dataset file is empty: "${filePath}"`);
+  }
+
+  const isJsonExt = filePath.trim().toLowerCase().endsWith(".json");
+  if (isJsonExt) {
+    try {
+      const parsedWhole: unknown = JSON.parse(trimmedAll);
+      if (Array.isArray(parsedWhole)) {
+        return validateParsedRecordsArray(parsedWhole, filePath, opts?.textField);
+      }
+      if (typeof parsedWhole === "object" && parsedWhole !== null) {
+        return validateParsedRecordsArray([parsedWhole], filePath, opts?.textField);
+      }
+      throw new PreflightValidationError(
+        `Invalid JSON dataset "${filePath}": expected a JSON array of objects or JSONL.`,
+      );
+    } catch (err) {
+      if (err instanceof PreflightValidationError) {
+        throw err;
+      }
+      // Fall through to JSONL line-by-line parsing if someone stored JSONL with a .json extension.
+    }
+  }
+
   const lines = content.split(/\r?\n/);
   let lineCount = 0;
-  const formats = new Set<"text" | "messages" | "instruction">();
+  const formats = new Set<SingleRecordFormat>();
 
   for (let i = 0; i < lines.length; i += 1) {
     const rawLine = lines[i] ?? "";
@@ -166,10 +247,10 @@ export async function validateJsonlDataset(filePath: string): Promise<JsonlValid
       );
     }
 
-    const kind = classifyJsonlRecord(parsed as Record<string, unknown>);
+    const kind = classifyJsonlRecord(parsed as Record<string, unknown>, opts?.textField);
     if (!kind) {
       throw new PreflightValidationError(
-        `Invalid dataset fields on line ${lineNum} of "${filePath}": expected a non-empty "text" string, a non-empty "messages" array of {role, content}, or "instruction" and "output" strings.`,
+        `Invalid dataset fields on line ${lineNum} of "${filePath}": expected ${expectedFieldsHint(opts?.textField)}.`,
       );
     }
 
@@ -182,7 +263,7 @@ export async function validateJsonlDataset(filePath: string): Promise<JsonlValid
   }
 
   const format: JsonlDatasetFormat =
-    formats.size === 1 ? ([...formats][0] as "text" | "messages" | "instruction") : "mixed";
+    formats.size === 1 ? ([...formats][0] as SingleRecordFormat) : "mixed";
 
   return { lineCount, format };
 }
@@ -263,6 +344,7 @@ function buildSftPythonScript(params: TrainSftLoraParams, ctx: RecipeBuildContex
     dataset: localDataset ? remoteDatasetPath : params.dataset,
     is_local_dataset: localDataset,
     local_dataset_format: datasetFormat,
+    text_field: params.textField ?? null,
     max_steps: params.maxSteps,
     epochs: params.epochs ?? null,
     batch_size: params.batchSize,
@@ -272,7 +354,9 @@ function buildSftPythonScript(params: TrainSftLoraParams, ctx: RecipeBuildContex
     lora_alpha: params.loraAlpha,
     use_4bit: params.use4bit,
     max_seq_len: params.maxSeqLen,
+    trust_remote_code: params.trustRemoteCode,
     resume_from_checkpoint: params.resumeFromCheckpoint ?? null,
+    save_checkpoints: params.saveCheckpoints ?? false,
     push_to_hub: hubCfg.pushToHub,
     hub_model_id: hubCfg.hubModelId,
     output_dir: ctx.remoteOutputDir,
@@ -350,7 +434,8 @@ def _apply_dtype_kwarg(target_kwargs: dict, callable_obj, dtype_val) -> None:
         target_kwargs["torch_dtype"] = dtype_val
 
 
-tok_kwargs = {"trust_remote_code": True}
+trust_remote_code = bool(CFG.get("trust_remote_code", False))
+tok_kwargs = {"trust_remote_code": trust_remote_code}
 if hf_token:
     tok_kwargs["token"] = hf_token
 tokenizer = AutoTokenizer.from_pretrained(CFG["model"], **tok_kwargs)
@@ -358,7 +443,7 @@ if tokenizer.pad_token is None:
     tokenizer.pad_token = tokenizer.eos_token
 
 base_model_kwargs = {
-    "trust_remote_code": True,
+    "trust_remote_code": trust_remote_code,
     "device_map": "auto" if has_cuda else None,
 }
 if hf_token:
@@ -415,13 +500,18 @@ if active_4bit:
     try:
         from peft import prepare_model_for_kbit_training
 
-        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=False)
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
     except Exception as prep_err:
         print(
             f"[colab-forge] WARNING: prepare_model_for_kbit_training skipped ({prep_err})",
             file=sys.stderr,
             flush=True,
         )
+elif has_cuda and hasattr(model, "enable_input_require_grads"):
+    try:
+        model.enable_input_require_grads()
+    except Exception:
+        pass
 
 if has_cuda and not use_bf16:
     for param in model.parameters():
@@ -434,10 +524,34 @@ if has_cuda and not use_bf16:
 if CFG["is_local_dataset"]:
     dataset = load_dataset(CFG["local_dataset_format"], data_files=CFG["dataset"], split="train")
 else:
-    dataset = load_dataset(CFG["dataset"], split="train")
+    ds_kwargs = {"token": hf_token} if hf_token else {}
+    try:
+        dataset = load_dataset(CFG["dataset"], split="train", **ds_kwargs)
+    except ValueError:
+        ds_dict = load_dataset(CFG["dataset"], **ds_kwargs)
+        if hasattr(ds_dict, "keys"):
+            available_splits = list(ds_dict.keys())
+            if not available_splits:
+                raise RuntimeError(f"Dataset {CFG['dataset']} contains no splits")
+            first_split = available_splits[0]
+            print(
+                json.dumps({
+                    "event": "info",
+                    "message": f"Dataset lacks 'train' split; using split '{first_split}'",
+                }),
+                flush=True,
+            )
+            dataset = ds_dict[first_split]
+        else:
+            dataset = ds_dict
+
+
+custom_text_field = CFG.get("text_field")
 
 
 def _format_record_to_text(example: dict) -> str:
+    if custom_text_field and custom_text_field in example and example[custom_text_field] is not None:
+        return str(example[custom_text_field])
     if "messages" in example and isinstance(example["messages"], list):
         if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
             return tokenizer.apply_chat_template(example["messages"], tokenize=False)
@@ -459,7 +573,7 @@ def _normalize_example(example):
     return {"text": _format_record_to_text(example)}
 
 
-if "text" not in dataset.column_names:
+if "text" not in dataset.column_names or (custom_text_field and custom_text_field != "text"):
     dataset = dataset.map(_normalize_example, remove_columns=dataset.column_names)
 
 lora_config = LoraConfig(
@@ -476,7 +590,9 @@ sft_accepts_var_kw = _supports_var_keyword(SFTConfig.__init__) and _supports_var
     TrainingArguments.__init__
 )
 
-should_save_checkpoints = CFG["resume_from_checkpoint"] is not None
+should_save_checkpoints = bool(CFG.get("resume_from_checkpoint")) or bool(
+    CFG.get("save_checkpoints")
+)
 sft_kwargs = {
     "output_dir": checkpoints_dir,
     "per_device_train_batch_size": CFG["batch_size"],
@@ -486,9 +602,12 @@ sft_kwargs = {
     "save_strategy": "steps" if should_save_checkpoints else "no",
     "bf16": use_bf16,
     "fp16": has_cuda and not use_bf16,
+    "gradient_checkpointing": True,
     "report_to": [],
     "optim": "paged_adamw_8bit" if active_4bit else "adamw_torch",
 }
+if "gradient_checkpointing_kwargs" in sft_sig:
+    sft_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
 if should_save_checkpoints:
     sft_kwargs["save_steps"] = max(10, int(CFG["max_steps"]) // 2)
 
@@ -650,31 +769,43 @@ export const trainSftLoraRecipe = defineRecipe({
       return;
     }
 
+    const expanded = expandHomePath(params.dataset);
+    const safePath = await assertSafeLocalPath(expanded, {
+      kind: "file",
+      maxBytes: MAX_LOCAL_DATASET_BYTES,
+      label: "Dataset",
+    });
+
     if (params.dataset.trim().toLowerCase().endsWith(".csv")) {
-      const resolved = expandHomePath(params.dataset);
-      let fileStat: Awaited<ReturnType<typeof stat>>;
-      try {
-        fileStat = await stat(resolved);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === "ENOENT") {
-          throw new PreflightValidationError(`Dataset file not found: "${params.dataset}"`);
-        }
+      const text = await readFile(safePath.realPath, "utf8");
+      const nonEmptyLines = text
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      if (nonEmptyLines.length === 0) {
+        throw new PreflightValidationError(`Dataset file is empty: "${params.dataset}"`);
+      }
+      if (nonEmptyLines.length < 2) {
         throw new PreflightValidationError(
-          `Cannot access dataset file "${params.dataset}": ${err instanceof Error ? err.message : String(err)}`,
+          `Dataset CSV file contains only a header row and no data rows: "${params.dataset}"`,
         );
       }
-      if (!fileStat.isFile()) {
-        throw new PreflightValidationError(`Dataset path is not a file: "${params.dataset}"`);
-      }
-      const text = await readFile(resolved, "utf8");
-      if (!text.trim()) {
-        throw new PreflightValidationError(`Dataset file is empty: "${params.dataset}"`);
+      if (params.textField) {
+        const headers = (nonEmptyLines[0] ?? "")
+          .split(",")
+          .map((col) => col.trim().replace(/^"(.*)"$/, "$1"));
+        if (!headers.includes(params.textField)) {
+          throw new PreflightValidationError(
+            `Dataset CSV file "${params.dataset}" does not contain requested textField "${params.textField}" in header.`,
+          );
+        }
       }
       return;
     }
 
-    await validateJsonlDataset(params.dataset);
+    await validateJsonlDataset(params.dataset, {
+      ...(params.textField ? { textField: params.textField } : {}),
+    });
   },
 
   getUploadSpecs(params, ctx): RecipeUploadSpec[] {

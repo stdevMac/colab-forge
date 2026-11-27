@@ -1,9 +1,12 @@
+import { randomBytes } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   renameSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -199,7 +202,7 @@ export function mergeTomlMcpConfig(
 ): string {
   const escaped = escapeRegExp(serverName);
   const headerRe = new RegExp(
-    `^\\s*\\[mcp_servers\\.(?:${escaped}|"${escaped}"|'${escaped}')\\]\\s*(?:#.*)?$`,
+    `^\\s*\\[mcp_servers\\.(?:${escaped}|"${escaped}"|'${escaped}')(?:\\.[A-Za-z0-9_.-]+)?\\]\\s*(?:#.*)?$`,
   );
   const anyTableHeaderRe = /^\s*\[(?:\[)?[^\]]+\](?:\])?\s*(?:#.*)?$/;
 
@@ -273,11 +276,34 @@ export function planClientConnect(opts: ClientConnectOptions): ClientConnectPlan
   };
 }
 
+function assertNotSymlink(filePath: string): void {
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to modify symlink config file: ${filePath}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+}
+
 function writeAtomic(filePath: string, content: string): void {
+  assertNotSymlink(filePath);
   mkdirSync(dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  writeFileSync(tmpPath, content, "utf8");
-  renameSync(tmpPath, filePath);
+  const tmpPath = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
+  writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+  try {
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore temp cleanup failure
+    }
+    throw err;
+  }
 }
 
 export function applyClientConnect(opts: ClientConnectOptions): ClientConnectResult {
@@ -290,10 +316,16 @@ export function applyClientConnect(opts: ClientConnectOptions): ClientConnectRes
     };
   }
 
+  assertNotSymlink(plan.path);
+
   let backupPath: string | undefined;
   if (plan.before !== null) {
-    backupPath = `${plan.path}.bak`;
-    copyFileSync(plan.path, backupPath);
+    const candidateBackup = `${plan.path}.bak`;
+    if (!existsSync(candidateBackup)) {
+      assertNotSymlink(candidateBackup);
+      copyFileSync(plan.path, candidateBackup);
+      backupPath = candidateBackup;
+    }
   }
 
   writeAtomic(plan.path, plan.after);

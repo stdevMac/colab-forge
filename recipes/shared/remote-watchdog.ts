@@ -6,8 +6,11 @@
 import { RESERVED_COLAB_PORT } from "../../src/core/recipe-api.js";
 
 export const REMOTE_LAST_HIT_FILE = "/tmp/colab_forge_last_hit";
+export const REMOTE_LAST_ACTIVITY_FILE = "/tmp/colab_forge_last_activity";
+export const REMOTE_WORKER_PID_FILE = "/tmp/colab_forge_worker.pid";
 export const REMOTE_WORKER_LOG_FILE = "/tmp/colab_forge_worker.log";
 export const DEFAULT_WATCHDOG_GRACE_SEC = 180;
+export const DEFAULT_WATCHDOG_IDLE_TIMEOUT_SEC = 600;
 
 export const REMOTE_PATH_EXPORT =
   'export PATH="/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin:$PATH"';
@@ -86,26 +89,63 @@ export function buildUvInstallMissingSnippet(requirements: readonly PackageRequi
 }
 
 /**
- * Returns clean, self-contained Python code defining `touch_activity()` and
+ * Resolves the effective remote watchdog idle timeout and grace period.
+ * - `idleTimeoutSec === 0` explicitly DISABLES the watchdog (`0` idle, `0` grace, `0` max).
+ * - `undefined`, non-finite (`NaN`/`Infinity`), or negative values fall back to
+ *   `DEFAULT_WATCHDOG_IDLE_TIMEOUT_SEC` (600s).
+ */
+export function resolveWatchdogTimeouts(
+  idleTimeoutSec?: number,
+  graceSec: number = DEFAULT_WATCHDOG_GRACE_SEC,
+): { safeIdleSec: number; safeGraceSec: number; maxIdleSec: number } {
+  if (idleTimeoutSec === 0) {
+    return { safeIdleSec: 0, safeGraceSec: 0, maxIdleSec: 0 };
+  }
+
+  const normalizedIdle =
+    typeof idleTimeoutSec === "number" && Number.isFinite(idleTimeoutSec) && idleTimeoutSec > 0
+      ? Math.max(1, Math.floor(idleTimeoutSec))
+      : DEFAULT_WATCHDOG_IDLE_TIMEOUT_SEC;
+
+  const safeGraceSec =
+    typeof graceSec === "number" && Number.isFinite(graceSec) && graceSec >= 0
+      ? Math.floor(graceSec)
+      : DEFAULT_WATCHDOG_GRACE_SEC;
+
+  return {
+    safeIdleSec: normalizedIdle,
+    safeGraceSec,
+    maxIdleSec: normalizedIdle + safeGraceSec,
+  };
+}
+
+/**
+ * Returns clean, self-contained Python code defining `touch_activity()`,
+ * `touch_heartbeat()`, `_terminate_target()`, `register_watchdog_routes()`, and
  * `start_watchdog_thread()`. The daemon thread monitors `/tmp/colab_forge_last_hit`
- * and exits cleanly via `os._exit(0)` if the worker has been idle for more than
- * `idleTimeoutSec + graceSec` seconds.
+ * and `/tmp/colab_forge_last_activity` and exits cleanly via `os._exit(0)` if the
+ * worker has been idle for more than `idleTimeoutSec + graceSec` seconds.
+ * When `idleTimeoutSec === 0`, the remote watchdog is disabled (`WATCHDOG_MAX_IDLE_SEC = 0`).
  */
 export function buildRemoteWatchdogPython(
-  idleTimeoutSec: number,
+  idleTimeoutSec?: number,
   graceSec: number = DEFAULT_WATCHDOG_GRACE_SEC,
 ): string {
-  const safeIdleSec = Math.max(0, Math.floor(idleTimeoutSec));
-  const safeGraceSec = Math.max(0, Math.floor(graceSec));
-  const maxIdleSec = safeIdleSec + safeGraceSec;
-  const pollIntervalSec = Math.max(1, Math.min(15, Math.floor(maxIdleSec / 4) || 1));
+  const { safeIdleSec, safeGraceSec, maxIdleSec } = resolveWatchdogTimeouts(
+    idleTimeoutSec,
+    graceSec,
+  );
+  const pollIntervalSec =
+    maxIdleSec > 0 ? Math.max(1, Math.min(15, Math.floor(maxIdleSec / 4) || 1)) : 15;
 
   return [
     "import os as _wd_os",
+    "import signal as _wd_signal",
     "import threading as _wd_threading",
     "import time as _wd_time",
     "",
     `WATCHDOG_LAST_HIT_FILE = ${JSON.stringify(REMOTE_LAST_HIT_FILE)}`,
+    `WATCHDOG_LAST_ACTIVITY_FILE = ${JSON.stringify(REMOTE_LAST_ACTIVITY_FILE)}`,
     `WATCHDOG_IDLE_TIMEOUT_SEC = ${safeIdleSec}`,
     `WATCHDOG_GRACE_SEC = ${safeGraceSec}`,
     `WATCHDOG_MAX_IDLE_SEC = ${maxIdleSec}`,
@@ -114,23 +154,74 @@ export function buildRemoteWatchdogPython(
     "def touch_activity() -> None:",
     '    """Record request activity to reset the remote fail-safe idle watchdog."""',
     "    now = _wd_time.time()",
+    "    for _path in (WATCHDOG_LAST_HIT_FILE, WATCHDOG_LAST_ACTIVITY_FILE):",
+    "        try:",
+    '            with open(_path, "w", encoding="utf-8") as fh:',
+    '                fh.write(f"{now:.3f}\\n")',
+    "        except OSError:",
+    "            pass",
+    "",
+    "def touch_heartbeat() -> None:",
+    '    """Touch remote watchdog heartbeat files (post-load and /_watchdog/touch)."""',
+    "    touch_activity()",
+    "",
+    "def _read_last_hit(fallback: float) -> float:",
+    "    latest = 0.0",
+    "    found = False",
+    "    for _path in (WATCHDOG_LAST_HIT_FILE, WATCHDOG_LAST_ACTIVITY_FILE):",
+    "        try:",
+    "            stat_mtime = _wd_os.path.getmtime(_path)",
+    "            if stat_mtime > latest:",
+    "                latest = stat_mtime",
+    "            found = True",
+    "        except OSError:",
+    "            pass",
+    "    return latest if found else fallback",
+    "",
+    "def _terminate_target(pid: int) -> None:",
+    '    """Terminate target process and its entire process group cleanly."""',
+    "    pgid = None",
     "    try:",
-    '        with open(WATCHDOG_LAST_HIT_FILE, "w", encoding="utf-8") as fh:',
-    '            fh.write(f"{now:.3f}\\n")',
+    "        pgid = _wd_os.getpgid(pid)",
+    "    except ProcessLookupError:",
+    "        return",
+    "    except OSError:",
+    "        pgid = None",
+    "",
+    "    use_pg = pgid is not None and pgid != _wd_os.getpgrp()",
+    "    try:",
+    "        if use_pg:",
+    "            _wd_os.killpg(pgid, _wd_signal.SIGTERM)",
+    "        else:",
+    "            _wd_os.kill(pid, _wd_signal.SIGTERM)",
+    "    except ProcessLookupError:",
+    "        return",
+    "    except OSError:",
+    "        return",
+    "    _wd_time.sleep(2)",
+    "    try:",
+    "        if use_pg:",
+    "            _wd_os.killpg(pgid, _wd_signal.SIGKILL)",
+    "        else:",
+    "            _wd_os.kill(pid, _wd_signal.SIGKILL)",
+    "    except ProcessLookupError:",
+    "        pass",
     "    except OSError:",
     "        pass",
     "",
-    "def _read_last_hit(fallback: float) -> float:",
-    "    try:",
-    "        stat_mtime = _wd_os.path.getmtime(WATCHDOG_LAST_HIT_FILE)",
-    "        return max(stat_mtime, 0.0)",
-    "    except OSError:",
-    "        return fallback",
+    "def register_watchdog_routes(fastapi_app) -> None:",
+    '    """Attach POST /_watchdog/touch route so Orchestrator.extendSession() can reset watchdog."""',
+    '    @fastapi_app.post("/_watchdog/touch")',
+    "    def _watchdog_touch():",
+    "        touch_heartbeat()",
+    '        return {"ok": True}',
     "",
     "def start_watchdog_thread(on_timeout=None, extra_activity_files=None):",
     '    """Start a daemon thread that exits cleanly after idle_timeout + grace seconds."""',
     "    started_at = _wd_time.time()",
-    "    touch_activity()",
+    "    touch_heartbeat()",
+    "    if WATCHDOG_MAX_IDLE_SEC <= 0:",
+    "        return None",
     "    extra_files = list(extra_activity_files or [])",
     "",
     "    def _loop() -> None:",

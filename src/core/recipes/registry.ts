@@ -14,7 +14,11 @@ import {
   buildColabPreamble,
   shellQuote,
 } from "../../../recipes/shared/remote-watchdog.js";
-import { parseScriptProgressLine, trainScriptRecipe } from "../../../recipes/train-script.js";
+import {
+  isSafePep508Package,
+  parseScriptProgressLine,
+  trainScriptRecipe,
+} from "../../../recipes/train-script.js";
 import { trainSftLoraRecipe } from "../../../recipes/train-sft-lora.js";
 import { voiceTtsRecipe } from "../../../recipes/voice-tts.js";
 import { whisperSttRecipe } from "../../../recipes/whisper-stt.js";
@@ -49,6 +53,10 @@ export const BUILTIN_RECIPES: RecipePlugin[] = [
   llmServeRecipe as unknown as RecipePlugin,
 ];
 
+export const BUILTIN_RECIPE_IDS: ReadonlySet<string> = new Set(
+  BUILTIN_RECIPES.map((recipe) => recipe.spec.id),
+);
+
 const YamlParamDefSchema = z.object({
   type: z.enum(["string", "number", "boolean"]).default("string"),
   default: z.union([z.string(), z.number(), z.boolean()]).optional(),
@@ -68,7 +76,17 @@ export const UserYamlRecipeSchema = z
     capability: CapabilitySchema.default("custom"),
     gpuPreferences: z.array(GpuTierSchema).min(1).default(["T4", "L4"]),
     minVramGb: z.number().nonnegative().default(8),
-    packages: z.array(z.string().min(1)).default([]),
+    packages: z
+      .array(
+        z
+          .string()
+          .min(1)
+          .refine(
+            isSafePep508Package,
+            'Invalid package specifier (must match PEP 508 and cannot start with "-")',
+          ),
+      )
+      .default([]),
     remotePort: z.number().int().positive().max(65535).optional(),
     healthPath: z.string().min(1).optional(),
     defaultIdleTimeoutSec: z.number().int().nonnegative().optional(),
@@ -127,6 +145,8 @@ function interpolateTemplate(
   template: string,
   params: Record<string, unknown>,
   ctx: RecipeBuildContext,
+  declaredParamKeys: ReadonlySet<string>,
+  recipeId: string,
 ): string {
   const builtins: Record<string, string> = {
     sessionName: ctx.sessionName,
@@ -139,21 +159,51 @@ function interpolateTemplate(
     remoteOutputDir: ctx.remoteOutputDir,
   };
 
-  return template.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (_match, rawKey: string) => {
+  return template.replace(/\{\{\s*([a-zA-Z0-9_.-]*)\s*\}\}/g, (_match, rawKey: string) => {
+    if (!rawKey) {
+      throw new Error(`Unknown empty template placeholder "{{}}" in recipe "${recipeId}".`);
+    }
+
     if (rawKey.startsWith("params.")) {
       const paramKey = rawKey.slice("params.".length);
+      if (!paramKey) {
+        throw new Error(`Invalid template placeholder "{{${rawKey}}}" in recipe "${recipeId}".`);
+      }
+      const isDeclared = declaredParamKeys.size > 0 && declaredParamKeys.has(paramKey);
+      const isProvided = Object.prototype.hasOwnProperty.call(params, paramKey);
+      if (declaredParamKeys.size > 0 ? !isDeclared : !isProvided) {
+        throw new Error(
+          `Unknown template parameter placeholder "{{${rawKey}}}" in recipe "${recipeId}".`,
+        );
+      }
       const val = params[paramKey];
-      return val === undefined || val === null ? "" : String(val);
+      return shellQuote(val === undefined || val === null ? "" : String(val));
     }
+
     if (Object.prototype.hasOwnProperty.call(builtins, rawKey)) {
       return builtins[rawKey] ?? "";
     }
-    return "";
+
+    throw new Error(`Unknown template placeholder "{{${rawKey}}}" in recipe "${recipeId}".`);
   });
+}
+
+function buildYamlEnvWithParams(
+  raw: UserYamlRecipe,
+  params: Record<string, unknown>,
+  ctx: RecipeBuildContext,
+): Record<string, string> {
+  const paramsJsonBase64 = Buffer.from(JSON.stringify(params ?? {}), "utf8").toString("base64");
+  return {
+    ...(raw.env ?? {}),
+    ...(ctx.env ?? {}),
+    COLAB_FORGE_PARAMS_JSON: paramsJsonBase64,
+  };
 }
 
 export function adaptYamlRecipe(raw: UserYamlRecipe): RecipePlugin {
   const paramsSchema = buildYamlParamsSchema(raw.params);
+  const declaredParamKeys = new Set(Object.keys(raw.params ?? {}));
   const defaultIdleTimeoutSec = raw.defaultIdleTimeoutSec ?? (raw.kind === "service" ? 600 : 0);
   const remotePort =
     raw.kind === "service" ? (raw.remotePort ?? DEFAULT_REMOTE_PORT) : raw.remotePort;
@@ -182,7 +232,7 @@ export function adaptYamlRecipe(raw: UserYamlRecipe): RecipePlugin {
       if (raw.kind === "service") {
         assertSafeRemotePort(ctx.remotePort);
       }
-      const mergedEnv = { ...(raw.env ?? {}), ...(ctx.env ?? {}) };
+      const mergedEnv = buildYamlEnvWithParams(raw, params, ctx);
       const lines = [
         buildColabPreamble(mergedEnv),
         `mkdir -p ${shellQuote(ctx.remoteWorkDir)} ${shellQuote(ctx.remoteOutputDir)}`,
@@ -194,7 +244,9 @@ export function adaptYamlRecipe(raw: UserYamlRecipe): RecipePlugin {
       }
 
       if (raw.bootstrapScript) {
-        lines.push(interpolateTemplate(raw.bootstrapScript, params, ctx));
+        lines.push(
+          interpolateTemplate(raw.bootstrapScript, params, ctx, declaredParamKeys, raw.id),
+        );
       }
 
       return lines.join("\n");
@@ -204,10 +256,10 @@ export function adaptYamlRecipe(raw: UserYamlRecipe): RecipePlugin {
       if (raw.kind === "service") {
         assertSafeRemotePort(ctx.remotePort);
       }
-      const mergedEnv = { ...(raw.env ?? {}), ...(ctx.env ?? {}) };
+      const mergedEnv = buildYamlEnvWithParams(raw, params, ctx);
       const lines = [
         buildColabPreamble(mergedEnv),
-        interpolateTemplate(raw.runScript, params, ctx),
+        interpolateTemplate(raw.runScript, params, ctx, declaredParamKeys, raw.id),
       ];
       return lines.join("\n");
     },
@@ -221,20 +273,34 @@ export function adaptYamlRecipe(raw: UserYamlRecipe): RecipePlugin {
 export interface RecipeRegistryOptions {
   userRecipesDir?: string;
   includeBuiltins?: boolean;
+  onWarning?: (message: string) => void;
 }
 
 export class RecipeRegistry {
   private readonly recipes = new Map<string, RecipePlugin>();
   private readonly userRecipesDir: string;
   private readonly includeBuiltins: boolean;
+  private readonly onWarning: (message: string) => void;
+  private readonly loadWarnings: string[] = [];
 
   constructor(opts: RecipeRegistryOptions = {}) {
     this.userRecipesDir = opts.userRecipesDir ?? DEFAULT_USER_RECIPES_DIR;
     this.includeBuiltins = opts.includeBuiltins ?? true;
+    this.onWarning = opts.onWarning ?? ((msg) => console.warn(`[colab-forge] ${msg}`));
+  }
+
+  private warn(message: string): void {
+    this.loadWarnings.push(message);
+    this.onWarning(message);
+  }
+
+  getLoadWarnings(): string[] {
+    return [...this.loadWarnings];
   }
 
   async load(): Promise<void> {
     this.recipes.clear();
+    this.loadWarnings.length = 0;
 
     if (this.includeBuiltins) {
       for (const recipe of BUILTIN_RECIPES) {
@@ -254,7 +320,12 @@ export class RecipeRegistry {
       if (code === "ENOENT" || code === "ENOTDIR") {
         return;
       }
-      throw err;
+      this.warn(
+        `Unable to read user recipes directory "${this.userRecipesDir}": ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return;
     }
 
     const yamlFiles = entries
@@ -263,26 +334,34 @@ export class RecipeRegistry {
 
     for (const filename of yamlFiles) {
       const fullPath = path.join(this.userRecipesDir, filename);
-      const rawText = await readFile(fullPath, "utf8");
-      let parsedYaml: unknown;
       try {
-        parsedYaml = parseYaml(rawText);
-      } catch (err) {
-        throw new Error(
-          `Failed to parse recipe YAML "${fullPath}": ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+        const rawText = await readFile(fullPath, "utf8");
+        const parsedYaml: unknown = parseYaml(rawText);
 
-      const result = UserYamlRecipeSchema.safeParse(parsedYaml);
-      if (!result.success) {
-        throw new Error(
-          `Invalid recipe YAML "${fullPath}": ${result.error.issues
+        const result = UserYamlRecipeSchema.safeParse(parsedYaml);
+        if (!result.success) {
+          const issues = result.error.issues
             .map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`)
-            .join("; ")}`,
+            .join("; ");
+          this.warn(`Skipping invalid recipe YAML "${fullPath}": ${issues}`);
+          continue;
+        }
+
+        if (BUILTIN_RECIPE_IDS.has(result.data.id)) {
+          this.warn(
+            `Refusing user recipe "${result.data.id}" from "${fullPath}": cannot override built-in recipe ID.`,
+          );
+          continue;
+        }
+
+        this.register(adaptYamlRecipe(result.data));
+      } catch (err) {
+        this.warn(
+          `Skipping malformed or unreadable recipe YAML "${fullPath}": ${
+            err instanceof Error ? err.message : String(err)
+          }`,
         );
       }
-
-      this.register(adaptYamlRecipe(result.data));
     }
   }
 

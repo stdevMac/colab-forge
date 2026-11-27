@@ -74,6 +74,10 @@ export interface RunScriptResult {
   durationMs: number;
 }
 
+export interface TunnelOptions {
+  onDead?: (reason: string) => void;
+}
+
 export interface TunnelHandle {
   readonly sessionName: string;
   readonly localHost: string;
@@ -90,6 +94,7 @@ export interface ProviderSessionInfo {
   status: string;
   endpoint?: string;
   startedAt?: string;
+  orphaned?: boolean;
 }
 
 export interface ComputeProvider {
@@ -103,6 +108,7 @@ export interface ComputeProvider {
     opts?: ProvisionOptions,
   ): Promise<ProvisionResult>;
   stop(sessionName: string): Promise<void>;
+  stopOrphan?(endpointOrName: string): Promise<void>;
   runRemoteScript(
     sessionName: string,
     script: string,
@@ -110,5 +116,11 @@ export interface ComputeProvider {
   ): Promise<RunScriptResult>;
   uploadPath(sessionName: string, localPath: string, remotePath: string): Promise<void>;
   downloadPath(sessionName: string, remotePath: string, localPath: string): Promise<void>;
-  openTunnel(sessionName: string, remotePort: number, localPort?: number): Promise<TunnelHandle>;
+  openTunnel(
+    sessionName: string,
+    remotePort: number,
+    localPort?: number,
+    opts?: TunnelOptions,
+  ): Promise<TunnelHandle>;
+  dispose?(): Promise<void> | void;
 }

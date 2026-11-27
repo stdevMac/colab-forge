@@ -204,7 +204,16 @@ export async function runServiceCommand(argv: string[]): Promise<number> {
     return 2;
   }
 
-  const port = values.port ? Number.parseInt(values.port, 10) : DEFAULT_DAEMON_PORT;
+  let port = DEFAULT_DAEMON_PORT;
+  if (values.port !== undefined) {
+    const trimmed = values.port.trim();
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!/^\d+$/.test(trimmed) || !Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      console.error(`Invalid --port value: "${values.port}" (expected integer 1..65535)`);
+      return 2;
+    }
+    port = parsed;
+  }
   const def = buildServiceDefinition({ port });
 
   if (action === "status") {

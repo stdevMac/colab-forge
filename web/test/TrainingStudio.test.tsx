@@ -154,7 +154,11 @@ describe("TrainingStudio", () => {
     await click(cancelMonitorBtn!);
     await flushMicrotasks();
 
-    expect(fetchSpy).toHaveBeenCalledWith("/api/jobs/job-boot/cancel", { method: "POST" });
+    expect(fetchSpy).toHaveBeenCalledWith("/api/jobs/job-boot/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
     expect(onRefresh).toHaveBeenCalled();
 
     vi.unstubAllGlobals();

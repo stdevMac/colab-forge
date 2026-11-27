@@ -50,9 +50,27 @@ export async function runUpCommand(argv: string[]): Promise<number> {
   }
 
   const recipeId = positionals[0]!;
-  const port = values.port ? Number.parseInt(values.port, 10) : DEFAULT_DAEMON_PORT;
+  let port = DEFAULT_DAEMON_PORT;
+  if (values.port !== undefined) {
+    const trimmed = values.port.trim();
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!/^\d+$/.test(trimmed) || !Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+      console.error(`Invalid --port value: "${values.port}" (expected integer 1..65535)`);
+      return 2;
+    }
+    port = parsed;
+  }
   const gpuPreferences = parseGpuList(values.gpu);
-  const idleTimeoutSec = values.idle ? Number.parseInt(values.idle, 10) : undefined;
+  let idleTimeoutSec: number | undefined;
+  if (values.idle !== undefined) {
+    const trimmed = values.idle.trim();
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(parsed) || parsed < 0) {
+      console.error(`Invalid --idle value: "${values.idle}" (expected non-negative integer)`);
+      return 2;
+    }
+    idleTimeoutSec = parsed;
+  }
 
   const url = `http://${DEFAULT_DAEMON_HOST}:${port}/api/sessions/${encodeURIComponent(recipeId)}/start`;
   console.log(

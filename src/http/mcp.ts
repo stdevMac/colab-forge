@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { type McpHttpHandler, McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import express, { type Express, type Request, type Response } from "express";
@@ -5,7 +7,9 @@ import type { Logger } from "pino";
 import { z } from "zod";
 import { CostGuardError } from "../core/cost-guard.js";
 import type { Orchestrator } from "../core/orchestrator.js";
-import { CapabilitySchema, GpuTierSchema } from "../core/types.js";
+import { assertSafeLocalPath } from "../core/path-safety.js";
+import { redactSensitiveParams, redactSensitiveText } from "../core/secrets-store.js";
+import { CapabilitySchema, GpuTierSchema, type JobRecord } from "../core/types.js";
 import { ProviderError } from "../providers/base.js";
 import {
   chatCompletionViaOrchestrator,
@@ -13,6 +17,28 @@ import {
   generateSpeechViaOrchestrator,
   transcribeAudioViaOrchestrator,
 } from "./openai-proxy.js";
+
+function expandHomePath(rawPath: string): string {
+  if (rawPath === "~") return os.homedir();
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return path.join(os.homedir(), rawPath.slice(2));
+  }
+  return rawPath;
+}
+
+function sanitizeJobForMcp(job: JobRecord, includeLogs = true): JobRecord {
+  return {
+    ...job,
+    params: redactSensitiveParams(job.params),
+    ...(job.error ? { error: redactSensitiveText(job.error) } : {}),
+    logs: includeLogs
+      ? (job.logs ?? []).slice(-50).map((entry) => ({
+          ...entry,
+          line: redactSensitiveText(entry.line),
+        }))
+      : undefined,
+  };
+}
 
 export const MCP_BODY_LIMIT_BYTES = 4 * 1024 * 1024;
 
@@ -41,7 +67,7 @@ function okResult(payload: unknown) {
 }
 
 function errResult(err: unknown) {
-  const message = err instanceof Error ? err.message : String(err);
+  const message = redactSensitiveText(err instanceof Error ? err.message : String(err));
   let code = "TOOL_ERROR";
   if (err instanceof CostGuardError) code = err.code;
   else if (err instanceof ProviderError) code = err.code;
@@ -92,12 +118,16 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
       inputSchema: z.object({}),
     },
     async () =>
-      runTool(() =>
-        orchestrator.getStatus({
+      runTool(async () => {
+        const status = await orchestrator.getStatus({
           version: opts.version,
           port: opts.port,
-        }),
-      ),
+        });
+        return {
+          ...status,
+          jobs: status.jobs.map((job) => sanitizeJobForMcp(job, false)),
+        };
+      }),
   );
 
   server.registerTool(
@@ -173,7 +203,7 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
           gpuPreferences,
           keepAlive,
         });
-        return { job };
+        return { job: sanitizeJobForMcp(job, false) };
       }),
   );
 
@@ -234,7 +264,7 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
           gpuPreferences,
           keepAlive,
         });
-        return { job };
+        return { job: sanitizeJobForMcp(job, false) };
       }),
   );
 
@@ -259,10 +289,7 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
         }
         const showLogs = includeLogs ?? true;
         return {
-          job: {
-            ...job,
-            logs: showLogs ? (job.logs ?? []).slice(-50) : undefined,
-          },
+          job: sanitizeJobForMcp(job, showLogs),
         };
       }),
   );
@@ -281,7 +308,7 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
         if (!job) {
           throw new Error(`Job "${jobId}" not found.`);
         }
-        return { job };
+        return { job: sanitizeJobForMcp(job, false) };
       }),
   );
 
@@ -381,8 +408,17 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
         if (!args.audioPath && !args.audioBase64) {
           throw new Error("Missing required parameter: provide either audioPath or audioBase64.");
         }
+        let validatedAudioPath: string | undefined;
+        if (args.audioPath) {
+          const safe = await assertSafeLocalPath(expandHomePath(args.audioPath), {
+            kind: "file",
+            maxBytes: 100 * 1024 * 1024,
+            label: "Audio file",
+          });
+          validatedAudioPath = safe.realPath;
+        }
         const result = await transcribeAudioViaOrchestrator(orchestrator, {
-          filePath: args.audioPath,
+          filePath: validatedAudioPath,
           audio_base64: args.audioBase64,
           filename: args.filename,
           language: args.language,

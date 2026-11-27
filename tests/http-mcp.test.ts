@@ -623,8 +623,12 @@ describe("HTTP API, OpenAI Proxy & Streamable HTTP MCP", () => {
       body: JSON.stringify({ extraSeconds: 300 }),
     });
     expect(extRes.status).toBe(200);
-    const extBody = (await extRes.json()) as { session: { idleTimeoutSec: number } };
-    expect(extBody.session.idleTimeoutSec).toBe(900);
+    const extBody = (await extRes.json()) as {
+      session: { idleTimeoutSec: number; idleDeadlineAt?: string };
+    };
+    expect(extBody.session.idleTimeoutSec).toBe(600);
+    expect(extBody.session.idleDeadlineAt).toBeTruthy();
+    expect(Date.parse(extBody.session.idleDeadlineAt!) - Date.now()).toBeGreaterThan(800_000);
 
     const stopAllRes = await fetch(`${base}/api/sessions/stop-all`, { method: "POST" });
     expect(stopAllRes.status).toBe(200);

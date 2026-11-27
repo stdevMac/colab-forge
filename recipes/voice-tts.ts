@@ -6,6 +6,7 @@
 import { DEFAULT_REMOTE_PORT, defineRecipe, z } from "../src/core/recipe-api.js";
 import {
   REMOTE_WORKER_LOG_FILE,
+  REMOTE_WORKER_PID_FILE,
   assertSafeRemotePort,
   buildColabPreamble,
   buildRemoteWatchdogPython,
@@ -34,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import Any, Optional
 
 import numpy as np
@@ -55,6 +57,7 @@ app = FastAPI(title="colab-forge voice-tts worker")
 _pipeline: Any = None
 _backend: str = "uninitialized"
 _fallback_reason: Optional[str] = None
+_gen_lock = threading.Lock()
 
 
 def _get_pipeline():
@@ -75,6 +78,7 @@ def _get_pipeline():
         _pipeline = KPipeline(lang_code=LANG_CODE)
         _backend = "kokoro"
         _fallback_reason = None
+        touch_heartbeat()
         return _pipeline
     except Exception as err:
         _fallback_reason = f"Kokoro-82M initialization failed: {err}"
@@ -85,6 +89,7 @@ def _get_pipeline():
         )
         if shutil.which("espeak-ng"):
             _backend = "espeak-ng"
+            touch_heartbeat()
             return None
         raise
 
@@ -96,7 +101,7 @@ def _synthesize_espeak_fallback(text: str, speed: float) -> bytes:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
             tmp_path = tmp_wav.name
         subprocess.run(
-            ["espeak-ng", "-s", str(wpm), "-w", tmp_path, text],
+            ["espeak-ng", "-s", str(wpm), "-w", tmp_path, "--", text],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
@@ -123,6 +128,13 @@ class SpeechRequest(BaseModel):
 def _on_startup() -> None:
     start_watchdog_thread()
     _get_pipeline()
+    touch_heartbeat()
+
+
+@app.post("/_watchdog/touch")
+def watchdog_touch():
+    touch_heartbeat()
+    return {"ok": True}
 
 
 @app.get("/health")
@@ -165,14 +177,20 @@ def synthesize_speech(req: SpeechRequest):
 
     pipeline = _get_pipeline()
     if _backend == "espeak-ng" or pipeline is None:
-        wav_bytes = _synthesize_espeak_fallback(text, speed)
+        with _gen_lock:
+            wav_bytes = _synthesize_espeak_fallback(text, speed)
         touch_activity()
-        return Response(content=wav_bytes, media_type="audio/wav")
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={"Content-Type": "audio/wav"},
+        )
 
     chunks = []
-    for _graphemes, _phonemes, audio in pipeline(text, voice=voice, speed=speed):
-        if audio is not None and len(audio) > 0:
-            chunks.append(np.asarray(audio, dtype=np.float32))
+    with _gen_lock:
+        for _graphemes, _phonemes, audio in pipeline(text, voice=voice, speed=speed):
+            if audio is not None and len(audio) > 0:
+                chunks.append(np.asarray(audio, dtype=np.float32))
 
     if not chunks:
         raise HTTPException(status_code=500, detail="TTS pipeline produced no audio")
@@ -181,7 +199,11 @@ def synthesize_speech(req: SpeechRequest):
     buf = io.BytesIO()
     sf.write(buf, waveform, SAMPLE_RATE, format="WAV")
     touch_activity()
-    return Response(content=buf.getvalue(), media_type="audio/wav")
+    return Response(
+        content=buf.getvalue(),
+        media_type="audio/wav",
+        headers={"Content-Type": "audio/wav"},
+    )
 
 
 if __name__ == "__main__":
@@ -226,7 +248,7 @@ export const voiceTtsRecipe = defineRecipe({
     return [
       buildColabPreamble(env),
       "if ! command -v espeak-ng >/dev/null 2>&1; then",
-      "  apt-get update -qq && apt-get install -y -qq espeak-ng",
+      "  apt-get update -qq && apt-get install -y -qq espeak-ng || true",
       "fi",
       coreSnippet,
       "if ! python3 -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(\"kokoro\") else 1)' 2>/dev/null; then",
@@ -258,7 +280,9 @@ export const voiceTtsRecipe = defineRecipe({
       workerPy,
       "__COLAB_FORGE_TTS_EOF__",
       `nohup python3 -u /tmp/colab_forge_tts_worker.py > ${REMOTE_WORKER_LOG_FILE} 2>&1 < /dev/null &`,
-      `echo "colab-forge voice-tts worker started (pid=$!, bind=127.0.0.1:${port})"`,
+      "WORKER_PID=$!",
+      `echo "$WORKER_PID" > ${REMOTE_WORKER_PID_FILE}`,
+      `echo "colab-forge voice-tts worker started (pid=$WORKER_PID, bind=127.0.0.1:${port})"`,
     ].join("\n");
   },
 });

@@ -9,10 +9,44 @@ Starts the local loopback-only colab-forge daemon (Web Studio, MCP server, OpenA
 
 Options:
   --port <port>           Loopback port to listen on (default: ${DEFAULT_DAEMON_PORT})
-  --idle-timeout <sec>    Override default service idle auto-stop timeout in seconds
+  --idle <sec>            Override default service idle auto-stop timeout in seconds
+  --idle-timeout <sec>    Alias for --idle
   --open                  Open the Web Studio in your default browser
   -h, --help              Show this help
 `;
+
+function parsePortFlag(raw: string | undefined): { port?: number; error?: string } {
+  if (raw === undefined) {
+    return { port: DEFAULT_DAEMON_PORT };
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return { error: `Invalid --port value: "${raw}" (expected integer 1..65535)` };
+  }
+  const port = Number.parseInt(trimmed, 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { error: `Invalid --port value: "${raw}" (expected integer 1..65535)` };
+  }
+  return { port };
+}
+
+function parseNonNegativeIntFlag(
+  name: string,
+  raw: string | undefined,
+): { value?: number; error?: string } {
+  if (raw === undefined) {
+    return {};
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return { error: `Invalid ${name} value: "${raw}" (expected non-negative integer seconds)` };
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return { error: `Invalid ${name} value: "${raw}" (expected non-negative integer seconds)` };
+  }
+  return { value: parsed };
+}
 
 function openBrowser(url: string): void {
   const cmd =
@@ -31,6 +65,7 @@ export async function runStartCommand(argv: string[]): Promise<number> {
     args: argv,
     options: {
       port: { type: "string" },
+      idle: { type: "string" },
       "idle-timeout": { type: "string" },
       open: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
@@ -44,27 +79,21 @@ export async function runStartCommand(argv: string[]): Promise<number> {
     return 0;
   }
 
-  const port = values.port ? Number.parseInt(values.port, 10) : DEFAULT_DAEMON_PORT;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    console.error(`Invalid --port value: "${values.port}"`);
+  const parsedPort = parsePortFlag(values.port);
+  if (parsedPort.error || parsedPort.port === undefined) {
+    console.error(parsedPort.error);
     return 2;
   }
+  const port = parsedPort.port;
 
-  let defaultServiceIdleSec: number | undefined;
-  if (values["idle-timeout"] !== undefined) {
-    const parsedIdle = Number.parseInt(values["idle-timeout"], 10);
-    if (
-      !Number.isInteger(parsedIdle) ||
-      parsedIdle < 0 ||
-      String(parsedIdle) !== values["idle-timeout"].trim()
-    ) {
-      console.error(
-        `Invalid --idle-timeout value: "${values["idle-timeout"]}" (expected non-negative integer seconds)`,
-      );
-      return 2;
-    }
-    defaultServiceIdleSec = parsedIdle;
+  const rawIdle = values.idle ?? values["idle-timeout"];
+  const idleFlagName = values.idle !== undefined ? "--idle" : "--idle-timeout";
+  const parsedIdle = parseNonNegativeIntFlag(idleFlagName, rawIdle);
+  if (parsedIdle.error) {
+    console.error(parsedIdle.error);
+    return 2;
   }
+  const defaultServiceIdleSec = parsedIdle.value;
 
   const started = await startServer({
     host: DEFAULT_DAEMON_HOST,
@@ -87,25 +116,46 @@ export async function runStartCommand(argv: string[]): Promise<number> {
 
   return new Promise<number>((resolve) => {
     let closing = false;
+    const onSigint = () => {
+      void shutdown("SIGINT");
+    };
+    const onSigterm = () => {
+      void shutdown("SIGTERM");
+    };
+    const cleanupListeners = () => {
+      process.off("SIGINT", onSigint);
+      process.off("SIGTERM", onSigterm);
+    };
     const shutdown = async (signal: string) => {
-      if (closing) return;
+      if (closing) {
+        if (signal === "SIGINT") {
+          console.error("\nForce exiting (second SIGINT).");
+          process.exit(130);
+        }
+        return;
+      }
       closing = true;
       console.log(`\nReceived ${signal}, shutting down colab-forge cleanly...`);
+      const hardTimeout = setTimeout(() => {
+        console.error("Graceful shutdown timed out after 15s; forcing exit.");
+        process.exit(1);
+      }, 15_000);
+      hardTimeout.unref();
       try {
         await started.close();
+        clearTimeout(hardTimeout);
+        cleanupListeners();
         console.log("colab-forge stopped.");
         resolve(0);
       } catch (err: unknown) {
+        clearTimeout(hardTimeout);
+        cleanupListeners();
         console.error(`Error during shutdown: ${err instanceof Error ? err.message : String(err)}`);
         resolve(1);
       }
     };
 
-    process.once("SIGINT", () => {
-      void shutdown("SIGINT");
-    });
-    process.once("SIGTERM", () => {
-      void shutdown("SIGTERM");
-    });
+    process.on("SIGINT", onSigint);
+    process.on("SIGTERM", onSigterm);
   });
 }
