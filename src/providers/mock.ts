@@ -1,0 +1,516 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import http from "node:http";
+import path from "node:path";
+import { type AccountUsage, type AuthStatus, GPU_SPECS, type GpuTier } from "../core/types.js";
+import {
+  type ComputeProvider,
+  ProviderError,
+  type ProviderSessionInfo,
+  type ProvisionOptions,
+  type ProvisionResult,
+  type RunScriptOptions,
+  type RunScriptResult,
+  type TunnelHandle,
+} from "./base.js";
+
+// Valid 1x1 PNG (RGBA) encoded as base64
+const MOCK_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+function createMockWavBuffer(): Buffer {
+  const sampleRate = 16_000;
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const dataSize = 160; // 5 ms of silence
+  const buf = Buffer.alloc(44 + dataSize);
+
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16); // PCM header length
+  buf.writeUInt16LE(1, 20); // PCM format
+  buf.writeUInt16LE(numChannels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(byteRate, 28);
+  buf.writeUInt16LE(blockAlign, 32);
+  buf.writeUInt16LE(bitsPerSample, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataSize, 40);
+
+  return buf;
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function delayWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw new ProviderError("Script execution cancelled", {
+      code: "CANCELLED",
+      retryable: false,
+    });
+  }
+  if (ms <= 0) return;
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        new ProviderError("Script execution cancelled", {
+          code: "CANCELLED",
+          retryable: false,
+        }),
+      );
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export interface MockComputeProviderOptions {
+  initialBalanceCu?: number;
+  burnRateCuHr?: number;
+  busyGpus?: GpuTier[];
+  failAuth?: boolean;
+  simulateTrainingSteps?: number;
+  stepDelayMs?: number;
+  runError?: Error;
+}
+
+interface MockSessionState {
+  name: string;
+  gpu: GpuTier;
+  startedAt: string;
+}
+
+export class MockComputeProvider implements ComputeProvider {
+  readonly name = "mock";
+
+  readonly stopCalls: string[] = [];
+  readonly provisionCalls: Array<{ sessionName: string; gpuPreferences: GpuTier[] }> = [];
+  readonly uploadedPaths: Array<{ sessionName: string; localPath: string; remotePath: string }> =
+    [];
+
+  private balanceCu: number;
+  private readonly fixedBurnRateCuHr?: number;
+  private busyGpus: Set<GpuTier>;
+  private readonly failAuth: boolean;
+  private readonly simulateTrainingSteps: number;
+  private readonly stepDelayMs: number;
+  private nextRunError: Error | null;
+
+  private readonly sessions = new Map<string, MockSessionState>();
+  private readonly tunnels = new Map<string, Set<TunnelHandle>>();
+
+  constructor(options: MockComputeProviderOptions = {}) {
+    this.balanceCu = options.initialBalanceCu ?? 1000;
+    this.fixedBurnRateCuHr = options.burnRateCuHr;
+    this.busyGpus = new Set(options.busyGpus ?? []);
+    this.failAuth = options.failAuth ?? false;
+    this.simulateTrainingSteps = options.simulateTrainingSteps ?? 3;
+    this.stepDelayMs = options.stepDelayMs ?? 5;
+    this.nextRunError = options.runError ?? null;
+  }
+
+  setBalance(cu: number): void {
+    this.balanceCu = cu;
+  }
+
+  setBusyGpus(gpus: GpuTier[]): void {
+    this.busyGpus = new Set(gpus);
+  }
+
+  failNextRun(err: Error | null): void {
+    this.nextRunError = err;
+  }
+
+  async checkAuth(): Promise<AuthStatus> {
+    if (this.failAuth) {
+      return {
+        colabInstalled: true,
+        colabVersion: "0.8.0-mock",
+        authenticated: false,
+        email: null,
+        sshKeyReady: true,
+        sshKeyPath: "/tmp/mock_id_ed25519",
+        issues: ["Mock provider configured with failAuth=true"],
+      };
+    }
+
+    return {
+      colabInstalled: true,
+      colabVersion: "0.8.0-mock",
+      authenticated: true,
+      email: "mock@colab-forge.local",
+      sshKeyReady: true,
+      sshKeyPath: "/tmp/mock_id_ed25519",
+      issues: [],
+    };
+  }
+
+  async getUsage(): Promise<AccountUsage> {
+    if (this.failAuth) {
+      throw new ProviderError("Mock authentication failed (HTTP 401)", {
+        code: "NOT_AUTHENTICATED",
+        httpStatus: 401,
+        retryable: false,
+      });
+    }
+
+    let burnRateCuHr: number;
+    if (this.fixedBurnRateCuHr !== undefined) {
+      burnRateCuHr = this.fixedBurnRateCuHr;
+    } else {
+      burnRateCuHr = 0;
+      for (const session of this.sessions.values()) {
+        burnRateCuHr += GPU_SPECS[session.gpu].estCuPerHr;
+      }
+      burnRateCuHr = Number(burnRateCuHr.toFixed(2));
+    }
+
+    return {
+      balanceCu: this.balanceCu,
+      burnRateCuHr,
+      activeAssignments: this.sessions.size,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  async listSessions(): Promise<ProviderSessionInfo[]> {
+    return [...this.sessions.values()].map((s) => ({
+      name: s.name,
+      gpu: s.gpu,
+      status: "IDLE",
+      endpoint: `mock-${s.name}`,
+      startedAt: s.startedAt,
+    }));
+  }
+
+  async getSessionUrl(sessionName: string): Promise<string | null> {
+    if (!this.sessions.has(sessionName)) {
+      return null;
+    }
+    return `https://colab.research.google.com/notebooks/empty.ipynb#mock=${encodeURIComponent(sessionName)}`;
+  }
+
+  async provision(
+    sessionName: string,
+    gpuPreferences: GpuTier[],
+    opts: ProvisionOptions = {},
+  ): Promise<ProvisionResult> {
+    const preferences: GpuTier[] = gpuPreferences.length > 0 ? [...gpuPreferences] : ["T4"];
+    this.provisionCalls.push({ sessionName, gpuPreferences: preferences });
+
+    if (this.failAuth) {
+      throw new ProviderError("Mock authentication failed (HTTP 401)", {
+        code: "NOT_AUTHENTICATED",
+        httpStatus: 401,
+        retryable: false,
+      });
+    }
+
+    for (let i = 0; i < preferences.length; i++) {
+      const gpu = preferences[i]!;
+      if (opts.signal?.aborted) {
+        throw new ProviderError("Provisioning cancelled", {
+          code: "CANCELLED",
+          retryable: false,
+        });
+      }
+
+      opts.onAttempt?.({ gpu, attempt: i + 1 });
+
+      if (this.busyGpus.has(gpu)) {
+        continue;
+      }
+
+      const spec = GPU_SPECS[gpu];
+      const provisionedAt = new Date().toISOString();
+      this.sessions.set(sessionName, {
+        name: sessionName,
+        gpu,
+        startedAt: provisionedAt,
+      });
+
+      return {
+        sessionName,
+        gpu,
+        vramGb: spec.vramGb,
+        ramGb: spec.ramGb,
+        estCuPerHr: spec.estCuPerHr,
+        provisionedAt,
+      };
+    }
+
+    throw new ProviderError(
+      `All requested GPUs are currently busy (503 Service Unavailable): ${preferences.join(", ")}`,
+      {
+        code: "GPU_UNAVAILABLE",
+        httpStatus: 503,
+        retryable: true,
+      },
+    );
+  }
+
+  async stop(sessionName: string): Promise<void> {
+    this.stopCalls.push(sessionName);
+
+    const sessionTunnels = this.tunnels.get(sessionName);
+    if (sessionTunnels) {
+      const toClose = [...sessionTunnels];
+      this.tunnels.delete(sessionName);
+      await Promise.allSettled(toClose.map((t) => t.close()));
+    }
+
+    this.sessions.delete(sessionName);
+  }
+
+  async runRemoteScript(
+    sessionName: string,
+    script: string,
+    opts: RunScriptOptions = {},
+  ): Promise<RunScriptResult> {
+    if (this.nextRunError) {
+      const err = this.nextRunError;
+      this.nextRunError = null;
+      throw err;
+    }
+
+    if (opts.signal?.aborted) {
+      throw new ProviderError("Script execution cancelled", {
+        code: "CANCELLED",
+        retryable: false,
+      });
+    }
+
+    const startMs = Date.now();
+    const isBackgroundService = opts.background === true || /\bnohup\b/.test(script);
+
+    if (isBackgroundService) {
+      const line = `[mock:${sessionName}] background service started`;
+      opts.onStdout?.(line);
+      return {
+        exitCode: 0,
+        stdout: `${line}\n`,
+        stderr: "",
+        durationMs: Date.now() - startMs,
+      };
+    }
+
+    const lines: string[] = [];
+    const totalSteps = Math.max(0, this.simulateTrainingSteps);
+    for (let step = 1; step <= totalSteps; step++) {
+      await delayWithSignal(this.stepDelayMs, opts.signal);
+      const loss = Number((2.0 / (step + 0.5)).toFixed(4));
+      const payload = JSON.stringify({
+        event: "step",
+        step,
+        max_steps: totalSteps,
+        loss,
+        gpu_mem_gb: 4.2,
+      });
+      lines.push(payload);
+      opts.onStdout?.(payload);
+    }
+
+    return {
+      exitCode: 0,
+      stdout: lines.length > 0 ? `${lines.join("\n")}\n` : "",
+      stderr: "",
+      durationMs: Date.now() - startMs,
+    };
+  }
+
+  async uploadPath(sessionName: string, localPath: string, remotePath: string): Promise<void> {
+    this.uploadedPaths.push({ sessionName, localPath, remotePath });
+  }
+
+  async downloadPath(_sessionName: string, _remotePath: string, localPath: string): Promise<void> {
+    await mkdir(localPath, { recursive: true });
+    await Promise.all([
+      writeFile(path.join(localPath, "model.pt"), Buffer.from("MOCK_PYTORCH_CHECKPOINT_V1\n")),
+      writeFile(
+        path.join(localPath, "metrics.json"),
+        JSON.stringify({ final_loss: 0.42, steps: this.simulateTrainingSteps }, null, 2),
+        "utf8",
+      ),
+    ]);
+  }
+
+  async openTunnel(
+    sessionName: string,
+    remotePort: number,
+    localPort?: number,
+  ): Promise<TunnelHandle> {
+    const session = this.sessions.get(sessionName);
+    const gpu: GpuTier = session?.gpu ?? "T4";
+    const wavBuffer = createMockWavBuffer();
+
+    const server = http.createServer(async (req, res) => {
+      const method = (req.method ?? "GET").toUpperCase();
+      const urlPath = (req.url ?? "/").split("?")[0] ?? "/";
+
+      if (method === "GET" && urlPath === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", sessionName, gpu }));
+        return;
+      }
+
+      if (method === "GET" && urlPath === "/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [{ id: "mock-llm", object: "model", owned_by: "colab-forge" }],
+          }),
+        );
+        return;
+      }
+
+      if (method === "POST" && urlPath === "/v1/images/generations") {
+        await readJsonBody(req);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            created: Math.floor(Date.now() / 1000),
+            data: [{ b64_json: MOCK_PNG_BASE64 }],
+          }),
+        );
+        return;
+      }
+
+      if (method === "POST" && urlPath === "/v1/audio/speech") {
+        await readJsonBody(req);
+        res.writeHead(200, {
+          "Content-Type": "audio/wav",
+          "Content-Length": String(wavBuffer.length),
+        });
+        res.end(wavBuffer);
+        return;
+      }
+
+      if (method === "POST" && urlPath === "/v1/chat/completions") {
+        const body = await readJsonBody(req);
+        const model = typeof body.model === "string" && body.model ? body.model : "mock-llm";
+        const created = Math.floor(Date.now() / 1000);
+        const id = `chatcmpl-mock-${created}`;
+
+        if (body.stream === true) {
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+          });
+          const chunk1 = {
+            id,
+            object: "chat.completion.chunk",
+            created,
+            model,
+            choices: [
+              { index: 0, delta: { role: "assistant", content: "Hello " }, finish_reason: null },
+            ],
+          };
+          const chunk2 = {
+            id,
+            object: "chat.completion.chunk",
+            created,
+            model,
+            choices: [{ index: 0, delta: { content: "from mock GPU!" }, finish_reason: "stop" }],
+          };
+          res.write(`data: ${JSON.stringify(chunk1)}\n\n`);
+          res.write(`data: ${JSON.stringify(chunk2)}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
+
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id,
+            object: "chat.completion",
+            created,
+            model,
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: "Hello from mock GPU!",
+                },
+                finish_reason: "stop",
+              },
+            ],
+            usage: {
+              prompt_tokens: 10,
+              completion_tokens: 5,
+              total_tokens: 15,
+            },
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: `Not found: ${method} ${urlPath}` }));
+    });
+
+    const boundPort = await new Promise<number>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(localPort ?? 0, "127.0.0.1", () => {
+        const addr = server.address();
+        if (!addr || typeof addr === "string") {
+          reject(new Error("Failed to bind mock tunnel server"));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+
+    let open = true;
+    const handle: TunnelHandle = {
+      sessionName,
+      localHost: "127.0.0.1",
+      localPort: boundPort,
+      remotePort,
+      url: `http://127.0.0.1:${boundPort}`,
+      isOpen: () => open,
+      close: async () => {
+        if (!open) return;
+        open = false;
+        this.tunnels.get(sessionName)?.delete(handle);
+        await new Promise<void>((resolve) => {
+          server.closeAllConnections?.();
+          server.close(() => resolve());
+        });
+      },
+    };
+
+    let set = this.tunnels.get(sessionName);
+    if (!set) {
+      set = new Set();
+      this.tunnels.set(sessionName, set);
+    }
+    set.add(handle);
+
+    return handle;
+  }
+}

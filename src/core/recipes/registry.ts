@@ -1,0 +1,328 @@
+// src/core/recipes/registry.ts
+//
+// RecipeRegistry: loads built-in TypeScript recipes and optional user-defined
+// YAML recipes from `~/.config/colab-forge/recipes/*.{yaml,yml}`.
+
+import { readFile, readdir } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { parse as parseYaml } from "yaml";
+import { imageFluxRecipe } from "../../../recipes/image-flux.js";
+import { llmServeRecipe } from "../../../recipes/llm-serve.js";
+import {
+  assertSafeRemotePort,
+  buildColabPreamble,
+  shellQuote,
+} from "../../../recipes/shared/remote-watchdog.js";
+import { parseScriptProgressLine, trainScriptRecipe } from "../../../recipes/train-script.js";
+import { trainSftLoraRecipe } from "../../../recipes/train-sft-lora.js";
+import { voiceTtsRecipe } from "../../../recipes/voice-tts.js";
+import {
+  type Capability,
+  CapabilitySchema,
+  DEFAULT_REMOTE_PORT,
+  GpuTierSchema,
+  RESERVED_COLAB_PORT,
+  type RecipeBuildContext,
+  type RecipePlugin,
+  type SerializedRecipeSpec,
+  WorkloadKindSchema,
+  defineRecipe,
+  serializeRecipeSpec,
+  z,
+} from "../recipe-api.js";
+
+export const DEFAULT_USER_RECIPES_DIR = path.join(
+  os.homedir(),
+  ".config",
+  "colab-forge",
+  "recipes",
+);
+
+export const BUILTIN_RECIPES: RecipePlugin[] = [
+  trainSftLoraRecipe as unknown as RecipePlugin,
+  trainScriptRecipe as unknown as RecipePlugin,
+  imageFluxRecipe as unknown as RecipePlugin,
+  voiceTtsRecipe as unknown as RecipePlugin,
+  llmServeRecipe as unknown as RecipePlugin,
+];
+
+const YamlParamDefSchema = z.object({
+  type: z.enum(["string", "number", "boolean"]).default("string"),
+  default: z.union([z.string(), z.number(), z.boolean()]).optional(),
+  required: z.boolean().default(false),
+  description: z.string().optional(),
+});
+
+export const UserYamlRecipeSchema = z
+  .object({
+    id: z
+      .string()
+      .min(1)
+      .regex(/^[a-z0-9][a-z0-9_-]*$/, "Recipe id must be lowercase alphanumeric with - or _"),
+    name: z.string().min(1),
+    description: z.string().default(""),
+    kind: WorkloadKindSchema,
+    capability: CapabilitySchema.default("custom"),
+    gpuPreferences: z.array(GpuTierSchema).min(1).default(["T4", "L4"]),
+    minVramGb: z.number().nonnegative().default(8),
+    packages: z.array(z.string().min(1)).default([]),
+    remotePort: z.number().int().positive().max(65535).optional(),
+    healthPath: z.string().min(1).optional(),
+    defaultIdleTimeoutSec: z.number().int().nonnegative().optional(),
+    estColdStartSec: z.number().int().positive().optional(),
+    endpoints: z.array(z.string().min(1)).optional(),
+    remoteOutputDir: z.string().min(1).optional(),
+    env: z.record(z.string(), z.string()).optional(),
+    params: z.record(z.string(), YamlParamDefSchema).optional(),
+    bootstrapScript: z.string().optional(),
+    runScript: z.string().min(1),
+  })
+  .refine((val) => val.remotePort !== RESERVED_COLAB_PORT, {
+    message: `remotePort cannot be reserved Colab port ${RESERVED_COLAB_PORT}`,
+    path: ["remotePort"],
+  });
+
+export type UserYamlRecipe = z.infer<typeof UserYamlRecipeSchema>;
+
+function buildYamlParamsSchema(defs: UserYamlRecipe["params"]): z.ZodType<Record<string, unknown>> {
+  if (!defs || Object.keys(defs).length === 0) {
+    return z.looseObject({});
+  }
+
+  const shape: Record<string, z.ZodTypeAny> = {};
+  for (const [key, def] of Object.entries(defs)) {
+    let field: z.ZodTypeAny;
+    switch (def.type) {
+      case "number":
+        field = z.number();
+        break;
+      case "boolean":
+        field = z.boolean();
+        break;
+      default:
+        field = z.string();
+        break;
+    }
+
+    if (def.description) {
+      field = field.describe(def.description);
+    }
+
+    if (def.default !== undefined) {
+      field = field.default(def.default);
+    } else if (!def.required) {
+      field = field.optional();
+    }
+
+    shape[key] = field;
+  }
+
+  return z.object(shape);
+}
+
+function interpolateTemplate(
+  template: string,
+  params: Record<string, unknown>,
+  ctx: RecipeBuildContext,
+): string {
+  const builtins: Record<string, string> = {
+    sessionName: ctx.sessionName,
+    jobId: ctx.jobId ?? "",
+    gpu: ctx.gpu,
+    vramGb: String(ctx.vramGb),
+    remotePort: String(ctx.remotePort),
+    idleTimeoutSec: String(ctx.idleTimeoutSec),
+    remoteWorkDir: ctx.remoteWorkDir,
+    remoteOutputDir: ctx.remoteOutputDir,
+  };
+
+  return template.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (_match, rawKey: string) => {
+    if (rawKey.startsWith("params.")) {
+      const paramKey = rawKey.slice("params.".length);
+      const val = params[paramKey];
+      return val === undefined || val === null ? "" : String(val);
+    }
+    if (Object.prototype.hasOwnProperty.call(builtins, rawKey)) {
+      return builtins[rawKey] ?? "";
+    }
+    return "";
+  });
+}
+
+export function adaptYamlRecipe(raw: UserYamlRecipe): RecipePlugin {
+  const paramsSchema = buildYamlParamsSchema(raw.params);
+  const defaultIdleTimeoutSec = raw.defaultIdleTimeoutSec ?? (raw.kind === "service" ? 600 : 0);
+  const remotePort =
+    raw.kind === "service" ? (raw.remotePort ?? DEFAULT_REMOTE_PORT) : raw.remotePort;
+  const healthPath = raw.kind === "service" ? (raw.healthPath ?? "/health") : raw.healthPath;
+
+  const plugin = defineRecipe({
+    spec: {
+      id: raw.id,
+      name: raw.name,
+      description: raw.description,
+      kind: raw.kind,
+      capability: raw.capability,
+      gpuPreferences: raw.gpuPreferences,
+      minVramGb: raw.minVramGb,
+      packages: raw.packages,
+      ...(remotePort !== undefined ? { remotePort } : {}),
+      ...(healthPath !== undefined ? { healthPath } : {}),
+      defaultIdleTimeoutSec,
+      ...(raw.estColdStartSec !== undefined ? { estColdStartSec: raw.estColdStartSec } : {}),
+      ...(raw.endpoints !== undefined ? { endpoints: raw.endpoints } : {}),
+      paramsSchema,
+    },
+    ...(raw.remoteOutputDir !== undefined ? { remoteOutputDir: raw.remoteOutputDir } : {}),
+
+    buildBootstrapScript(params, ctx): string {
+      if (raw.kind === "service") {
+        assertSafeRemotePort(ctx.remotePort);
+      }
+      const mergedEnv = { ...(raw.env ?? {}), ...(ctx.env ?? {}) };
+      const lines = [
+        buildColabPreamble(mergedEnv),
+        `mkdir -p ${shellQuote(ctx.remoteWorkDir)} ${shellQuote(ctx.remoteOutputDir)}`,
+      ];
+
+      if (raw.packages.length > 0) {
+        const quotedPkgs = raw.packages.map(shellQuote).join(" ");
+        lines.push(`uv pip install --system --quiet ${quotedPkgs}`);
+      }
+
+      if (raw.bootstrapScript) {
+        lines.push(interpolateTemplate(raw.bootstrapScript, params, ctx));
+      }
+
+      return lines.join("\n");
+    },
+
+    buildRunScript(params, ctx): string {
+      if (raw.kind === "service") {
+        assertSafeRemotePort(ctx.remotePort);
+      }
+      const mergedEnv = { ...(raw.env ?? {}), ...(ctx.env ?? {}) };
+      const lines = [
+        buildColabPreamble(mergedEnv),
+        interpolateTemplate(raw.runScript, params, ctx),
+      ];
+      return lines.join("\n");
+    },
+
+    ...(raw.kind === "job" ? { parseProgressLine: parseScriptProgressLine } : {}),
+  });
+
+  return plugin as unknown as RecipePlugin;
+}
+
+export interface RecipeRegistryOptions {
+  userRecipesDir?: string;
+  includeBuiltins?: boolean;
+}
+
+export class RecipeRegistry {
+  private readonly recipes = new Map<string, RecipePlugin>();
+  private readonly userRecipesDir: string;
+  private readonly includeBuiltins: boolean;
+
+  constructor(opts: RecipeRegistryOptions = {}) {
+    this.userRecipesDir = opts.userRecipesDir ?? DEFAULT_USER_RECIPES_DIR;
+    this.includeBuiltins = opts.includeBuiltins ?? true;
+  }
+
+  async load(): Promise<void> {
+    this.recipes.clear();
+
+    if (this.includeBuiltins) {
+      for (const recipe of BUILTIN_RECIPES) {
+        this.register(recipe);
+      }
+    }
+
+    await this.loadUserYamlRecipes();
+  }
+
+  private async loadUserYamlRecipes(): Promise<void> {
+    let entries: string[];
+    try {
+      entries = await readdir(this.userRecipesDir);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return;
+      }
+      throw err;
+    }
+
+    const yamlFiles = entries
+      .filter((name) => name.endsWith(".yaml") || name.endsWith(".yml"))
+      .sort((a, b) => a.localeCompare(b));
+
+    for (const filename of yamlFiles) {
+      const fullPath = path.join(this.userRecipesDir, filename);
+      const rawText = await readFile(fullPath, "utf8");
+      let parsedYaml: unknown;
+      try {
+        parsedYaml = parseYaml(rawText);
+      } catch (err) {
+        throw new Error(
+          `Failed to parse recipe YAML "${fullPath}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      const result = UserYamlRecipeSchema.safeParse(parsedYaml);
+      if (!result.success) {
+        throw new Error(
+          `Invalid recipe YAML "${fullPath}": ${result.error.issues
+            .map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`)
+            .join("; ")}`,
+        );
+      }
+
+      this.register(adaptYamlRecipe(result.data));
+    }
+  }
+
+  register(recipe: RecipePlugin): void {
+    if (recipe.spec.remotePort === RESERVED_COLAB_PORT) {
+      throw new Error(
+        `Recipe "${recipe.spec.id}" cannot use reserved Colab port ${RESERVED_COLAB_PORT}.`,
+      );
+    }
+    this.recipes.set(recipe.spec.id, recipe);
+  }
+
+  get(id: string): RecipePlugin | undefined {
+    return this.recipes.get(id);
+  }
+
+  require(id: string): RecipePlugin {
+    const recipe = this.recipes.get(id);
+    if (!recipe) {
+      const available = [...this.recipes.keys()].join(", ") || "(none)";
+      throw new Error(`Unknown recipe "${id}". Available recipes: ${available}`);
+    }
+    return recipe;
+  }
+
+  list(): RecipePlugin[] {
+    return [...this.recipes.values()];
+  }
+
+  listSerialized(): SerializedRecipeSpec[] {
+    return this.list().map((recipe) => serializeRecipeSpec(recipe.spec));
+  }
+
+  findByCapability(capability: Capability): RecipePlugin[] {
+    return this.list().filter((recipe) => recipe.spec.capability === capability);
+  }
+}
+
+export async function createDefaultRecipeRegistry(
+  opts?: RecipeRegistryOptions,
+): Promise<RecipeRegistry> {
+  const registry = new RecipeRegistry(opts);
+  await registry.load();
+  return registry;
+}

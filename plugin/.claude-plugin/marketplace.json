@@ -1,0 +1,16 @@
+{
+  "name": "colab-forge-local",
+  "owner": {
+    "name": "colab-forge"
+  },
+  "metadata": {
+    "description": "Local marketplace for the colab-forge MCP plugin and cost-aware GPU orchestration skill."
+  },
+  "plugins": [
+    {
+      "name": "colab-forge",
+      "source": "./",
+      "description": "Connects Claude Code and compatible agents to the local colab-forge GPU daemon."
+    }
+  ]
+}
