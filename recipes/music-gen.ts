@@ -72,7 +72,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
-from transformers import AutoProcessor, MusicgenForConditionalGeneration
+from transformers import AutoConfig, AutoProcessor
 
 ${watchdogCode}
 
@@ -102,6 +102,43 @@ def _clear_cuda_cache() -> None:
             pass
 
 
+def _from_pretrained_with_dtype(loader, model_id: str, dtype, base_kwargs: dict[str, Any]):
+    primary_key = "torch_dtype"
+    try:
+        sig = inspect.signature(loader).parameters
+        if "dtype" in sig:
+            primary_key = "dtype"
+    except Exception:
+        primary_key = "torch_dtype"
+
+    alt_key = "torch_dtype" if primary_key == "dtype" else "dtype"
+    try:
+        return loader(model_id, **{**base_kwargs, primary_key: dtype})
+    except TypeError:
+        return loader(model_id, **{**base_kwargs, alt_key: dtype})
+
+
+def _resolve_music_model_cls(model_id: str, proc_kwargs: dict[str, Any]):
+    config = AutoConfig.from_pretrained(model_id, **proc_kwargs)
+    model_type = getattr(config, "model_type", "")
+    if model_type == "musicgen_melody":
+        from transformers import MusicgenMelodyForConditionalGeneration
+
+        return MusicgenMelodyForConditionalGeneration
+    if model_type == "musicgen":
+        from transformers import MusicgenForConditionalGeneration
+
+        return MusicgenForConditionalGeneration
+    try:
+        from transformers import AutoModelForTextToWaveform
+
+        return AutoModelForTextToWaveform
+    except ImportError:
+        from transformers import MusicgenForConditionalGeneration
+
+        return MusicgenForConditionalGeneration
+
+
 def _load_model():
     global _processor, _model
     if _processor is not None and _model is not None:
@@ -119,22 +156,9 @@ def _load_model():
         proc_kwargs["token"] = hf_token
         model_kwargs["token"] = hf_token
 
-    try:
-        sig = inspect.signature(MusicgenForConditionalGeneration.from_pretrained).parameters
-        if "dtype" in sig:
-            model_kwargs["dtype"] = dtype
-        else:
-            model_kwargs["torch_dtype"] = dtype
-    except Exception:
-        model_kwargs["torch_dtype"] = dtype
-
     processor = AutoProcessor.from_pretrained(MODEL_ID, **proc_kwargs)
-    try:
-        model = MusicgenForConditionalGeneration.from_pretrained(MODEL_ID, **model_kwargs)
-    except TypeError:
-        model_kwargs.pop("dtype", None)
-        model_kwargs["torch_dtype"] = dtype
-        model = MusicgenForConditionalGeneration.from_pretrained(MODEL_ID, **model_kwargs)
+    model_cls = _resolve_music_model_cls(MODEL_ID, proc_kwargs)
+    model = _from_pretrained_with_dtype(model_cls.from_pretrained, MODEL_ID, dtype, model_kwargs)
 
     if has_cuda:
         model = model.to("cuda")
@@ -170,9 +194,9 @@ class MusicGenerateRequest(BaseModel):
 
 @app.on_event("startup")
 def _on_startup() -> None:
-    start_watchdog_thread()
     _load_model()
     touch_heartbeat()
+    start_watchdog_thread()
 
 
 @app.get("/health")
@@ -217,7 +241,7 @@ def generate_music(req: MusicGenerateRequest):
     inputs = {k: v.to(device) for k, v in inputs.items()}
 
     try:
-        with _gen_lock, torch.inference_mode():
+        with busy_heartbeat(), _gen_lock, torch.inference_mode():
             if req.seed is not None:
                 seed_val = int(req.seed)
                 torch.manual_seed(seed_val)

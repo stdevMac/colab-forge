@@ -84,7 +84,7 @@ export const CURATED_LLM_MODELS: readonly CuratedLlmModel[] = [
   },
 ];
 
-const BLOCKED_VLLM_FLAGS = new Set([
+const BLOCKED_VLLM_FLAGS: readonly string[] = [
   "--host",
   "--port",
   "--model",
@@ -94,7 +94,13 @@ const BLOCKED_VLLM_FLAGS = new Set([
   "--chat-template",
   "--served-model-name",
   "--api-key",
-]);
+  "--ssl-",
+  "--middleware",
+  "--tokenizer",
+  "--hf-config-path",
+];
+
+const BLOCKED_VLLM_FLAG_SET = new Set(BLOCKED_VLLM_FLAGS);
 
 export function findBlockedVllmArg(extraArgs: readonly string[]): string | null {
   for (const rawArg of extraArgs) {
@@ -102,8 +108,17 @@ export function findBlockedVllmArg(extraArgs: readonly string[]): string | null 
       return rawArg;
     }
     const trimmed = rawArg.trim();
-    const flagPart = (trimmed.split("=", 1)[0] ?? "").toLowerCase();
-    if (BLOCKED_VLLM_FLAGS.has(flagPart) || flagPart.startsWith("--ssl-")) {
+    const normalizedFlag = (trimmed.split("=", 1)[0] ?? "").toLowerCase().replace(/_/g, "-");
+    if (!normalizedFlag.startsWith("--")) {
+      continue;
+    }
+    if (BLOCKED_VLLM_FLAG_SET.has(normalizedFlag) || normalizedFlag.startsWith("--ssl-")) {
+      return rawArg;
+    }
+    if (
+      normalizedFlag.length >= 4 &&
+      BLOCKED_VLLM_FLAGS.some((blocked) => blocked.startsWith(normalizedFlag))
+    ) {
       return rawArg;
     }
   }
@@ -114,7 +129,7 @@ export function assertSafeVllmExtraArgs(extraArgs: readonly string[]): void {
   const blocked = findBlockedVllmArg(extraArgs);
   if (blocked !== null) {
     throw new Error(
-      `Disallowed vLLM extraArg "${blocked}". Flags controlling host/port, trust-remote-code, worker-cls, hf-overrides, chat-template, served-model-name, api-key, or ssl-* are blocked (use explicit recipe parameters instead).`,
+      `Disallowed vLLM extraArg "${blocked}". Flags (or prefix abbreviations) controlling host/port, model, trust-remote-code, worker-cls, hf-overrides, hf-config-path, chat-template, served-model-name, api-key, middleware, tokenizer, or ssl-* are blocked (use explicit recipe parameters instead).`,
     );
   }
 }
@@ -268,21 +283,19 @@ def _load_model():
     if hf_token:
         model_kwargs["token"] = hf_token
 
+    primary_key = "torch_dtype"
     try:
         sig = inspect.signature(AutoModelForCausalLM.from_pretrained).parameters
         if "dtype" in sig:
-            model_kwargs["dtype"] = dtype
-        else:
-            model_kwargs["torch_dtype"] = dtype
+            primary_key = "dtype"
     except Exception:
-        model_kwargs["torch_dtype"] = dtype
+        primary_key = "torch_dtype"
 
+    alt_key = "torch_dtype" if primary_key == "dtype" else "dtype"
     try:
-        model = AutoModelForCausalLM.from_pretrained(MODEL_ID, **model_kwargs)
+        model = AutoModelForCausalLM.from_pretrained(MODEL_ID, **{**model_kwargs, primary_key: dtype})
     except TypeError:
-        model_kwargs.pop("dtype", None)
-        model_kwargs["torch_dtype"] = dtype
-        model = AutoModelForCausalLM.from_pretrained(MODEL_ID, **model_kwargs)
+        model = AutoModelForCausalLM.from_pretrained(MODEL_ID, **{**model_kwargs, alt_key: dtype})
 
     model.eval()
     _tokenizer = tokenizer
@@ -359,9 +372,9 @@ def _extract_thinking(text: str, strip_thinking: bool) -> tuple[str, Optional[st
 
 @app.on_event("startup")
 def _on_startup() -> None:
-    start_watchdog_thread()
     _load_model()
     touch_heartbeat()
+    start_watchdog_thread()
 
 
 @app.post("/_watchdog/touch")
@@ -442,7 +455,7 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
         def _run_generate() -> None:
             completed = False
             try:
-                with _gen_lock, torch.inference_mode():
+                with busy_heartbeat(), _gen_lock, torch.inference_mode():
                     model.generate(**gen_kwargs)
                 completed = True
             except Exception as exc:
@@ -611,7 +624,7 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
         return StreamingResponse(_event_stream(), media_type="text/event-stream")
 
     def _run_sync_generate():
-        with _gen_lock, torch.inference_mode():
+        with busy_heartbeat(), _gen_lock, torch.inference_mode():
             return model.generate(**gen_kwargs)
 
     try:
@@ -685,6 +698,7 @@ export const llmServeRecipe = defineRecipe({
 
     const coreSnippet = buildUvInstallMissingSnippet([
       { spec: "hf_transfer", importName: "hf_transfer" },
+      { spec: "accelerate", importName: "accelerate" },
       { spec: "fastapi", importName: "fastapi" },
       { spec: "uvicorn", importName: "uvicorn" },
     ]);

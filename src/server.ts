@@ -22,6 +22,19 @@ import { ColabCliProvider } from "./providers/colab-cli.js";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const LOOPBACK_HOST_HEADER_RE = /^(127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?$/i;
+const SPA_CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join("; ");
 
 export interface CreateServerOptions {
   orchestrator?: Orchestrator;
@@ -148,6 +161,11 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
       res.status(403).json({ error: "Forbidden Host header." });
       return;
     }
+    const rawHostName = hostMatch[1]!.toLowerCase();
+    const normalizedHostName =
+      rawHostName.startsWith("[") && rawHostName.endsWith("]")
+        ? rawHostName.slice(1, -1)
+        : rawHostName;
     const hostPort = hostMatch[2] ? Number.parseInt(hostMatch[2], 10) : 80;
     const listeningPort =
       req.socket?.localPort && req.socket.localPort > 0
@@ -182,6 +200,10 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
         res.status(403).json({ error: "Forbidden cross-origin request." });
         return;
       }
+      if (normalizedOriginHost !== normalizedHostName) {
+        res.status(403).json({ error: "Forbidden cross-host Origin header." });
+        return;
+      }
       const originPort = originUrl.port
         ? Number.parseInt(originUrl.port, 10)
         : originUrl.protocol === "https:"
@@ -193,8 +215,9 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
       }
 
       // Block simple-request CSRF on mutating JSON routes when a browser Origin is present
-      const isMultipartRoute = req.path === "/v1/audio/transcriptions";
-      const isJsonRoute = req.path.startsWith("/api/") || req.path === "/api";
+      const lowerPath = req.path.toLowerCase();
+      const isMultipartRoute = lowerPath === "/v1/audio/transcriptions";
+      const isJsonRoute = lowerPath === "/api" || lowerPath.startsWith("/api/");
       const rawContentType =
         typeof req.headers["content-type"] === "string"
           ? req.headers["content-type"].trim().toLowerCase()
@@ -258,7 +281,15 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
   const webDistDir = opts.webDistDir ?? path.join(resolveRepoRoot(), "web", "dist");
   const indexHtmlPath = path.join(webDistDir, "index.html");
   if (existsSync(webDistDir)) {
-    app.use(express.static(webDistDir));
+    app.use(
+      express.static(webDistDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.toLowerCase().endsWith(".html")) {
+            res.setHeader("Content-Security-Policy", SPA_CONTENT_SECURITY_POLICY);
+          }
+        },
+      }),
+    );
   }
 
   // SPA fallback for non-API / non-MCP / non-v1 / non-outputs GET requests
@@ -267,18 +298,20 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
       next();
       return;
     }
+    const lowerPath = req.path.toLowerCase();
     if (
-      req.path === "/mcp" ||
-      req.path.startsWith("/api/") ||
-      req.path === "/api" ||
-      req.path.startsWith("/v1/") ||
-      req.path === "/v1" ||
-      req.path.startsWith("/outputs/")
+      lowerPath === "/mcp" ||
+      lowerPath.startsWith("/api/") ||
+      lowerPath === "/api" ||
+      lowerPath.startsWith("/v1/") ||
+      lowerPath === "/v1" ||
+      lowerPath.startsWith("/outputs/")
     ) {
       next();
       return;
     }
     if (existsSync(indexHtmlPath)) {
+      res.setHeader("Content-Security-Policy", SPA_CONTENT_SECURITY_POLICY);
       res.sendFile(indexHtmlPath);
       return;
     }

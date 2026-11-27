@@ -129,22 +129,20 @@ def _load_model():
         tok_kwargs["token"] = hf_token
         model_kwargs["token"] = hf_token
 
+    primary_key = "torch_dtype"
     try:
         sig = inspect.signature(AutoModel.from_pretrained).parameters
         if "dtype" in sig:
-            model_kwargs["dtype"] = dtype
-        else:
-            model_kwargs["torch_dtype"] = dtype
+            primary_key = "dtype"
     except Exception:
-        model_kwargs["torch_dtype"] = dtype
+        primary_key = "torch_dtype"
 
+    alt_key = "torch_dtype" if primary_key == "dtype" else "dtype"
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, **tok_kwargs)
     try:
-        model = AutoModel.from_pretrained(MODEL_ID, **model_kwargs)
+        model = AutoModel.from_pretrained(MODEL_ID, **{**model_kwargs, primary_key: dtype})
     except TypeError:
-        model_kwargs.pop("dtype", None)
-        model_kwargs["torch_dtype"] = dtype
-        model = AutoModel.from_pretrained(MODEL_ID, **model_kwargs)
+        model = AutoModel.from_pretrained(MODEL_ID, **{**model_kwargs, alt_key: dtype})
 
     if has_cuda:
         model = model.to("cuda")
@@ -164,9 +162,9 @@ class EmbeddingsRequest(BaseModel):
 
 @app.on_event("startup")
 def _on_startup() -> None:
-    start_watchdog_thread()
     _load_model()
     touch_heartbeat()
+    start_watchdog_thread()
 
 
 @app.get("/health")

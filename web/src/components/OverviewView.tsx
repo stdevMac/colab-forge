@@ -90,6 +90,7 @@ export function OverviewView({
 }: OverviewViewProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [busySession, setBusySession] = useState<string | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [busyOrphan, setBusyOrphan] = useState<string | null>(null);
   const [orphanError, setOrphanError] = useState<string | null>(null);
   const [outputs, setOutputs] = useState<ArchivedOutputItem[]>([]);
@@ -97,6 +98,7 @@ export function OverviewView({
   const [policyDraft, setPolicyDraft] = useState<CostPolicy | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [policySaved, setPolicySaved] = useState(false);
+  const [policyError, setPolicyError] = useState<string | null>(null);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -128,14 +130,41 @@ export function OverviewView({
     e.preventDefault();
     if (!policyDraft) return;
     setSavingPolicy(true);
+    setPolicyError(null);
     try {
       await updateCostPolicy(policyDraft);
       await onRefresh();
       setEditingPolicy(false);
       setPolicySaved(true);
       window.setTimeout(() => setPolicySaved(false), 2000);
+    } catch (err: unknown) {
+      setPolicyError(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingPolicy(false);
+    }
+  }
+
+  async function handleExtendSessionClick(name: string) {
+    setBusySession(name);
+    setSessionError(null);
+    try {
+      await onExtendSession(name);
+    } catch (err: unknown) {
+      setSessionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusySession(null);
+    }
+  }
+
+  async function handleStopSessionClick(name: string) {
+    setBusySession(name);
+    setSessionError(null);
+    try {
+      await onStopSession(name);
+    } catch (err: unknown) {
+      setSessionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusySession(null);
     }
   }
 
@@ -262,6 +291,11 @@ export function OverviewView({
 
           {editingPolicy && policyDraft && (
             <form className="policy-editor" onSubmit={(e) => void handleSavePolicy(e)}>
+              {policyError && (
+                <div className="banner error" style={{ marginBottom: 10 }}>
+                  {policyError}
+                </div>
+              )}
               <div className="policy-editor-grid">
                 <div className="field">
                   <label htmlFor="pol-floor">Balance Floor (CU)</label>
@@ -347,6 +381,12 @@ export function OverviewView({
           </span>
         </div>
 
+        {sessionError && (
+          <div className="banner error" style={{ marginBottom: 12 }}>
+            {sessionError}
+          </div>
+        )}
+
         {activeSessions.length === 0 ? (
           <div className="empty-rack">
             <div className="empty-rack-title">All GPUs asleep · 0.00 CU/hr</div>
@@ -379,14 +419,7 @@ export function OverviewView({
                           type="button"
                           className="btn btn-xs"
                           disabled={busy}
-                          onClick={async () => {
-                            setBusySession(session.name);
-                            try {
-                              await onExtendSession(session.name);
-                            } finally {
-                              setBusySession(null);
-                            }
-                          }}
+                          onClick={() => void handleExtendSessionClick(session.name)}
                         >
                           +10m
                         </button>
@@ -395,14 +428,7 @@ export function OverviewView({
                         type="button"
                         className="btn btn-danger btn-xs"
                         disabled={busy}
-                        onClick={async () => {
-                          setBusySession(session.name);
-                          try {
-                            await onStopSession(session.name);
-                          } finally {
-                            setBusySession(null);
-                          }
-                        }}
+                        onClick={() => void handleStopSessionClick(session.name)}
                       >
                         <StopIcon size={11} />
                         <span>Stop</span>

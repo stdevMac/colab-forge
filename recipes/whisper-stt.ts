@@ -279,7 +279,7 @@ def _transcribe_file(
 ) -> dict[str, Any]:
     waveform, sr, duration = _read_audio_waveform(file_path, target_sr=16000)
 
-    with _transcribe_lock:
+    with busy_heartbeat(), _transcribe_lock:
         engine = _load_backend()
         english_only = _is_english_only_model(_loaded_model) or _is_english_only_model(
             REQUESTED_MODEL
@@ -337,9 +337,9 @@ def _transcribe_file(
 
 @app.on_event("startup")
 def _on_startup() -> None:
-    start_watchdog_thread()
     _load_backend()
     touch_heartbeat()
+    start_watchdog_thread()
 
 
 @app.post("/_watchdog/touch")

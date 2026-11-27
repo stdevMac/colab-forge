@@ -107,6 +107,22 @@ def _snap_ltx_frames(value: int, low: int = 9, high: int = 97) -> int:
     return max(low, min(high, snapped))
 
 
+def _from_pretrained_with_dtype(loader, model_id: str, dtype, base_kwargs: dict[str, Any]):
+    primary_key = "torch_dtype"
+    try:
+        sig = inspect.signature(loader).parameters
+        if "dtype" in sig:
+            primary_key = "dtype"
+    except Exception:
+        primary_key = "torch_dtype"
+
+    alt_key = "torch_dtype" if primary_key == "dtype" else "dtype"
+    try:
+        return loader(model_id, **{**base_kwargs, primary_key: dtype})
+    except TypeError:
+        return loader(model_id, **{**base_kwargs, alt_key: dtype})
+
+
 def _load_pipeline():
     global _pipeline
     if _pipeline is not None:
@@ -127,21 +143,7 @@ def _load_pipeline():
     if hf_token:
         load_kwargs["token"] = hf_token
 
-    try:
-        sig = inspect.signature(LTXPipeline.from_pretrained).parameters
-        if "dtype" in sig:
-            load_kwargs["dtype"] = dtype
-        else:
-            load_kwargs["torch_dtype"] = dtype
-    except Exception:
-        load_kwargs["torch_dtype"] = dtype
-
-    try:
-        pipe = LTXPipeline.from_pretrained(MODEL_ID, **load_kwargs)
-    except TypeError:
-        load_kwargs.pop("dtype", None)
-        load_kwargs["torch_dtype"] = dtype
-        pipe = LTXPipeline.from_pretrained(MODEL_ID, **load_kwargs)
+    pipe = _from_pretrained_with_dtype(LTXPipeline.from_pretrained, MODEL_ID, dtype, load_kwargs)
 
     if has_cuda:
         pipe.enable_model_cpu_offload()
@@ -173,9 +175,9 @@ class VideoGenerateRequest(BaseModel):
 
 @app.on_event("startup")
 def _on_startup() -> None:
-    start_watchdog_thread()
     _load_pipeline()
     touch_heartbeat()
+    start_watchdog_thread()
 
 
 @app.get("/health")
@@ -223,7 +225,7 @@ def generate_video(req: VideoGenerateRequest):
         generator = torch.Generator(device="cpu").manual_seed(int(req.seed))
 
     try:
-        with _gen_lock, torch.inference_mode():
+        with busy_heartbeat(), _gen_lock, torch.inference_mode():
             result = pipe(
                 prompt=prompt,
                 negative_prompt=req.negative_prompt,
@@ -308,7 +310,7 @@ export const videoGenRecipe = defineRecipe({
     capability: "video",
     gpuPreferences: ["L4", "A100", "G4", "T4"],
     minVramGb: 16,
-    packages: ["imageio", "imageio-ffmpeg", "sentencepiece", "protobuf"],
+    packages: ["imageio", "imageio-ffmpeg", "sentencepiece", "protobuf", "accelerate"],
     remotePort: 8095,
     healthPath: "/health",
     defaultIdleTimeoutSec: 600,
@@ -331,6 +333,7 @@ export const videoGenRecipe = defineRecipe({
       { spec: "sentencepiece", importName: "sentencepiece" },
       { spec: "protobuf", importName: "google.protobuf" },
       { spec: "diffusers", importName: "diffusers" },
+      { spec: "accelerate", importName: "accelerate" },
       { spec: "fastapi", importName: "fastapi" },
       { spec: "uvicorn", importName: "uvicorn" },
       { spec: "pillow", importName: "PIL" },

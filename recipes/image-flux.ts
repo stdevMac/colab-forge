@@ -93,27 +93,26 @@ def _detect_vram_gb() -> float:
 
 
 def _from_pretrained_compat(model_name: str, dtype, token: Optional[str]):
-    kwargs: dict[str, Any] = {}
+    base_kwargs: dict[str, Any] = {}
     if token:
-        kwargs["token"] = token
+        base_kwargs["token"] = token
 
+    primary_key = "torch_dtype"
     try:
         sig = inspect.signature(AutoPipelineForText2Image.from_pretrained).parameters
         if "dtype" in sig:
-            kwargs["dtype"] = dtype
-        else:
-            kwargs["torch_dtype"] = dtype
+            primary_key = "dtype"
     except Exception:
-        kwargs["torch_dtype"] = dtype
+        primary_key = "torch_dtype"
+
+    alt_key = "torch_dtype" if primary_key == "dtype" else "dtype"
 
     def _try_load(extra: dict[str, Any]):
-        call_kwargs = {**kwargs, **extra}
+        merged = {**base_kwargs, **extra}
         try:
-            return AutoPipelineForText2Image.from_pretrained(model_name, **call_kwargs)
+            return AutoPipelineForText2Image.from_pretrained(model_name, **{**merged, primary_key: dtype})
         except TypeError:
-            call_kwargs.pop("dtype", None)
-            call_kwargs["torch_dtype"] = dtype
-            return AutoPipelineForText2Image.from_pretrained(model_name, **call_kwargs)
+            return AutoPipelineForText2Image.from_pretrained(model_name, **{**merged, alt_key: dtype})
 
     if dtype == torch.float16:
         try:
@@ -220,9 +219,9 @@ def _parse_size(size: Optional[str]) -> tuple[int, int]:
 
 @app.on_event("startup")
 def _on_startup() -> None:
-    start_watchdog_thread()
     _load_pipeline()
     touch_heartbeat()
+    start_watchdog_thread()
 
 
 @app.post("/_watchdog/touch")
@@ -281,7 +280,7 @@ def generate_images(req: ImageGenerationRequest):
         generator = torch.Generator(device=device).manual_seed(req.seed)
 
     try:
-        with _gen_lock, torch.inference_mode():
+        with busy_heartbeat(), _gen_lock, torch.inference_mode():
             result = pipe(
                 prompt=req.prompt,
                 width=width,

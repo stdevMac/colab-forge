@@ -14,7 +14,9 @@ export const DEFAULT_WATCHDOG_IDLE_TIMEOUT_SEC = 600;
 
 export const REMOTE_PATH_EXPORT =
   'export PATH="/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin:$PATH"';
+export const REMOTE_HF_XET_EXPORT = "export HF_XET_HIGH_PERFORMANCE=1";
 export const REMOTE_HF_TRANSFER_EXPORT = "export HF_HUB_ENABLE_HF_TRANSFER=1";
+export const REMOTE_HF_TRANSFER_CONDITIONAL = `if python3 -c "import hf_transfer" >/dev/null 2>&1; then ${REMOTE_HF_TRANSFER_EXPORT}; else unset HF_HUB_ENABLE_HF_TRANSFER; fi`;
 
 /**
  * Safely single-quotes a string for POSIX bash shells.
@@ -44,7 +46,12 @@ const VALID_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * Builds the standard non-interactive Colab SSH preamble.
  */
 export function buildColabPreamble(env?: Record<string, string>): string {
-  const lines = ["set -euo pipefail", REMOTE_PATH_EXPORT, REMOTE_HF_TRANSFER_EXPORT];
+  const lines = [
+    "set -euo pipefail",
+    REMOTE_PATH_EXPORT,
+    REMOTE_HF_XET_EXPORT,
+    REMOTE_HF_TRANSFER_CONDITIONAL,
+  ];
 
   if (env) {
     for (const [key, value] of Object.entries(env)) {
@@ -121,10 +128,11 @@ export function resolveWatchdogTimeouts(
 
 /**
  * Returns clean, self-contained Python code defining `touch_activity()`,
- * `touch_heartbeat()`, `_terminate_target()`, `register_watchdog_routes()`, and
- * `start_watchdog_thread()`. The daemon thread monitors `/tmp/colab_forge_last_hit`
- * and `/tmp/colab_forge_last_activity` and exits cleanly via `os._exit(0)` if the
- * worker has been idle for more than `idleTimeoutSec + graceSec` seconds.
+ * `touch_heartbeat()`, `busy_heartbeat()`, `_terminate_target()`,
+ * `register_watchdog_routes()`, and `start_watchdog_thread()`. The daemon
+ * thread monitors `/tmp/colab_forge_last_hit` and `/tmp/colab_forge_last_activity`
+ * and exits cleanly via `os._exit(0)` if the worker has been idle for more than
+ * `idleTimeoutSec + graceSec` seconds.
  * When `idleTimeoutSec === 0`, the remote watchdog is disabled (`WATCHDOG_MAX_IDLE_SEC = 0`).
  */
 export function buildRemoteWatchdogPython(
@@ -139,6 +147,7 @@ export function buildRemoteWatchdogPython(
     maxIdleSec > 0 ? Math.max(1, Math.min(15, Math.floor(maxIdleSec / 4) || 1)) : 15;
 
   return [
+    "import contextlib as _wd_contextlib",
     "import os as _wd_os",
     "import signal as _wd_signal",
     "import threading as _wd_threading",
@@ -164,6 +173,26 @@ export function buildRemoteWatchdogPython(
     "def touch_heartbeat() -> None:",
     '    """Touch remote watchdog heartbeat files (post-load and /_watchdog/touch)."""',
     "    touch_activity()",
+    "",
+    "@_wd_contextlib.contextmanager",
+    "def busy_heartbeat(interval_sec: float = 30.0):",
+    '    """Periodically touch activity while a long model load or render is in flight."""',
+    "    stop_event = _wd_threading.Event()",
+    "    touch_activity()",
+    "",
+    "    def _beat() -> None:",
+    "        step = max(1.0, float(interval_sec))",
+    "        while not stop_event.wait(step):",
+    "            touch_activity()",
+    "",
+    '    beat_thread = _wd_threading.Thread(target=_beat, name="colab-forge-busy-heartbeat", daemon=True)',
+    "    beat_thread.start()",
+    "    try:",
+    "        yield",
+    "    finally:",
+    "        stop_event.set()",
+    "        beat_thread.join(timeout=1.0)",
+    "        touch_activity()",
     "",
     "def _read_last_hit(fallback: float) -> float:",
     "    latest = 0.0",

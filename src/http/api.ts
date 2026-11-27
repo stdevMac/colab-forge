@@ -663,10 +663,10 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
     res.json({ policy: orchestrator.getCostGuard().getPolicy() });
   });
 
-  router.put("/policy", (req: Request, res: Response) => {
+  router.put("/policy", async (req: Request, res: Response) => {
     try {
       const patch = CostPolicySchema.partial().parse(req.body ?? {});
-      const policy = orchestrator.getCostGuard().updatePolicy(patch);
+      const policy = await orchestrator.updatePolicy(patch);
       res.json({ policy });
     } catch (err) {
       sendApiError(res, err);

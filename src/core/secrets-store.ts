@@ -36,6 +36,10 @@ interface StoredSecretsFile {
 
 const SENSITIVE_KEY_RE =
   /(?:^|[_-])(token|secret|password|passwd|apikey|api_key|auth|credential|private_key)$/i;
+const SENSITIVE_CAMEL_KEY_RE =
+  /(?:Token|Secret|Password|Passwd|ApiKey|AuthKey|AccessKey|PrivateKey)$/;
+const SENSITIVE_FLAG_ARG_RE =
+  /^--(?:[a-z0-9-]+-)?(?:token|secret|password|passwd|api[-_]?key|auth[-_]?key|access[-_]?key|private[-_]?key)$/i;
 
 export function maskSecretValue(value: string): string {
   const trimmed = value.trim();
@@ -56,14 +60,48 @@ export function isSensitiveKey(key: string): boolean {
   ) {
     return true;
   }
-  return SENSITIVE_KEY_RE.test(key);
+  return SENSITIVE_KEY_RE.test(key) || SENSITIVE_CAMEL_KEY_RE.test(key);
+}
+
+function redactSensitiveArray(items: unknown[], extraSecrets?: Iterable<string>): unknown[] {
+  const out: unknown[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (typeof item === "string") {
+      if (
+        SENSITIVE_FLAG_ARG_RE.test(item.trim()) &&
+        i + 1 < items.length &&
+        typeof items[i + 1] === "string"
+      ) {
+        out.push(item, "[REDACTED]");
+        i += 1;
+        continue;
+      }
+      out.push(redactSensitiveText(item, extraSecrets));
+      continue;
+    }
+    if (Array.isArray(item)) {
+      out.push(redactSensitiveArray(item, extraSecrets));
+      continue;
+    }
+    if (item && typeof item === "object") {
+      out.push(redactSensitiveParams(item as Record<string, unknown>, extraSecrets));
+      continue;
+    }
+    out.push(item);
+  }
+  return out;
 }
 
 /**
- * Deeply redacts secret parameters (such as hfToken or env values) before
- * storing JobRecord.params on disk or exposing them via HTTP/MCP/SSE.
+ * Deeply redacts secret parameters (such as hfToken, env values, and sensitive
+ * array arguments) before storing JobRecord.params on disk or exposing them
+ * via HTTP/MCP/SSE.
  */
-export function redactSensitiveParams(params: Record<string, unknown>): Record<string, unknown> {
+export function redactSensitiveParams(
+  params: Record<string, unknown>,
+  extraSecrets?: Iterable<string>,
+): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(params)) {
     if (key === "env" && value && typeof value === "object" && !Array.isArray(value)) {
@@ -80,8 +118,16 @@ export function redactSensitiveParams(params: Record<string, unknown>): Record<s
       }
       continue;
     }
-    if (value && typeof value === "object" && !Array.isArray(value)) {
-      out[key] = redactSensitiveParams(value as Record<string, unknown>);
+    if (Array.isArray(value)) {
+      out[key] = redactSensitiveArray(value, extraSecrets);
+      continue;
+    }
+    if (value && typeof value === "object") {
+      out[key] = redactSensitiveParams(value as Record<string, unknown>, extraSecrets);
+      continue;
+    }
+    if (typeof value === "string") {
+      out[key] = redactSensitiveText(value, extraSecrets);
       continue;
     }
     out[key] = value;
@@ -90,21 +136,45 @@ export function redactSensitiveParams(params: Record<string, unknown>): Record<s
 }
 
 /**
- * Redacts common token shapes (Hugging Face hf_*, OpenAI sk-*, Bearer headers)
- * from logs and error messages.
+ * Redacts common token shapes (Hugging Face hf_*, OpenAI sk-*, Bearer headers,
+ * shell env assignments, CLI --token= flags) and optional literal secret values
+ * (>= 6 chars) from logs and error messages.
  */
-export function redactSensitiveText(text: string): string {
-  return text
+export function redactSensitiveText(text: string, extraSecrets?: Iterable<string>): string {
+  let redacted = text
     .replace(/\bhf_[A-Za-z0-9]{12,}\b/g, "hf_[REDACTED]")
     .replace(/\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\b/g, "sk-[REDACTED]")
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[REDACTED]")
-    .replace(/(HF_TOKEN|HUGGING_FACE_HUB_TOKEN|WANDB_API_KEY)=([^\s'"]+)/g, "$1=[REDACTED]");
+    .replace(
+      /(HF_TOKEN|HUGGING_FACE_HUB_TOKEN|WANDB_API_KEY)=['"]?([^\s'"]+)['"]?/g,
+      "$1=[REDACTED]",
+    )
+    .replace(
+      /(--(?:[a-z0-9-]+-)?(?:token|secret|password|passwd|api[-_]?key|auth[-_]?key|access[-_]?key|private[-_]?key))=['"]?([^\s'"]+)['"]?/gi,
+      "$1=[REDACTED]",
+    );
+
+  if (extraSecrets) {
+    const values = [...new Set(Array.from(extraSecrets))]
+      .map((v) => v.trim())
+      .filter((v) => v.length >= 6)
+      .sort((a, b) => b.length - a.length);
+    for (const secret of values) {
+      if (redacted.includes(secret)) {
+        redacted = redacted.replaceAll(secret, "[REDACTED]");
+      }
+    }
+  }
+
+  return redacted;
 }
 
 export class SecretsStore {
   readonly filePath: string;
   private entries = new Map<string, StoredSecretEntry>();
   private loaded = false;
+  private loadPromise: Promise<void> | null = null;
+  private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(configDir?: string) {
     const baseDir = configDir ?? join(homedir(), ".config", "colab-forge");
@@ -112,42 +182,77 @@ export class SecretsStore {
   }
 
   async load(): Promise<void> {
-    this.loaded = true;
-    this.entries.clear();
-    try {
-      const st = await lstat(this.filePath);
-      if (st.isSymbolicLink() || !st.isFile()) {
-        throw new Error(`Refusing to read non-regular secrets file: ${this.filePath}`);
-      }
-      const raw = await readFile(this.filePath, "utf8");
-      const parsed = JSON.parse(raw) as Partial<StoredSecretsFile>;
-      if (parsed && typeof parsed.secrets === "object" && parsed.secrets !== null) {
-        for (const [name, entry] of Object.entries(parsed.secrets)) {
-          if (
-            SECRET_NAME_RE.test(name) &&
-            entry &&
-            typeof entry.value === "string" &&
-            entry.value.length > 0
-          ) {
-            this.entries.set(name, {
-              value: entry.value,
-              updatedAt:
-                typeof entry.updatedAt === "string" ? entry.updatedAt : new Date().toISOString(),
-            });
+    if (this.loadPromise) {
+      return this.loadPromise;
+    }
+
+    const run = (async () => {
+      const nextEntries = new Map<string, StoredSecretEntry>();
+      try {
+        const st = await lstat(this.filePath);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          throw new Error(`Refusing to read non-regular secrets file: ${this.filePath}`);
+        }
+        const raw = await readFile(this.filePath, "utf8");
+        const parsed = JSON.parse(raw) as Partial<StoredSecretsFile>;
+        if (parsed && typeof parsed.secrets === "object" && parsed.secrets !== null) {
+          for (const [name, entry] of Object.entries(parsed.secrets)) {
+            if (
+              SECRET_NAME_RE.test(name) &&
+              entry &&
+              typeof entry.value === "string" &&
+              entry.value.length > 0
+            ) {
+              nextEntries.set(name, {
+                value: entry.value,
+                updatedAt:
+                  typeof entry.updatedAt === "string" ? entry.updatedAt : new Date().toISOString(),
+              });
+            }
           }
         }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "ENOENT") {
+          throw err;
+        }
       }
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === "ENOENT") return;
-      throw err;
+      this.entries = nextEntries;
+      this.loaded = true;
+    })();
+
+    this.loadPromise = run;
+    try {
+      await run;
+    } finally {
+      if (this.loadPromise === run) {
+        this.loadPromise = null;
+      }
     }
   }
 
   private async ensureLoaded(): Promise<void> {
+    if (this.loadPromise) {
+      await this.loadPromise;
+      return;
+    }
     if (!this.loaded) {
       await this.load();
     }
+  }
+
+  /**
+   * Synchronously returns currently loaded secret values (for sync log/error redaction).
+   */
+  getLoadedValues(): string[] {
+    const values: string[] = [];
+    for (const entry of this.entries.values()) {
+      values.push(entry.value);
+    }
+    if (!this.entries.has("HF_TOKEN") && process.env.HF_TOKEN?.trim()) {
+      values.push(process.env.HF_TOKEN.trim());
+    }
+    return values;
   }
 
   async get(name: string): Promise<string | undefined> {
@@ -221,7 +326,7 @@ export class SecretsStore {
 
     const updatedAt = new Date().toISOString();
     this.entries.set(name, { value: trimmed, updatedAt });
-    await this.persist();
+    await this.enqueueWrite(() => this.persist());
 
     const known = KNOWN_SECRETS.find((k) => k.name === name);
     return {
@@ -237,9 +342,15 @@ export class SecretsStore {
     await this.ensureLoaded();
     const existed = this.entries.delete(name);
     if (existed) {
-      await this.persist();
+      await this.enqueueWrite(() => this.persist());
     }
     return existed;
+  }
+
+  private enqueueWrite(op: () => Promise<void>): Promise<void> {
+    const next = this.writeQueue.then(op, op);
+    this.writeQueue = next.catch(() => undefined);
+    return next;
   }
 
   private async persist(): Promise<void> {

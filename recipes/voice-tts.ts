@@ -126,9 +126,9 @@ class SpeechRequest(BaseModel):
 
 @app.on_event("startup")
 def _on_startup() -> None:
-    start_watchdog_thread()
     _get_pipeline()
     touch_heartbeat()
+    start_watchdog_thread()
 
 
 @app.post("/_watchdog/touch")

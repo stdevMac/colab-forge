@@ -2,8 +2,10 @@ import { type ChildProcess, spawn } from "node:child_process";
 import {
   access,
   chmod,
+  copyFile,
   lstat,
   mkdir,
+  mkdtemp,
   readFile,
   readdir,
   realpath,
@@ -764,12 +766,18 @@ async function runPipedProcesses(
 async function sanitizeExtractedTree(rootDir: string): Promise<void> {
   const realRoot = await realpath(rootDir);
   const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+  const violations: string[] = [];
 
   async function walk(currentDir: string): Promise<void> {
     const names = await readdir(currentDir);
     for (const name of names) {
       const fullPath = path.join(currentDir, name);
-      const st = await lstat(fullPath);
+      let st: Awaited<ReturnType<typeof lstat>>;
+      try {
+        st = await lstat(fullPath);
+      } catch {
+        continue;
+      }
 
       if (
         st.isSymbolicLink() ||
@@ -779,34 +787,63 @@ async function sanitizeExtractedTree(rootDir: string): Promise<void> {
         st.isBlockDevice()
       ) {
         await rm(fullPath, { recursive: true, force: true }).catch(() => undefined);
-        throw new ProviderError(
-          `Refused unsafe archive entry (symlink or special file) in download: ${fullPath}`,
-          { code: "TRANSFER_FAILED", retryable: false },
-        );
+        violations.push(`unsafe entry (symlink or special file): ${fullPath}`);
+        continue;
       }
 
       const resolvedReal = await realpath(fullPath);
       if (resolvedReal !== realRoot && !resolvedReal.startsWith(rootPrefix)) {
         await rm(fullPath, { recursive: true, force: true }).catch(() => undefined);
-        throw new ProviderError(
-          `Refused archive entry escaping destination directory: ${fullPath}`,
-          { code: "TRANSFER_FAILED", retryable: false },
-        );
+        violations.push(`path escape outside extraction root: ${fullPath}`);
+        continue;
       }
 
       if (st.isDirectory()) {
         await walk(fullPath);
       } else if (!st.isFile()) {
         await rm(fullPath, { recursive: true, force: true }).catch(() => undefined);
-        throw new ProviderError(`Refused unsupported archive entry type: ${fullPath}`, {
-          code: "TRANSFER_FAILED",
-          retryable: false,
-        });
+        violations.push(`unsupported entry type: ${fullPath}`);
       }
     }
   }
 
   await walk(realRoot);
+
+  if (violations.length > 0) {
+    throw new ProviderError(
+      `Refused ${violations.length} unsafe archive ${violations.length === 1 ? "entry" : "entries"} in download: ${violations.join("; ")}`,
+      { code: "TRANSFER_FAILED", retryable: false },
+    );
+  }
+}
+
+async function copyVerifiedTree(srcRoot: string, dstRoot: string): Promise<void> {
+  const realSrcRoot = await realpath(srcRoot);
+  const realDstRoot = await realpath(dstRoot);
+  const dstPrefix = realDstRoot.endsWith(path.sep) ? realDstRoot : `${realDstRoot}${path.sep}`;
+
+  async function walk(currentSrc: string, currentDst: string): Promise<void> {
+    const names = await readdir(currentSrc);
+    for (const name of names) {
+      const srcPath = path.join(currentSrc, name);
+      const dstPath = path.resolve(currentDst, name);
+      if (dstPath !== realDstRoot && !dstPath.startsWith(dstPrefix)) {
+        throw new ProviderError(`Refused destination path outside target directory: ${dstPath}`, {
+          code: "TRANSFER_FAILED",
+          retryable: false,
+        });
+      }
+      const st = await lstat(srcPath);
+      if (st.isDirectory()) {
+        await mkdir(dstPath, { recursive: true });
+        await walk(srcPath, dstPath);
+      } else if (st.isFile()) {
+        await copyFile(srcPath, dstPath);
+      }
+    }
+  }
+
+  await walk(realSrcRoot, realDstRoot);
 }
 
 // ---------------------------------------------------------------------------
@@ -861,23 +898,19 @@ export class ColabCliProvider implements ComputeProvider {
   }
 
   private async isSessionPresentInConfig(sessionName: string): Promise<boolean> {
-    try {
-      const raw = await readFile(this.sessionsJsonPath, "utf8");
-      const parsed: unknown = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object") return true;
-      if (Array.isArray(parsed)) {
-        return parsed.some(
-          (item) =>
-            item &&
-            typeof item === "object" &&
-            ((item as Record<string, unknown>).name === sessionName ||
-              (item as Record<string, unknown>).session === sessionName),
-        );
-      }
-      const obj = parsed as Record<string, unknown>;
-      if (obj.sessions && typeof obj.sessions === "object") {
-        if (Array.isArray(obj.sessions)) {
-          return obj.sessions.some(
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const raw = await readFile(this.sessionsJsonPath, "utf8");
+        const parsed: unknown = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object") {
+          if (attempt === 0) {
+            await sleepWithSignal(100);
+            continue;
+          }
+          return false;
+        }
+        if (Array.isArray(parsed)) {
+          return parsed.some(
             (item) =>
               item &&
               typeof item === "object" &&
@@ -885,13 +918,34 @@ export class ColabCliProvider implements ComputeProvider {
                 (item as Record<string, unknown>).session === sessionName),
           );
         }
-        return Object.prototype.hasOwnProperty.call(obj.sessions, sessionName);
+        const obj = parsed as Record<string, unknown>;
+        if (obj.sessions && typeof obj.sessions === "object") {
+          if (Array.isArray(obj.sessions)) {
+            return obj.sessions.some(
+              (item) =>
+                item &&
+                typeof item === "object" &&
+                ((item as Record<string, unknown>).name === sessionName ||
+                  (item as Record<string, unknown>).session === sessionName),
+            );
+          }
+          return Object.prototype.hasOwnProperty.call(obj.sessions, sessionName);
+        }
+        return Object.prototype.hasOwnProperty.call(obj, sessionName);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === "ENOENT") {
+          return false;
+        }
+        // Tolerate a transient partial-write parse error once, then treat as absent.
+        if (attempt === 0) {
+          await sleepWithSignal(100);
+          continue;
+        }
+        return false;
       }
-      return Object.prototype.hasOwnProperty.call(obj, sessionName);
-    } catch {
-      // If sessions.json does not exist or is unreadable, don't spuriously declare session gone.
-      return true;
     }
+    return false;
   }
 
   private buildSshArgs(sessionName: string, extraArgs: string[] = []): string[] {
@@ -1100,9 +1154,12 @@ export class ColabCliProvider implements ComputeProvider {
   async stopOrphan(endpointOrName: string): Promise<void> {
     assertValidOrphanId(endpointOrName);
 
-    const first = await this.runColab(["--config", this.sessionsJsonPath, "stop", endpointOrName], {
-      timeoutMs: COLAB_QUICK_TIMEOUT_MS,
-    });
+    const first = await this.runColab(
+      ["--config", this.sessionsJsonPath, "stop", "-s", endpointOrName],
+      {
+        timeoutMs: COLAB_QUICK_TIMEOUT_MS,
+      },
+    );
     const firstCombined = `${first.stdout}\n${first.stderr}`;
     if (
       first.exitCode === 0 ||
@@ -1113,7 +1170,7 @@ export class ColabCliProvider implements ComputeProvider {
     }
 
     // Best-effort fallback without --config for untracked server-side assignments.
-    const second = await this.runColab(["stop", endpointOrName], {
+    const second = await this.runColab(["stop", "-s", endpointOrName], {
       timeoutMs: COLAB_QUICK_TIMEOUT_MS,
     });
     const secondCombined = `${second.stdout}\n${second.stderr}`;
@@ -1403,32 +1460,22 @@ export class ColabCliProvider implements ComputeProvider {
     const remoteCmd = `tar -czf - -C ${shellQuote(remotePath)} .`;
     const sshArgs = [...this.buildSshArgs(sessionName, ["-T"]), remoteCmd];
 
+    const stagingDir = await mkdtemp(path.join(os.tmpdir(), "colab-forge-dl-"));
     try {
+      await chmod(stagingDir, 0o700);
       await runPipedProcesses(
         { command: this.sshBin, args: sshArgs, env: sshEnv },
         {
           command: "tar",
-          args: ["-xzf", "-", "--no-same-owner", "--no-same-permissions", "-C", resolvedLocal],
+          args: ["-xzf", "-", "--no-same-owner", "--no-same-permissions", "-C", stagingDir],
           env: tarEnv,
         },
       );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/unrecognized option|unknown option|illegal option/i.test(msg)) {
-        await runPipedProcesses(
-          { command: this.sshBin, args: sshArgs, env: sshEnv },
-          {
-            command: "tar",
-            args: ["-xzm", "-f", "-", "-C", resolvedLocal],
-            env: tarEnv,
-          },
-        );
-      } else {
-        throw err;
-      }
+      await sanitizeExtractedTree(stagingDir);
+      await copyVerifiedTree(stagingDir, resolvedLocal);
+    } finally {
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
     }
-
-    await sanitizeExtractedTree(resolvedLocal);
   }
 
   async openTunnel(
@@ -1438,10 +1485,29 @@ export class ColabCliProvider implements ComputeProvider {
     opts?: TunnelOptions,
   ): Promise<TunnelHandle> {
     assertValidSessionName(sessionName);
+    if (!this.activeSessions.has(sessionName)) {
+      throw new ProviderError(`Cannot open tunnel: session "${sessionName}" is not active.`, {
+        code: "SESSION_NOT_FOUND",
+        retryable: false,
+      });
+    }
     await ensureEd25519Key(this.sshKeyPath);
+    if (!this.activeSessions.has(sessionName)) {
+      throw new ProviderError(`Cannot open tunnel: session "${sessionName}" is no longer active.`, {
+        code: "SESSION_NOT_FOUND",
+        retryable: false,
+      });
+    }
 
     const resolvedLocalPort =
       localPort && localPort > 0 ? localPort : await allocateEphemeralPort();
+    if (!this.activeSessions.has(sessionName)) {
+      throw new ProviderError(`Cannot open tunnel: session "${sessionName}" is no longer active.`, {
+        code: "SESSION_NOT_FOUND",
+        retryable: false,
+      });
+    }
+
     const localHost = "127.0.0.1";
     const sshArgs = [
       "-N",
@@ -1472,7 +1538,60 @@ export class ColabCliProvider implements ComputeProvider {
       reconnectAttempt: 0,
     };
 
-    let handleRef: TunnelHandle | null = null;
+    const unregisterHandle = (h: TunnelHandle) => {
+      const set = this.activeTunnels.get(sessionName);
+      set?.delete(h);
+      if (set?.size === 0) {
+        this.activeTunnels.delete(sessionName);
+      }
+    };
+
+    const handle: TunnelHandle = {
+      sessionName,
+      localHost,
+      localPort: resolvedLocalPort,
+      remotePort,
+      url: `http://${localHost}:${resolvedLocalPort}`,
+      isOpen: () => tunnelState.open,
+      close: async () => {
+        unregisterHandle(handle);
+        if (!tunnelState.open && !tunnelState.currentProc) return;
+        tunnelState.open = false;
+        if (tunnelState.reconnectTimer) {
+          clearTimeout(tunnelState.reconnectTimer);
+          tunnelState.reconnectTimer = null;
+        }
+        if (tunnelState.stabilityTimer) {
+          clearTimeout(tunnelState.stabilityTimer);
+          tunnelState.stabilityTimer = null;
+        }
+        const proc = tunnelState.currentProc;
+        tunnelState.currentProc = null;
+        if (proc && proc.exitCode === null && !proc.killed) {
+          await new Promise<void>((resolve) => {
+            const forceKill = setTimeout(() => {
+              try {
+                proc.kill("SIGKILL");
+              } catch {
+                // Ignore.
+              }
+              resolve();
+            }, 2000);
+            forceKill.unref();
+            proc.once("exit", () => {
+              clearTimeout(forceKill);
+              resolve();
+            });
+            try {
+              proc.kill("SIGTERM");
+            } catch {
+              clearTimeout(forceKill);
+              resolve();
+            }
+          });
+        }
+      },
+    };
 
     const markDead = (reason: string) => {
       tunnelState.open = false;
@@ -1484,9 +1603,7 @@ export class ColabCliProvider implements ComputeProvider {
         clearTimeout(tunnelState.stabilityTimer);
         tunnelState.stabilityTimer = null;
       }
-      if (handleRef) {
-        this.activeTunnels.get(sessionName)?.delete(handleRef);
-      }
+      unregisterHandle(handle);
       if (!tunnelState.deadNotified) {
         tunnelState.deadNotified = true;
         this.logger?.warn({ sessionName, reason }, "SSH tunnel marked dead; stopping reconnects");
@@ -1587,20 +1704,43 @@ export class ColabCliProvider implements ComputeProvider {
       });
     };
 
+    // Register handle before spawning ssh so provider.stop(sessionName) kills it during startup.
+    let set = this.activeTunnels.get(sessionName);
+    if (!set) {
+      set = new Set();
+      this.activeTunnels.set(sessionName, set);
+    }
+    set.add(handle);
+
     spawnTunnelProc();
 
-    // Wait until the local TCP forwarder accepts connections (or initial ssh fails)
+    // Wait until the local TCP forwarder accepts connections (or initial ssh fails / session stops)
     const readyDeadline = Date.now() + 30_000;
     while (Date.now() < readyDeadline) {
+      if (!tunnelState.open || !this.activeSessions.has(sessionName)) {
+        await handle.close();
+        throw new ProviderError(
+          `SSH tunnel startup cancelled: session "${sessionName}" was stopped.`,
+          { code: "SESSION_NOT_FOUND", retryable: false },
+        );
+      }
       if (tunnelState.initialExitError) {
-        tunnelState.open = false;
-        throw new ProviderError(tunnelState.initialExitError, {
+        const msg = tunnelState.initialExitError;
+        await handle.close();
+        throw new ProviderError(msg, {
           code: "TUNNEL_FAILED",
           retryable: true,
         });
       }
       const reachable = await probeTcpPort(localHost, resolvedLocalPort, 300);
       if (reachable) {
+        if (!tunnelState.open || !this.activeSessions.has(sessionName)) {
+          await handle.close();
+          throw new ProviderError(
+            `SSH tunnel startup cancelled: session "${sessionName}" was stopped.`,
+            { code: "SESSION_NOT_FOUND", retryable: false },
+          );
+        }
         tunnelState.initialConnected = true;
         tunnelState.reconnectAttempt = 0;
         break;
@@ -1609,76 +1749,12 @@ export class ColabCliProvider implements ComputeProvider {
     }
 
     if (!tunnelState.initialConnected) {
-      tunnelState.open = false;
-      if (tunnelState.reconnectTimer) clearTimeout(tunnelState.reconnectTimer);
-      if (tunnelState.stabilityTimer) clearTimeout(tunnelState.stabilityTimer);
-      if (tunnelState.currentProc) {
-        try {
-          tunnelState.currentProc.kill("SIGTERM");
-        } catch {
-          // Ignore.
-        }
-      }
+      await handle.close();
       throw new ProviderError(
         `Timed out waiting for SSH tunnel on ${localHost}:${resolvedLocalPort} -> :${remotePort}`,
         { code: "TUNNEL_FAILED", retryable: true },
       );
     }
-
-    const handle: TunnelHandle = {
-      sessionName,
-      localHost,
-      localPort: resolvedLocalPort,
-      remotePort,
-      url: `http://${localHost}:${resolvedLocalPort}`,
-      isOpen: () => tunnelState.open,
-      close: async () => {
-        if (!tunnelState.open) return;
-        tunnelState.open = false;
-        if (tunnelState.reconnectTimer) {
-          clearTimeout(tunnelState.reconnectTimer);
-          tunnelState.reconnectTimer = null;
-        }
-        if (tunnelState.stabilityTimer) {
-          clearTimeout(tunnelState.stabilityTimer);
-          tunnelState.stabilityTimer = null;
-        }
-        const proc = tunnelState.currentProc;
-        tunnelState.currentProc = null;
-        if (proc && proc.exitCode === null && !proc.killed) {
-          await new Promise<void>((resolve) => {
-            const forceKill = setTimeout(() => {
-              try {
-                proc.kill("SIGKILL");
-              } catch {
-                // Ignore.
-              }
-              resolve();
-            }, 2000);
-            forceKill.unref();
-            proc.once("exit", () => {
-              clearTimeout(forceKill);
-              resolve();
-            });
-            try {
-              proc.kill("SIGTERM");
-            } catch {
-              clearTimeout(forceKill);
-              resolve();
-            }
-          });
-        }
-        this.activeTunnels.get(sessionName)?.delete(handle);
-      },
-    };
-    handleRef = handle;
-
-    let set = this.activeTunnels.get(sessionName);
-    if (!set) {
-      set = new Set();
-      this.activeTunnels.set(sessionName, set);
-    }
-    set.add(handle);
 
     return handle;
   }

@@ -88,6 +88,7 @@ export interface StatusEvent {
 interface ManagedSession {
   record: SessionRecord;
   tunnel?: TunnelHandle;
+  bootReservedUntil?: number;
 }
 
 interface InFlightService {
@@ -104,6 +105,7 @@ const MAX_IN_MEMORY_LOGS = 2000;
 const METRIC_PERSIST_INTERVAL_MS = 2_000;
 const ORPHAN_CACHE_TTL_MS = 15_000;
 const IN_FLIGHT_ABORT_WAIT_MS = 5_000;
+const BOOT_RESERVATION_MS = 2_000;
 const TERMINAL_JOB_STATES = new Set<JobState>(["completed", "failed", "cancelled"]);
 const SERVICE_CONFIG_PARAM_KEYS = [
   "model",
@@ -400,10 +402,17 @@ export class Orchestrator {
         return this.snapshotSession(existing);
       }
 
-      if (modelMismatch && (existing.record.inFlightRequests ?? 0) > 0) {
+      const inFlightCount = existing.record.inFlightRequests ?? 0;
+      const isBootReserved =
+        existing.bootReservedUntil !== undefined && Date.now() < existing.bootReservedUntil;
+      if (modelMismatch && (inFlightCount > 0 || isBootReserved)) {
         const requestedModel = String(opts.params?.model ?? "").trim();
+        const busyReason =
+          inFlightCount > 0
+            ? `handling ${inFlightCount} in-flight request(s)`
+            : "completing startup for an active request";
         throw new ServiceConflictError(
-          `Service "${recipeId}" is currently busy handling ${existing.record.inFlightRequests} in-flight request(s) with model "${existing.record.activeModel}" and cannot switch to "${requestedModel}". Wait for active requests to finish or stop the session first.`,
+          `Service "${recipeId}" is currently busy ${busyReason} with model "${existing.record.activeModel}" and cannot switch to "${requestedModel}". Wait for active requests to finish or stop the session first.`,
         );
       }
 
@@ -455,12 +464,15 @@ export class Orchestrator {
     const jobId = ulid();
     const now = new Date().toISOString();
     const artifactsDir = path.join(this.runsDir, jobId);
+    const vaultSecretValues = Object.values(
+      await this.secretsStore.getAll().catch(() => ({}) as Record<string, string>),
+    );
 
     const job: JobRecord = {
       jobId,
       recipeId: recipe.spec.id,
       state: "queued",
-      params: redactSensitiveParams(validatedParams),
+      params: redactSensitiveParams(validatedParams, vaultSecretValues),
       metrics: [],
       progress: 0,
       artifactsDir,
@@ -542,6 +554,7 @@ export class Orchestrator {
     if (!managed) return;
     const nowMs = Date.now();
     managed.record.inFlightRequests = (managed.record.inFlightRequests ?? 0) + 1;
+    managed.bootReservedUntil = undefined;
     this.bumpSessionActivity(managed.record, nowMs);
   }
 
@@ -550,6 +563,7 @@ export class Orchestrator {
     if (!managed) return;
     const nowMs = Date.now();
     managed.record.inFlightRequests = Math.max(0, (managed.record.inFlightRequests ?? 1) - 1);
+    managed.bootReservedUntil = undefined;
     this.bumpSessionActivity(managed.record, nowMs);
   }
 
@@ -674,7 +688,13 @@ export class Orchestrator {
     // Guarantee provider.stop() ran for any aborted in-flight sessions not already stopped.
     for (const entry of inFlightEntries) {
       if (!stoppedSet.has(entry.sessionName)) {
-        await this.provider.stop(entry.sessionName).catch(() => undefined);
+        await this.provider.stop(entry.sessionName).catch((err) => {
+          this.logger.warn(
+            { sessionName: entry.sessionName, err: this.formatError(err) },
+            "failed to stop aborted in-flight session during stopAllSessions",
+          );
+        });
+        this.costGuard.invalidateUsageCache();
         stopped.push(entry.sessionName);
         stoppedSet.add(entry.sessionName);
       }
@@ -980,6 +1000,7 @@ export class Orchestrator {
       record.stage = "bootstrapping";
 
       const env = await this.buildRecipeEnv(validatedParams);
+      const envSecrets = Object.values(env);
       const ctx: RecipeBuildContext = {
         sessionName,
         gpu: prov.gpu,
@@ -999,8 +1020,9 @@ export class Orchestrator {
         });
         if (bootRes.exitCode !== 0) {
           throw new Error(
-            redactSensitiveText(
+            this.redactText(
               `Bootstrap failed for ${recipe.spec.id} (exit ${bootRes.exitCode}): ${bootRes.stderr || bootRes.stdout}`,
+              envSecrets,
             ),
           );
         }
@@ -1016,8 +1038,9 @@ export class Orchestrator {
         });
         if (runRes.exitCode !== 0) {
           throw new Error(
-            redactSensitiveText(
+            this.redactText(
               `Worker startup failed for ${recipe.spec.id} (exit ${runRes.exitCode}): ${runRes.stderr || runRes.stdout}`,
+              envSecrets,
             ),
           );
         }
@@ -1049,6 +1072,7 @@ export class Orchestrator {
       record.status = "ready";
       record.stage = "ready";
       record.inFlightRequests = 0;
+      managed.bootReservedUntil = readyNowMs + BOOT_RESERVATION_MS;
       record.lastActivityAt = new Date(readyNowMs).toISOString();
       if (record.idleTimeoutSec > 0) {
         record.idleDeadlineAt = new Date(readyNowMs + record.idleTimeoutSec * 1000).toISOString();
@@ -1062,7 +1086,7 @@ export class Orchestrator {
       return this.snapshotSession(managed);
     } catch (err) {
       record.status = "error";
-      record.error = errorMessage(err);
+      record.error = this.formatError(err);
       if (managed.tunnel) {
         await managed.tunnel.close().catch(() => undefined);
         managed.tunnel = undefined;
@@ -1130,7 +1154,7 @@ export class Orchestrator {
             { timeoutMs: 10_000, signal },
           );
           if (check.stdout.includes("COLAB_FORGE_WORKER_DEAD")) {
-            const logTail = redactSensitiveText(
+            const logTail = this.redactText(
               check.stdout.replace("COLAB_FORGE_WORKER_DEAD", "").trim(),
             );
             throw new ProviderError(
@@ -1160,7 +1184,7 @@ export class Orchestrator {
           { timeoutMs: 10_000, signal },
         );
         if (logRes.stdout.trim()) {
-          remoteTail = `\nRemote worker log:\n${redactSensitiveText(logRes.stdout.trim())}`;
+          remoteTail = `\nRemote worker log:\n${this.redactText(logRes.stdout.trim())}`;
         }
       } catch {
         // Ignore diagnostics failure on timeout.
@@ -1216,11 +1240,15 @@ export class Orchestrator {
       }
     };
 
+    const extraSecrets = new Set<string>(
+      Object.values(await this.secretsStore.getAll().catch(() => ({}) as Record<string, string>)),
+    );
+
     const appendLog = (stream: JobLogStream, line: string) => {
       const entry: JobLogEntry = {
         timestamp: new Date().toISOString(),
         stream,
-        line: redactSensitiveText(line),
+        line: this.redactText(line, extraSecrets),
       };
       job.logs ??= [];
       job.logs.push(entry);
@@ -1238,7 +1266,7 @@ export class Orchestrator {
       job.updatedAt = now;
       Object.assign(job, patch);
       if (job.error) {
-        job.error = redactSensitiveText(job.error);
+        job.error = this.redactText(job.error, extraSecrets);
       }
       lastMetricPersistMs = Date.now();
       await this.stateStore.saveJob(job);
@@ -1290,6 +1318,11 @@ export class Orchestrator {
       this.costGuard.invalidateUsageCache();
 
       const env = await this.buildRecipeEnv(validatedParams);
+      for (const val of Object.values(env)) {
+        if (val.trim().length >= 6) {
+          extraSecrets.add(val.trim());
+        }
+      }
       const remoteWorkDir = `/content/colab-forge/jobs/${job.jobId}`;
       const remoteOutputDir = recipe.remoteOutputDir ?? "/content/output";
       const ctx: RecipeBuildContext = {
@@ -1329,8 +1362,9 @@ export class Orchestrator {
         });
         if (bootRes.exitCode !== 0) {
           throw new Error(
-            redactSensitiveText(
+            this.redactText(
               `Bootstrap script exited with code ${bootRes.exitCode}: ${bootRes.stderr || bootRes.stdout}`,
+              extraSecrets,
             ),
           );
         }
@@ -1389,8 +1423,9 @@ export class Orchestrator {
       }
       if (runRes.exitCode !== 0) {
         throw new Error(
-          redactSensitiveText(
+          this.redactText(
             `Training script exited with code ${runRes.exitCode}${runRes.stderr ? `: ${runRes.stderr.trim()}` : ""}`,
+            extraSecrets,
           ),
         );
       }
@@ -1413,7 +1448,7 @@ export class Orchestrator {
       });
       this.emitJobEvent(job.jobId, "done", { job: structuredClone(job) });
     } catch (err) {
-      const msg = errorMessage(err);
+      const msg = this.formatError(err, extraSecrets);
       const finishedAt = new Date().toISOString();
       const estimatedCuSpent = provisionResult
         ? this.costGuard.estimateSessionCu(provisionResult.gpu, provisionResult.provisionedAt)
@@ -1486,6 +1521,18 @@ export class Orchestrator {
     return env;
   }
 
+  private redactText(text: string, extraSecrets?: Iterable<string>): string {
+    const loaded = this.secretsStore.getLoadedValues();
+    if (!extraSecrets) {
+      return redactSensitiveText(text, loaded);
+    }
+    return redactSensitiveText(text, [...loaded, ...extraSecrets]);
+  }
+
+  private formatError(err: unknown, extraSecrets?: Iterable<string>): string {
+    return this.redactText(err instanceof Error ? err.message : String(err), extraSecrets);
+  }
+
   private handleTunnelDead(sessionName: string, reason: string): void {
     const managed = this.sessions.get(sessionName);
     if (!managed) return;
@@ -1493,18 +1540,19 @@ export class Orchestrator {
       return;
     }
 
+    const safeReason = this.redactText(reason);
     managed.record.status = "error";
     managed.record.stage = "error";
-    managed.record.error = redactSensitiveText(reason);
+    managed.record.error = safeReason;
     const snapshot = this.snapshotSession(managed);
     this.sessions.delete(sessionName);
     this.costGuard.invalidateUsageCache();
 
     this.logger.warn(
-      { sessionName, recipeId: managed.record.recipeId, reason },
+      { sessionName, recipeId: managed.record.recipeId, reason: safeReason },
       "service tunnel died; removed from active sessions",
     );
-    this.emitStatusEvent("session_dead", { session: snapshot, reason });
+    this.emitStatusEvent("session_dead", { session: snapshot, reason: safeReason });
   }
 
   private bumpSessionActivity(record: SessionRecord, nowMs = Date.now()): void {

@@ -75,6 +75,9 @@ function getBlockedPrefixes(): string[] {
     "/etc/shadow",
     "/etc/master.passwd",
     "/etc/sudoers",
+    "/private/etc/shadow",
+    "/private/etc/master.passwd",
+    "/private/etc/sudoers",
     "/proc",
     "/sys",
     "/dev",
@@ -83,6 +86,11 @@ function getBlockedPrefixes(): string[] {
 }
 
 function isWithinOrEqual(candidate: string, blocked: string): boolean {
+  if (process.platform === "darwin") {
+    const lowerCandidate = candidate.toLowerCase();
+    const lowerBlocked = blocked.toLowerCase();
+    return lowerCandidate === lowerBlocked || lowerCandidate.startsWith(`${lowerBlocked}${sep}`);
+  }
   return candidate === blocked || candidate.startsWith(`${blocked}${sep}`);
 }
 

@@ -47,6 +47,8 @@ struct Inner {
     restarts: u32,
     stopping: bool,
     restart_requested: bool,
+    terminating: bool,
+    exited: bool,
 }
 
 type ChangeFn = Box<dyn Fn(Snapshot) + Send + Sync>;
@@ -85,6 +87,8 @@ impl Supervisor {
                 restarts: 0,
                 stopping: false,
                 restart_requested: false,
+                terminating: false,
+                exited: false,
             }),
             wake: Condvar::new(),
             on_change: Box::new(on_change),
@@ -141,13 +145,17 @@ impl Supervisor {
     pub fn shutdown(&self) {
         let child = {
             let mut g = self.inner.lock().unwrap();
-            if g.stopping && g.child.is_none() {
+            if g.stopping && g.exited && g.child.is_none() && !g.terminating {
                 return;
             }
             g.stopping = true;
             g._stdin = None;
+            let child = g.child.take();
+            if child.is_some() {
+                g.terminating = true;
+            }
             self.wake.notify_all();
-            g.child.take()
+            child
         };
         if let Some(child) = child {
             self.log(&format!("shutdown: sending SIGTERM to pid {}", child.id()));
@@ -159,6 +167,16 @@ impl Supervisor {
                     TERM_GRACE.as_secs()
                 ));
             }
+            let mut g = self.inner.lock().unwrap();
+            g.terminating = false;
+            g.exited = true;
+            self.wake.notify_all();
+        } else {
+            let mut g = self.inner.lock().unwrap();
+            while g.child.is_some() || g.terminating {
+                g = self.wake.wait(g).unwrap();
+            }
+            g.exited = true;
         }
         self.set_status(Status::Stopped);
     }
@@ -239,6 +257,7 @@ impl Supervisor {
         }
         g._stdin = child.stdin.take();
         g.child = Some(child);
+        g.exited = false;
         g.port = port;
         drop(g);
 
@@ -287,9 +306,16 @@ impl Supervisor {
                         g.restart_requested = false;
                         let child = g.child.take();
                         g._stdin = None;
+                        if child.is_some() {
+                            g.terminating = true;
+                        }
                         drop(g);
                         if let Some(c) = child {
                             terminate(c);
+                            let mut g = self.inner.lock().unwrap();
+                            g.terminating = false;
+                            g.exited = true;
+                            self.wake.notify_all();
                         }
                         reason = "restart requested".into();
                         backoff = 1;
@@ -299,6 +325,8 @@ impl Supervisor {
                         if let Ok(Some(exit_status)) = c.try_wait() {
                             g.child = None;
                             g._stdin = None;
+                            g.exited = true;
+                            self.wake.notify_all();
                             reason = format!("daemon exited ({exit_status})");
                             break;
                         }
@@ -338,6 +366,10 @@ impl Supervisor {
                 }
             }
 
+            if self.inner.lock().unwrap().stopping {
+                return;
+            }
+
             if healthy_since
                 .map(|t| t.elapsed() >= STABLE_AFTER)
                 .unwrap_or(false)
@@ -366,10 +398,18 @@ impl Supervisor {
         let child = {
             let mut g = self.inner.lock().unwrap();
             g._stdin = None;
-            g.child.take()
+            let child = g.child.take();
+            if child.is_some() {
+                g.terminating = true;
+            }
+            child
         };
         if let Some(c) = child {
             terminate(c);
+            let mut g = self.inner.lock().unwrap();
+            g.terminating = false;
+            g.exited = true;
+            self.wake.notify_all();
         }
     }
 }
@@ -623,5 +663,54 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "clean SIGTERM exit should not wait for full grace timeout"
         );
+    }
+
+    #[test]
+    fn shutdown_waits_for_in_flight_termination() {
+        let tmp = std::env::temp_dir().join(format!(
+            "colab-forge-sup-test-{}",
+            std::process::id()
+        ));
+        let secrets = Arc::new(Mutex::new(Vec::new()));
+        let daemon_log = RotatingLog::new(tmp.join("daemon.log"), Arc::clone(&secrets));
+        let app_log = RotatingLog::new(tmp.join("app.log"), secrets);
+        let sup = Supervisor::new(
+            Config {
+                node: PathBuf::from("/usr/bin/true"),
+                daemon_dir: tmp.clone(),
+                port: 0,
+                extra_env: vec![],
+                daemon_log,
+                app_log,
+            },
+            |_| {},
+            |_, _| {},
+        );
+
+        {
+            let mut g = sup.inner.lock().unwrap();
+            g.terminating = true;
+        }
+
+        let sup_bg = Arc::clone(&sup);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let mut g = sup_bg.inner.lock().unwrap();
+            g.terminating = false;
+            g.exited = true;
+            sup_bg.wake.notify_all();
+        });
+
+        let started = Instant::now();
+        sup.shutdown();
+        let elapsed = started.elapsed();
+        releaser.join().unwrap();
+
+        assert!(
+            elapsed >= Duration::from_millis(120),
+            "shutdown returned before in-flight termination finished ({elapsed:?})"
+        );
+        assert_eq!(sup.snapshot().status, Status::Stopped);
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }

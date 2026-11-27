@@ -49,12 +49,16 @@ function mergeSecrets(remote: SecretMetadata[]): SecretMetadata[] {
 }
 
 export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
-  const origin =
+  const [canonicalMcpUrl, setCanonicalMcpUrl] = useState<string | null>(null);
+  const fallbackOrigin =
     typeof window !== "undefined" && window.location.origin.startsWith("http")
       ? window.location.origin
       : "http://127.0.0.1:7860";
-  const mcpUrl = `${origin.replace(/\/$/, "")}/mcp`;
-  const openaiBaseUrl = `${origin.replace(/\/$/, "")}/v1`;
+  const mcpUrl = canonicalMcpUrl ?? `${fallbackOrigin.replace(/\/$/, "")}/mcp`;
+  const canonicalOrigin = canonicalMcpUrl
+    ? canonicalMcpUrl.replace(/\/mcp\/?$/, "")
+    : fallbackOrigin.replace(/\/$/, "");
+  const openaiBaseUrl = `${canonicalOrigin}/v1`;
 
   const [clientTab, setClientTab] = useState<SnippetClient>("claude-code");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -94,6 +98,9 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
     try {
       const res = await fetchClients();
       setClients(res.clients);
+      if (res.mcpUrl) {
+        setCanonicalMcpUrl(res.mcpUrl);
+      }
     } catch {
       // Older daemon without /api/clients gracefully omits 1-click cards
     }
@@ -131,7 +138,7 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
     try {
       const res = item.connected
         ? await disconnectClientApi(item.id)
-        : await connectClientApi(item.id, mcpUrl);
+        : await connectClientApi(item.id);
       setClients(res.clients);
       setClientNotice(
         item.connected

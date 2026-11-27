@@ -109,28 +109,26 @@ def _clear_cuda_cache() -> None:
 
 
 def _load_model_with_class(model_cls, dtype, has_cuda: bool, hf_token: Optional[str]):
-    kwargs: dict[str, Any] = {
+    base_kwargs: dict[str, Any] = {
         "trust_remote_code": TRUST_REMOTE_CODE,
         "device_map": "auto" if has_cuda else None,
     }
     if hf_token:
-        kwargs["token"] = hf_token
+        base_kwargs["token"] = hf_token
 
+    primary_key = "torch_dtype"
     try:
         sig = inspect.signature(model_cls.from_pretrained).parameters
         if "dtype" in sig:
-            kwargs["dtype"] = dtype
-        else:
-            kwargs["torch_dtype"] = dtype
+            primary_key = "dtype"
     except Exception:
-        kwargs["torch_dtype"] = dtype
+        primary_key = "torch_dtype"
 
+    alt_key = "torch_dtype" if primary_key == "dtype" else "dtype"
     try:
-        return model_cls.from_pretrained(MODEL_ID, **kwargs)
+        return model_cls.from_pretrained(MODEL_ID, **{**base_kwargs, primary_key: dtype})
     except TypeError:
-        kwargs.pop("dtype", None)
-        kwargs["torch_dtype"] = dtype
-        return model_cls.from_pretrained(MODEL_ID, **kwargs)
+        return model_cls.from_pretrained(MODEL_ID, **{**base_kwargs, alt_key: dtype})
 
 
 def _load_model():
@@ -156,7 +154,7 @@ def _load_model():
 
     try:
         model = _load_model_with_class(AutoModelForImageTextToText, dtype, has_cuda, hf_token)
-    except Exception:
+    except (ValueError, KeyError, ImportError, AttributeError):
         from transformers import Qwen2_5_VLForConditionalGeneration
 
         model = _load_model_with_class(
@@ -199,9 +197,9 @@ class VisionAnalyzeRequest(BaseModel):
 
 @app.on_event("startup")
 def _on_startup() -> None:
-    start_watchdog_thread()
     _load_model()
     touch_heartbeat()
+    start_watchdog_thread()
 
 
 @app.get("/health")
@@ -274,7 +272,7 @@ def analyze_image(req: VisionAnalyzeRequest):
 
     t0 = time.perf_counter()
     try:
-        with _gen_lock, torch.inference_mode():
+        with busy_heartbeat(), _gen_lock, torch.inference_mode():
             output_ids = model.generate(**gen_kwargs)
     except Exception as err:
         if _is_cuda_oom(err):
@@ -320,7 +318,7 @@ export const visionVlmRecipe = defineRecipe({
     capability: "vision",
     gpuPreferences: ["L4", "T4", "A100"],
     minVramGb: 12,
-    packages: ["qwen-vl-utils"],
+    packages: ["qwen-vl-utils", "accelerate"],
     remotePort: 8096,
     healthPath: "/health",
     defaultIdleTimeoutSec: 600,
@@ -339,6 +337,7 @@ export const visionVlmRecipe = defineRecipe({
 
     const installSnippet = buildUvInstallMissingSnippet([
       { spec: "qwen-vl-utils", importName: "qwen_vl_utils" },
+      { spec: "accelerate", importName: "accelerate" },
       { spec: "fastapi", importName: "fastapi" },
       { spec: "uvicorn", importName: "uvicorn" },
       { spec: "pillow", importName: "PIL" },

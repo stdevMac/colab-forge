@@ -2,13 +2,13 @@ import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promise
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { llmServeRecipe } from "../recipes/llm-serve.js";
+import { findBlockedVllmArg, llmServeRecipe } from "../recipes/llm-serve.js";
 import { resolveWatchdogTimeouts } from "../recipes/shared/remote-watchdog.js";
 import { trainScriptRecipe } from "../recipes/train-script.js";
 import { trainSftLoraRecipe } from "../recipes/train-sft-lora.js";
 import { CostGuard } from "../src/core/cost-guard.js";
 import { Orchestrator } from "../src/core/orchestrator.js";
-import { assertSafeLocalPath } from "../src/core/path-safety.js";
+import { assertPathNotSensitive, assertSafeLocalPath } from "../src/core/path-safety.js";
 import { createDefaultRecipeRegistry } from "../src/core/recipes/registry.js";
 import {
   SecretsStore,
@@ -353,9 +353,70 @@ describe("Wave 2 Security & Reliability Hardening", () => {
 
       const delSecret = await fetch(`${started.url}/api/secrets/HF_TOKEN`, { method: "DELETE" });
       expect(delSecret.status).toBe(200);
+
+      // Second-Pass regressions: mixed-case /API CSRF -> 415, cross-loopback host -> 403, PUT /api/policy persistence
+      const mixedCaseCsrf = await fetch(`${started.url}/API/sessions/stop-all`, {
+        method: "POST",
+        headers: {
+          origin: started.url,
+          "content-type": "text/plain",
+        },
+        body: "hi",
+      });
+      expect(mixedCaseCsrf.status).toBe(415);
+
+      const crossHostLoopback = await fetch(`${started.url}/api/sessions/stop-all`, {
+        method: "POST",
+        headers: {
+          origin: `http://localhost:${started.port}`,
+          "content-type": "application/json",
+        },
+        body: "{}",
+      });
+      expect(crossHostLoopback.status).toBe(403);
+
+      const putPolicy = await fetch(`${started.url}/api/policy`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ balanceFloorCu: 19 }),
+      });
+      expect(putPolicy.status).toBe(200);
+      const persistedState = new StateStore({ stateDir: path.join(dir, "state") });
+      await persistedState.init();
+      expect(persistedState.getPolicy().balanceFloorCu).toBe(19);
     } finally {
       await started?.close();
       await orchestrator.shutdown();
     }
+  });
+
+  it("enforces Second-Pass hardening for stopOrphan -s, vLLM prefix flags, macOS /private/etc, and quoted secrets", async () => {
+    // stopOrphan passes -s flag
+    const calls: string[][] = [];
+    const provider = new ColabCliProvider({
+      configDir: await makeTempDir(),
+      execFn: async (_cmd, args) => {
+        calls.push(args);
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    await provider.stopOrphan("m-s-orphan123");
+    expect(calls[0]).toEqual(expect.arrayContaining(["stop", "-s", "m-s-orphan123"]));
+
+    // vLLM prefix abbreviations and underscore flags blocked
+    expect(findBlockedVllmArg(["--trust_remote_code"])).toBeTruthy();
+    expect(findBlockedVllmArg(["--hos"])).toBeTruthy();
+    expect(findBlockedVllmArg(["--mid"])).toBeTruthy();
+    expect(findBlockedVllmArg(["--max-model-len", "4096"])).toBeNull();
+
+    // macOS /private/etc blocked
+    expect(() => assertPathNotSensitive("/private/etc/shadow")).toThrow(/protected|sensitive/i);
+
+    // Quoted shell secrets & dynamic extra vault secrets redacted
+    expect(
+      redactSensitiveText("export HF_TOKEN='my_quoted_token_val' custom=SuperVaultSecret99", [
+        "SuperVaultSecret99",
+      ]),
+    ).toBe("export HF_TOKEN=[REDACTED] custom=[REDACTED]");
   });
 });
