@@ -1,0 +1,29 @@
+# Local planning docs (never commit)
+implementation_plan.md
+PLAN.md
+*plan*.md
+plans/
+.plans/
+
+# Dependencies & build artifacts
+node_modules/
+dist/
+web/dist/
+.vite/
+coverage/
+*.tsbuildinfo
+
+# Runtime outputs & state
+runs/
+outputs/
+*.db
+*.db-*
+*.log
+
+# Secrets & keys
+.env
+.env.*
+id_ed25519*
+
+# OS artifacts
+.DS_Store
