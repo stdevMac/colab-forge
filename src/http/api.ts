@@ -1,12 +1,26 @@
-import { existsSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { type Dirent, existsSync } from "node:fs";
+import { readFile, readdir, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import express, { type Request, type Response, type Router } from "express";
 import { z } from "zod";
+import {
+  CONNECT_CLIENTS,
+  type ConnectClientId,
+  applyClientConnect,
+  defaultConfigPath,
+  isConnectClientId,
+  planClientConnect,
+} from "../cli/connect.js";
 import { CostGuardError } from "../core/cost-guard.js";
 import type { JobEvent, Orchestrator } from "../core/orchestrator.js";
-import { CostPolicySchema, GpuTierSchema, type JobState } from "../core/types.js";
+import {
+  CostPolicySchema,
+  DEFAULT_DAEMON_HOST,
+  DEFAULT_DAEMON_PORT,
+  GpuTierSchema,
+  type JobState,
+} from "../core/types.js";
 import { ProviderError } from "../providers/base.js";
 
 export interface ApiRouterOptions {
@@ -263,10 +277,108 @@ function writeSseEvent(res: Response, event: JobEvent): void {
   res.write(`data: ${JSON.stringify(event)}\n\n`);
 }
 
+const CLIENT_LABELS: Record<ConnectClientId, string> = {
+  "claude-code": "Claude Code",
+  cursor: "Cursor",
+  codex: "Codex CLI",
+  "claude-desktop": "Claude Desktop",
+};
+
+interface ListedOutputFile {
+  kind: "image" | "audio" | "transcript" | "other";
+  filename: string;
+  relativePath: string;
+  url: string;
+  localPath: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+function classifyOutputKind(filename: string): ListedOutputFile["kind"] {
+  const ext = path.extname(filename).toLowerCase();
+  if ([".png", ".jpg", ".jpeg", ".webp"].includes(ext)) return "image";
+  if ([".wav", ".mp3", ".ogg", ".flac", ".m4a"].includes(ext)) return "audio";
+  if ([".txt", ".json", ".srt", ".vtt"].includes(ext)) return "transcript";
+  return "other";
+}
+
+async function listArchivedOutputs(outputsDir: string, limit = 40): Promise<ListedOutputFile[]> {
+  if (!existsSync(outputsDir)) return [];
+  const results: ListedOutputFile[] = [];
+
+  async function walk(dir: string, relPrefix: string, depth: number): Promise<void> {
+    if (depth > 2) return;
+    let entries: Dirent[];
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      const full = path.join(dir, entry.name);
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        await walk(full, rel, depth + 1);
+      } else if (entry.isFile()) {
+        try {
+          const st = await stat(full);
+          const encodedRel = rel
+            .split("/")
+            .map((seg) => encodeURIComponent(seg))
+            .join("/");
+          results.push({
+            kind: classifyOutputKind(entry.name),
+            filename: entry.name,
+            relativePath: rel,
+            url: `/outputs/${encodedRel}`,
+            localPath: full,
+            sizeBytes: st.size,
+            createdAt: st.mtime.toISOString(),
+          });
+        } catch {
+          // skip unreadable file
+        }
+      }
+    }
+  }
+
+  await walk(outputsDir, "", 0);
+  results.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  return results.slice(0, limit);
+}
+
+function inspectClientStatuses(mcpUrl: string) {
+  return CONNECT_CLIENTS.map((client) => {
+    const configPath = defaultConfigPath(client);
+    const exists = existsSync(configPath);
+    let connected = false;
+    let parseError: string | undefined;
+    if (exists) {
+      try {
+        const removePlan = planClientConnect({ client, url: mcpUrl, remove: true });
+        connected = removePlan.changed;
+      } catch (err: unknown) {
+        parseError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    return {
+      id: client,
+      label: CLIENT_LABELS[client],
+      path: configPath,
+      exists,
+      connected,
+      ...(parseError ? { parseError } : {}),
+    };
+  });
+}
+
 export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptions = {}): Router {
   const router = express.Router();
   const startedAtMs = Date.now();
   const version = opts.version ?? "0.1.0";
+  const effectivePort = opts.port ?? DEFAULT_DAEMON_PORT;
+  const defaultMcpUrl = `http://${DEFAULT_DAEMON_HOST}:${effectivePort}/mcp`;
 
   router.get("/health", (_req: Request, res: Response) => {
     res.json({
@@ -527,6 +639,89 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
         return;
       }
       res.json({ job });
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  });
+
+  router.get("/outputs", async (req: Request, res: Response) => {
+    try {
+      const rawLimit = req.query.limit;
+      const limit =
+        typeof rawLimit === "string" && /^\d+$/.test(rawLimit)
+          ? Math.min(100, Math.max(1, Number.parseInt(rawLimit, 10)))
+          : 40;
+      const outputs = await listArchivedOutputs(orchestrator.getOutputsDir(), limit);
+      res.json({ outputs });
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  });
+
+  router.get("/clients", (_req: Request, res: Response) => {
+    try {
+      res.json({
+        mcpUrl: defaultMcpUrl,
+        clients: inspectClientStatuses(defaultMcpUrl),
+      });
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  });
+
+  router.post("/clients/:client/connect", (req: Request, res: Response) => {
+    try {
+      const rawClient = String(req.params.client ?? "");
+      if (!isConnectClientId(rawClient)) {
+        res.status(400).json({
+          error: `Unsupported client "${rawClient}". Expected one of: ${CONNECT_CLIENTS.join(", ")}`,
+        });
+        return;
+      }
+      const url =
+        typeof req.body?.url === "string" && req.body.url.trim().length > 0
+          ? req.body.url.trim()
+          : defaultMcpUrl;
+      const result = applyClientConnect({
+        client: rawClient,
+        url,
+        remove: false,
+      });
+      res.json({
+        ok: true,
+        client: rawClient,
+        path: result.path,
+        changed: result.changed,
+        backupPath: result.backupPath,
+        clients: inspectClientStatuses(defaultMcpUrl),
+      });
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  });
+
+  router.post("/clients/:client/disconnect", (req: Request, res: Response) => {
+    try {
+      const rawClient = String(req.params.client ?? "");
+      if (!isConnectClientId(rawClient)) {
+        res.status(400).json({
+          error: `Unsupported client "${rawClient}". Expected one of: ${CONNECT_CLIENTS.join(", ")}`,
+        });
+        return;
+      }
+      const result = applyClientConnect({
+        client: rawClient,
+        url: defaultMcpUrl,
+        remove: true,
+      });
+      res.json({
+        ok: true,
+        client: rawClient,
+        path: result.path,
+        changed: result.changed,
+        backupPath: result.backupPath,
+        clients: inspectClientStatuses(defaultMcpUrl),
+      });
     } catch (err) {
       sendApiError(res, err);
     }

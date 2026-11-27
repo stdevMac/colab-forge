@@ -5,10 +5,22 @@
 // stdin hits EOF (and ppid changes), triggering SIGTERM so the daemon shuts down
 // cleanly and stops active Colab GPUs & SSH tunnels.
 
+import os from "node:os";
+import path from "node:path";
 import { parseArgs } from "node:util";
 import pino from "pino";
 import { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT } from "../dist/src/core/types.js";
 import { startServer } from "../dist/src/server.js";
+
+function defaultDataDir() {
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Application Support", "colab-forge");
+  }
+  const xdg = process.env.XDG_DATA_HOME;
+  return xdg
+    ? path.join(xdg, "colab-forge")
+    : path.join(os.homedir(), ".local", "share", "colab-forge");
+}
 
 const { values } = parseArgs({
   args: process.argv.slice(2),
@@ -65,8 +77,12 @@ const logger = pino({
   level: process.env.LOG_LEVEL ?? "info",
 });
 
+const dataDir = defaultDataDir();
+const outputsDir = process.env.COLAB_FORGE_OUTPUTS_DIR || path.join(dataDir, "outputs");
+const runsDir = process.env.COLAB_FORGE_RUNS_DIR || path.join(dataDir, "runs");
+
 try {
-  const started = await startServer({ host, port, logger });
+  const started = await startServer({ host, port, outputsDir, runsDir, logger });
   logger.info(
     { url: started.url, mcp: `${started.url}/mcp` },
     "colab-forge desktop daemon listening",

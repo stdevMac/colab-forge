@@ -19,24 +19,37 @@ afterEach(async () => {
 });
 
 describe("GenAiStudio", () => {
-  it("renders Whisper STT panel, transcribes via local file path, and copies transcript", async () => {
+  it("switches to Whisper STT tab, transcribes via local file path, and copies transcript", async () => {
     const writeText = mockClipboard();
     const onRefresh = vi.fn().mockResolvedValue(undefined);
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      jsonResponse({
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.startsWith("/api/outputs")) {
+        return jsonResponse({ outputs: [] });
+      }
+      return jsonResponse({
         text: "Welcome to colab forge audio transcription.",
         language: "en",
         duration: 3.7,
         local_path: "./outputs/stt-2026.txt",
-      }),
-    );
+      });
+    });
 
     const { container } = await render(<GenAiStudio sessions={[]} onRefresh={onRefresh} />);
+    await flushMicrotasks();
 
-    expect(container.textContent).toContain("Whisper STT (Audio Transcription)");
-    expect(container.textContent).toContain("Image Generation (image-flux)");
-    expect(container.textContent).toContain("Voice TTS (voice-tts)");
-    expect(container.textContent).toContain("Quick LLM Chat (llm-serve)");
+    // All 4 focused capability tabs are present
+    expect(container.textContent).toContain("Image Generation");
+    expect(container.textContent).toContain("Voice TTS");
+    expect(container.textContent).toContain("Whisper STT");
+    expect(container.textContent).toContain("LLM Chat");
+
+    // Switch to Whisper STT sub-tab
+    const sttTab = Array.from(container.querySelectorAll('[role="tab"]')).find((b) =>
+      b.textContent?.includes("Whisper STT"),
+    );
+    expect(sttTab).toBeDefined();
+    await click(sttTab!);
 
     const pathInput = container.querySelector<HTMLInputElement>("#stt-filepath");
     const langInput = container.querySelector<HTMLInputElement>("#stt-language");
@@ -51,10 +64,11 @@ describe("GenAiStudio", () => {
     await submitForm(form);
     await flushMicrotasks();
 
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchSpy.mock.calls[0]!;
-    expect(url).toBe("/v1/audio/transcriptions");
-    expect(JSON.parse(String(init?.body))).toEqual({
+    const transcribeCall = fetchSpy.mock.calls.find(
+      ([u]) => String(u) === "/v1/audio/transcriptions",
+    );
+    expect(transcribeCall).toBeDefined();
+    expect(JSON.parse(String(transcribeCall?.[1]?.body))).toEqual({
       filePath: "./outputs/sample.wav",
       language: "en",
       prompt: "colab-forge",
@@ -79,7 +93,12 @@ describe("GenAiStudio", () => {
     const pendingFetch = new Promise<Response>((resolve) => {
       resolveFetch = resolve;
     });
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockReturnValueOnce(pendingFetch);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      if (String(input).startsWith("/api/outputs")) {
+        return Promise.resolve(jsonResponse({ outputs: [] }));
+      }
+      return pendingFetch;
+    });
 
     const wakingSession: SessionRecord = {
       name: "cf-whisper-1",
@@ -99,8 +118,9 @@ describe("GenAiStudio", () => {
     };
 
     const { container } = await render(
-      <GenAiStudio sessions={[wakingSession]} onRefresh={onRefresh} />,
+      <GenAiStudio sessions={[wakingSession]} onRefresh={onRefresh} activeSubTab="stt" />,
     );
+    await flushMicrotasks();
 
     // ColdStartProgress is visible immediately for the waking whisper-stt session
     expect(container.textContent).toContain("Waking whisper-stt on T4");
@@ -123,8 +143,11 @@ describe("GenAiStudio", () => {
     await submitForm(form);
     await flushMicrotasks();
 
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-    const body = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body));
+    const transcribeCall = fetchSpy.mock.calls.find(
+      ([u]) => String(u) === "/v1/audio/transcriptions",
+    );
+    expect(transcribeCall).toBeDefined();
+    const body = JSON.parse(String(transcribeCall?.[1]?.body));
     expect(body.filename).toBe("meeting.wav");
     expect(body.audio_base64).toBe(btoa("RIFFDATA"));
 

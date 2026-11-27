@@ -37,10 +37,10 @@ use tray_status::{
 };
 
 const WINDOW: &str = "studio";
-const DEFAULT_W: f64 = 1280.0;
-const DEFAULT_H: f64 = 820.0;
-const MIN_W: f64 = 900.0;
-const MIN_H: f64 = 600.0;
+const DEFAULT_W: f64 = 1340.0;
+const DEFAULT_H: f64 = 860.0;
+const MIN_W: f64 = 960.0;
+const MIN_H: f64 = 640.0;
 
 // macOS: monochrome template images (black + alpha) tinted by the menu bar.
 #[cfg(target_os = "macos")]
@@ -219,10 +219,15 @@ fn open_studio(app: &AppHandle) {
     let popup_app = app.clone();
 
     let mut builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::External(url))
-        .title("Colab Forge — Web Studio")
+        .title("Colab Forge")
         .inner_size(DEFAULT_W, DEFAULT_H)
         .min_inner_size(MIN_W, MIN_H)
         .resizable(true)
+        .initialization_script(if cfg!(target_os = "macos") {
+            "window.__COLAB_FORGE_DESKTOP__ = { platform: 'macos', overlayTitlebar: true };"
+        } else {
+            "window.__COLAB_FORGE_DESKTOP__ = { platform: 'linux', overlayTitlebar: false };"
+        })
         .on_navigation(move |u| {
             let allowed = nav_origin
                 .lock()
@@ -239,6 +244,13 @@ fn open_studio(app: &AppHandle) {
             open_external(&popup_app, &u);
             NewWindowResponse::Deny
         });
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
 
     let saved = st.config.lock().unwrap().window;
     match saved {

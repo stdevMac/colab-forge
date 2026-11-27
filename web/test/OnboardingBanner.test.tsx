@@ -98,7 +98,7 @@ describe("OnboardingBanner", () => {
     const dialog = container.querySelector("dialog");
     expect(dialog).not.toBeNull();
     expect(dialog?.textContent).toContain("uv tool install google-colab-cli");
-    expect(dialog?.textContent).toContain("colab auth login");
+    expect(dialog?.textContent).toContain("colab usage");
 
     // Test Copy buttons for Step 1 and Step 2
     const copyBtns = Array.from(dialog!.querySelectorAll("button")).filter(
@@ -108,7 +108,7 @@ describe("OnboardingBanner", () => {
     await click(copyBtns[0]!);
     expect(writeText).toHaveBeenCalledWith("uv tool install google-colab-cli");
     await click(copyBtns[1]!);
-    expect(writeText).toHaveBeenCalledWith("colab auth login");
+    expect(writeText).toHaveBeenCalledWith("colab usage");
 
     // Click Re-check Setup & Balance inside modal
     const recheckBtn = Array.from(dialog!.querySelectorAll("button")).find((b) =>

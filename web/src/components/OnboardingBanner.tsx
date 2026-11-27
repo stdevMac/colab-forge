@@ -6,7 +6,7 @@ interface OnboardingBannerProps {
 }
 
 const INSTALL_CMD = "uv tool install google-colab-cli";
-const LOGIN_CMD = "colab auth login";
+const LOGIN_CMD = "colab usage";
 
 export function OnboardingBanner({ onReady }: OnboardingBannerProps) {
   const [doctor, setDoctor] = useState<DoctorResponse | null>(null);

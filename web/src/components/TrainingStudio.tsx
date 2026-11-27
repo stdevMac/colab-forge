@@ -11,14 +11,28 @@ import {
   preflightDataset,
   submitJob,
 } from "../api";
+import { CheckIcon, CopyIcon, PlayIcon } from "./Icons";
 import { LossChart } from "./LossChart";
 
 interface TrainingStudioProps {
   jobs: JobRecord[];
   onRefresh: () => Promise<void>;
+  initialJobId?: string | null;
 }
 
 const VALID_GPUS: readonly GpuTier[] = ["CPU", "T4", "L4", "A100", "G4", "H100"];
+const GPU_SELECTOR_OPTIONS: Array<{ tier: GpuTier; vram: string; rate: string }> = [
+  { tier: "T4", vram: "15 GB", rate: "1.24/hr" },
+  { tier: "L4", vram: "23 GB", rate: "2.33/hr" },
+  { tier: "A100", vram: "40 GB", rate: "8.16/hr" },
+  { tier: "G4", vram: "96 GB", rate: "10.05/hr" },
+];
+const MODEL_PRESETS = [
+  { label: "Qwen2.5 0.5B", id: "Qwen/Qwen2.5-0.5B-Instruct" },
+  { label: "Qwen2.5 3B", id: "Qwen/Qwen2.5-3B-Instruct" },
+  { label: "Qwen2.5 7B", id: "Qwen/Qwen2.5-7B-Instruct" },
+  { label: "Llama 3.2 3B", id: "meta-llama/Llama-3.2-3B-Instruct" },
+];
 const SAMPLE_DATASET_PATH = "examples/sample_sft.jsonl";
 
 function parseGpus(text: string): GpuTier[] | undefined {
@@ -27,6 +41,12 @@ function parseGpus(text: string): GpuTier[] | undefined {
     .map((s) => s.trim().toUpperCase())
     .filter((s): s is GpuTier => (VALID_GPUS as readonly string[]).includes(s));
   return list.length > 0 ? list : undefined;
+}
+
+function toggleGpuInCsv(csv: string, tier: GpuTier): string {
+  const current = parseGpus(csv) ?? [];
+  const next = current.includes(tier) ? current.filter((t) => t !== tier) : [...current, tier];
+  return (next.length > 0 ? next : [tier]).join(",");
 }
 
 function stateBadgeClass(state: JobRecord["state"]): string {
@@ -44,7 +64,77 @@ function resolveArtifactPath(job: JobRecord): string {
   return job.artifactsDir?.trim() || `./runs/${job.jobId}/`;
 }
 
-export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
+function logKey(entry: JobLogEntry): string {
+  return `${entry.timestamp}|${entry.stream}|${entry.line}`;
+}
+
+function dedupeLogs(existing: JobLogEntry[], incoming: JobLogEntry[]): JobLogEntry[] {
+  const seen = new Set(existing.map(logKey));
+  const merged = [...existing];
+  for (const item of incoming) {
+    const key = logKey(item);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(item);
+    }
+  }
+  return merged.slice(-500);
+}
+
+/** Clean noisy tqdm carriage-return bars & format JSON step lines for human readability. */
+function formatDisplayLog(entry: JobLogEntry, cleanMode: boolean): { text: string; tone: string } {
+  const raw = entry.line;
+  if (!cleanMode) {
+    return { text: raw, tone: entry.stream };
+  }
+
+  // Pretty-print structured JSON progress lines
+  if (raw.trimStart().startsWith("{") && raw.includes('"event"')) {
+    try {
+      const obj = JSON.parse(raw) as Record<string, unknown>;
+      if (obj.event === "step") {
+        const parts = [`Step ${obj.step}${obj.max_steps ? `/${obj.max_steps}` : ""}`];
+        if (typeof obj.loss === "number") parts.push(`loss=${obj.loss.toFixed(4)}`);
+        if (typeof obj.lr === "number") parts.push(`lr=${obj.lr.toExponential(1)}`);
+        if (typeof obj.gpu_mem_gb === "number") parts.push(`VRAM=${obj.gpu_mem_gb.toFixed(2)} GB`);
+        return { text: `▸ ${parts.join("  ·  ")}`, tone: "metric" };
+      }
+      if (obj.event === "completed") {
+        return { text: "✓ Training completed — syncing output artifacts", tone: "ok" };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // Collapse repeated tqdm \r progress bar segments to the final segment
+  if (raw.includes("it/s]") || raw.includes("s/it]") || raw.includes("█")) {
+    const segments = raw
+      .split(/\r|(?=\d+%\|)/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const last = segments[segments.length - 1] ?? raw;
+    return { text: last, tone: "muted" };
+  }
+
+  return { text: raw, tone: entry.stream };
+}
+
+function extractErrorHeadline(rawError: string): string {
+  const lines = rawError
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (/Error:|Exception:|Failed|not implemented/i.test(line)) {
+      return line.slice(0, 180);
+    }
+  }
+  return (lines[lines.length - 1] ?? rawError).slice(0, 180);
+}
+
+export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudioProps) {
   const [mode, setMode] = useState<"train-sft-lora" | "train-script">("train-sft-lora");
 
   // LoRA form state
@@ -70,16 +160,24 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
   const [keepAlive, setKeepAlive] = useState(false);
 
   // Selected / streaming job state
-  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(initialJobId ?? null);
   const [liveLogs, setLiveLogs] = useState<JobLogEntry[]>([]);
   const [liveMetrics, setLiveMetrics] = useState<JobMetricPoint[]>([]);
   const [liveJobDetail, setLiveJobDetail] = useState<JobRecord | null>(null);
+  const [cleanLogs, setCleanLogs] = useState(true);
+  const [errorExpanded, setErrorExpanded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const consoleRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (initialJobId) {
+      setSelectedJobId(initialJobId);
+    }
+  }, [initialJobId]);
 
   const activeJobId = selectedJobId ?? jobs[0]?.jobId ?? null;
   const selectedJob = useMemo(() => {
@@ -119,9 +217,9 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
     void runPreflightCheck(SAMPLE_DATASET_PATH);
   }
 
-  async function copyArtifactPath(key: string, path: string) {
+  async function copyText(key: string, value: string) {
     try {
-      await navigator.clipboard.writeText(path);
+      await navigator.clipboard.writeText(value);
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(null), 1600);
     } catch {
@@ -129,8 +227,9 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
     }
   }
 
-  // Connect EventSource when activeJobId changes
+  // Connect EventSource when activeJobId changes (with strict log deduplication)
   useEffect(() => {
+    setErrorExpanded(false);
     if (!activeJobId) {
       setLiveLogs([]);
       setLiveMetrics([]);
@@ -148,8 +247,8 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
         if (cancelled) return;
         reachedTerminal = isTerminal(detail.state);
         setLiveJobDetail(detail);
-        setLiveLogs(detail.logs ?? []);
-        setLiveMetrics(detail.metrics ?? []);
+        setLiveLogs((prev) => dedupeLogs(prev, detail.logs ?? []));
+        setLiveMetrics((prev) => (prev.length >= detail.metrics.length ? prev : detail.metrics));
       })
       .catch(() => {
         // SSE will still deliver updates if job exists
@@ -179,7 +278,7 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                 : "stdout",
             line: typeof payload?.line === "string" ? payload.line : String(evt.data ?? ""),
           };
-          setLiveLogs((prev) => [...prev.slice(-499), entry]);
+          setLiveLogs((prev) => dedupeLogs(prev, [entry]));
         } else if (evt.type === "metric" && payload && typeof payload.step === "number") {
           const point: JobMetricPoint = {
             step: payload.step,
@@ -209,7 +308,7 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
             })
             .catch(() => {});
           void onRefresh();
-          if (evt.type === "done") {
+          if (evt.type === "done" || evt.type === "error") {
             reachedTerminal = true;
             es.close();
           }
@@ -220,7 +319,6 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
     };
 
     es.onerror = () => {
-      // EventSource closes or reconnects automatically; close if job is terminal
       if (reachedTerminal) {
         es.close();
       }
@@ -232,7 +330,6 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
     };
   }, [activeJobId, onRefresh]);
 
-  // Auto-scroll console to bottom when logs arrive
   useEffect(() => {
     if (liveLogs.length === 0) return;
     const el = consoleRef.current;
@@ -298,16 +395,18 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
   }
 
   const selectedArtifactPath = selectedJob ? resolveArtifactPath(selectedJob) : null;
+  const activeGpuCsv = mode === "train-sft-lora" ? loraGpu : scriptGpu;
+  const selectedGpuList = parseGpus(activeGpuCsv) ?? [];
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-      <div className="grid-2">
+    <div className="view-stack">
+      <div className="grid-training">
         {/* Launch Form Card */}
         <section className="card">
           <div className="card-header">
             <div>
               <h2 className="card-title">Launch Training Job</h2>
-              <p className="card-sub">Auto-downloads checkpoints and stops Colab VM on exit.</p>
+              <p className="card-sub">Downloads checkpoints locally and stops the VM on exit.</p>
             </div>
             <div className="segmented" role="tablist" aria-label="Training recipe">
               <button
@@ -345,7 +444,20 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                     onChange={(e) => setModel(e.target.value)}
                     required
                   />
+                  <div className="preset-row">
+                    {MODEL_PRESETS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`preset-chip ${model === p.id ? "active" : ""}`}
+                        onClick={() => setModel(p.id)}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
+
                 <div className="field">
                   <div className="field-label-row">
                     <label htmlFor="lora-dataset">Dataset (HF ID or local .jsonl path)</label>
@@ -376,7 +488,7 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                       disabled={preflightLoading || !dataset.trim()}
                       onClick={() => void runPreflightCheck(dataset)}
                     >
-                      {preflightLoading ? "Checking..." : "Check"}
+                      {preflightLoading ? "Checking…" : "Check"}
                     </button>
                   </div>
 
@@ -404,6 +516,7 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                     </div>
                   )}
                 </div>
+
                 <div className="form-row">
                   <div className="field">
                     <label htmlFor="lora-steps">Max Steps</label>
@@ -450,16 +563,36 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                     />
                   </div>
                 </div>
+
                 <div className="field">
-                  <label htmlFor="lora-gpu">GPU Preference Chain</label>
+                  <label htmlFor="lora-gpu">GPU Fallback Chain (click to toggle)</label>
+                  <div className="gpu-selector-grid">
+                    {GPU_SELECTOR_OPTIONS.map((opt) => {
+                      const active = selectedGpuList.includes(opt.tier);
+                      return (
+                        <button
+                          key={opt.tier}
+                          type="button"
+                          className={`gpu-select-chip ${active ? "active" : ""}`}
+                          onClick={() => setLoraGpu((prev) => toggleGpuInCsv(prev, opt.tier))}
+                        >
+                          <strong>{opt.tier}</strong>
+                          <span>
+                            {opt.vram} · {opt.rate}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                   <input
                     id="lora-gpu"
-                    className="input"
+                    className="input input-compact"
                     value={loraGpu}
                     onChange={(e) => setLoraGpu(e.target.value)}
                     placeholder="L4,A100,G4,T4"
                   />
                 </div>
+
                 <label className="checkbox-row">
                   <input
                     type="checkbox"
@@ -502,26 +635,42 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                     placeholder="./data"
                   />
                 </div>
-                <div className="form-row">
-                  <div className="field">
-                    <label htmlFor="script-gpu">GPU Preference Chain</label>
-                    <input
-                      id="script-gpu"
-                      className="input"
-                      value={scriptGpu}
-                      onChange={(e) => setScriptGpu(e.target.value)}
-                    />
+                <div className="field">
+                  <label htmlFor="script-gpu">GPU Fallback Chain</label>
+                  <div className="gpu-selector-grid">
+                    {GPU_SELECTOR_OPTIONS.map((opt) => {
+                      const active = selectedGpuList.includes(opt.tier);
+                      return (
+                        <button
+                          key={opt.tier}
+                          type="button"
+                          className={`gpu-select-chip ${active ? "active" : ""}`}
+                          onClick={() => setScriptGpu((prev) => toggleGpuInCsv(prev, opt.tier))}
+                        >
+                          <strong>{opt.tier}</strong>
+                          <span>
+                            {opt.vram} · {opt.rate}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
-                  <div className="field">
-                    <label htmlFor="script-args">Script Args</label>
-                    <input
-                      id="script-args"
-                      className="input"
-                      value={scriptArgs}
-                      onChange={(e) => setScriptArgs(e.target.value)}
-                      placeholder="--epochs 3"
-                    />
-                  </div>
+                  <input
+                    id="script-gpu"
+                    className="input input-compact"
+                    value={scriptGpu}
+                    onChange={(e) => setScriptGpu(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="script-args">Script Arguments (optional)</label>
+                  <input
+                    id="script-args"
+                    className="input"
+                    value={scriptArgs}
+                    onChange={(e) => setScriptArgs(e.target.value)}
+                    placeholder="--epochs 3"
+                  />
                 </div>
               </>
             )}
@@ -536,77 +685,139 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
             </label>
 
             <button type="submit" className="btn btn-primary" disabled={submitting}>
-              {submitting ? "Submitting Job..." : `Launch ${mode}`}
+              <PlayIcon size={13} />
+              <span>{submitting ? "Submitting Job…" : `Launch ${mode}`}</span>
             </button>
           </form>
         </section>
 
         {/* Live Telemetry & Logs Card */}
-        <section className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <section className="card monitor-card">
           <div className="card-header" style={{ marginBottom: 0 }}>
-            <div>
-              <h2 className="card-title">
-                {selectedJob ? `Job ${selectedJob.jobId}` : "Live Training Monitor"}
-              </h2>
-              {selectedJob && selectedArtifactPath ? (
-                <div className="artifact-copy-inline" style={{ marginTop: 2 }}>
-                  <span className="card-sub">
-                    {selectedJob.recipeId}
-                    {selectedJob.gpu ? ` · ${selectedJob.gpu}` : ""} ·
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div className="monitor-title-row">
+                <h2 className="card-title">
+                  {selectedJob ? `Job ${selectedJob.jobId}` : "Live Training Monitor"}
+                </h2>
+                {selectedJob && (
+                  <span className={`badge ${stateBadgeClass(selectedJob.state)}`}>
+                    {selectedJob.state}
                   </span>
-                  <code className="mono-truncate">{selectedArtifactPath}</code>
+                )}
+              </div>
+              {selectedJob && selectedArtifactPath ? (
+                <div className="artifact-copy-inline" style={{ marginTop: 4 }}>
+                  <span className="gpu-tag sm">{selectedJob.gpu ?? "GPU"}</span>
+                  <span className="card-sub">{selectedJob.recipeId}</span>
+                  <code className="mono-ellipsis" title={selectedArtifactPath}>
+                    {selectedArtifactPath}
+                  </code>
                   <button
                     type="button"
                     className="btn btn-xs"
                     aria-label={`Copy artifact path for ${selectedJob.jobId}`}
-                    onClick={() => void copyArtifactPath("selected-artifact", selectedArtifactPath)}
+                    onClick={() => void copyText("selected-artifact", selectedArtifactPath)}
                   >
                     {copiedKey === "selected-artifact" ? "Copied!" : "Copy"}
                   </button>
                 </div>
               ) : (
-                <p className="card-sub">
-                  Launch a job or pick one from history to inspect live loss &amp; SSE logs.
+                <p className="card-sub" style={{ marginTop: 2 }}>
+                  Launch a job or select one from history to inspect live loss &amp; SSE logs.
                 </p>
               )}
             </div>
-            {selectedJob && (
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span className={`badge ${stateBadgeClass(selectedJob.state)}`}>
-                  {selectedJob.state}
-                </span>
-                {!isTerminal(selectedJob.state) && (
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-sm"
-                    disabled={cancellingJobId === selectedJob.jobId}
-                    onClick={() => void handleCancel(selectedJob.jobId)}
-                  >
-                    {cancellingJobId === selectedJob.jobId ? "Cancelling..." : "Cancel Job"}
-                  </button>
-                )}
-              </div>
+            {selectedJob && !isTerminal(selectedJob.state) && (
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                disabled={cancellingJobId === selectedJob.jobId}
+                onClick={() => void handleCancel(selectedJob.jobId)}
+              >
+                {cancellingJobId === selectedJob.jobId ? "Cancelling…" : "Cancel Job"}
+              </button>
             )}
           </div>
 
-          {selectedJob?.error && <div className="banner error">{selectedJob.error}</div>}
+          {/* Capped collapsible error drawer (never blows out layout!) */}
+          {selectedJob?.error && (
+            <div className="error-drawer">
+              <div className="error-drawer-head">
+                <div className="error-drawer-summary" title={selectedJob.error}>
+                  <strong>Run Failed:</strong> {extractErrorHeadline(selectedJob.error)}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => void copyText("job-err", selectedJob.error ?? "")}
+                  >
+                    {copiedKey === "job-err" ? "Copied" : "Copy Error"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => setErrorExpanded((prev) => !prev)}
+                  >
+                    {errorExpanded ? "Collapse" : "Details"}
+                  </button>
+                </div>
+              </div>
+              {errorExpanded && <pre className="error-drawer-body">{selectedJob.error}</pre>}
+            </div>
+          )}
 
-          <LossChart metrics={selectedJob?.metrics ?? liveMetrics} />
+          <LossChart metrics={selectedJob?.metrics ?? liveMetrics} jobState={selectedJob?.state} />
 
-          <div>
+          <div className="log-section">
             <div className="chart-meta">
-              <strong>Live SSE Log Stream</strong>
-              <span>{liveLogs.length} lines</span>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <strong>Live SSE Log Stream</strong>
+                <span className="chart-steps-pill">{liveLogs.length} lines</span>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => setCleanLogs((prev) => !prev)}
+                >
+                  {cleanLogs ? "Raw logs" : "Clean view"}
+                </button>
+                {liveLogs.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() =>
+                      void copyText("all-logs", liveLogs.map((l) => l.line).join("\n"))
+                    }
+                  >
+                    {copiedKey === "all-logs" ? (
+                      <>
+                        <CheckIcon size={12} />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <CopyIcon size={12} />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
             </div>
             <div className="log-console" ref={consoleRef} aria-live="polite">
               {liveLogs.length === 0 ? (
                 <div className="log-empty">No log output yet.</div>
               ) : (
-                liveLogs.map((entry, idx) => (
-                  <div key={`${entry.timestamp}-${idx}`} className={`log-line ${entry.stream}`}>
-                    {entry.line}
-                  </div>
-                ))
+                liveLogs.map((entry, idx) => {
+                  const formatted = formatDisplayLog(entry, cleanLogs);
+                  return (
+                    <div key={`${entry.timestamp}-${idx}`} className={`log-line ${formatted.tone}`}>
+                      {formatted.text}
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>
@@ -619,14 +830,14 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
           <div>
             <h3 className="card-title">Job History</h3>
             <p className="card-sub">
-              Click any run to inspect its loss curve, logs, and checkpoints.
+              Click any run to inspect its loss curve, cleaned logs, and local checkpoints.
             </p>
           </div>
           <span className="badge">{jobs.length} total</span>
         </div>
 
         {jobs.length === 0 ? (
-          <p className="card-sub">No training jobs yet. Launch your first run above.</p>
+          <div className="empty-mini">No training jobs yet. Launch your first run above.</div>
         ) : (
           <div className="table-wrap">
             <table className="data-table">
@@ -636,7 +847,7 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                   <th>Recipe</th>
                   <th>State</th>
                   <th>GPU</th>
-                  <th>Final Loss</th>
+                  <th className="nowrap">Final Loss</th>
                   <th>Artifacts</th>
                   <th>Actions</th>
                 </tr>
@@ -661,32 +872,42 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                         }
                       }}
                     >
-                      <td>
-                        <code>{job.jobId}</code>
+                      <td className="nowrap">
+                        <code className="job-id-code" title={job.jobId}>
+                          {job.jobId.length > 14 ? `${job.jobId.slice(0, 12)}…` : job.jobId}
+                        </code>
                       </td>
-                      <td>{job.recipeId}</td>
-                      <td>
+                      <td className="nowrap">
+                        <span className="recipe-pill">{job.recipeId}</span>
+                      </td>
+                      <td className="nowrap">
                         <span className={`badge ${stateBadgeClass(job.state)}`}>{job.state}</span>
                       </td>
-                      <td>{job.gpu ?? "—"}</td>
-                      <td>{typeof lastLoss === "number" ? lastLoss.toFixed(4) : "—"}</td>
+                      <td className="nowrap">
+                        {job.gpu ? <span className="gpu-tag sm">{job.gpu}</span> : "—"}
+                      </td>
+                      <td className="nowrap mono-dim">
+                        {typeof lastLoss === "number" ? lastLoss.toFixed(4) : "—"}
+                      </td>
                       <td>
-                        <div className="artifact-copy-inline">
-                          <span className="mono-truncate">{artifactPath}</span>
+                        <div className="artifact-cell">
+                          <span className="mono-ellipsis" title={artifactPath}>
+                            {artifactPath}
+                          </span>
                           <button
                             type="button"
                             className="btn btn-xs"
                             aria-label={`Copy path for ${job.jobId}`}
                             onClick={(e) => {
                               e.stopPropagation();
-                              void copyArtifactPath(copyKey, artifactPath);
+                              void copyText(copyKey, artifactPath);
                             }}
                           >
                             {copiedKey === copyKey ? "Copied!" : "Copy"}
                           </button>
                         </div>
                       </td>
-                      <td>
+                      <td className="nowrap">
                         {!isTerminal(job.state) ? (
                           <button
                             type="button"
@@ -697,10 +918,10 @@ export function TrainingStudio({ jobs, onRefresh }: TrainingStudioProps) {
                               void handleCancel(job.jobId);
                             }}
                           >
-                            {cancellingJobId === job.jobId ? "Cancelling..." : "Cancel"}
+                            {cancellingJobId === job.jobId ? "Cancelling…" : "Cancel"}
                           </button>
                         ) : (
-                          <span className="card-sub">—</span>
+                          <span className="card-sub">Inspect</span>
                         )}
                       </td>
                     </tr>

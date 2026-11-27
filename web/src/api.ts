@@ -174,6 +174,30 @@ export interface TranscriptionResult {
   local_path?: string;
 }
 
+export interface ArchivedOutputItem {
+  kind: "image" | "audio" | "transcript" | "other";
+  filename: string;
+  relativePath: string;
+  url: string;
+  localPath: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface ClientStatusItem {
+  id: "claude-code" | "cursor" | "codex" | "claude-desktop";
+  label: string;
+  path: string;
+  exists: boolean;
+  connected: boolean;
+  parseError?: string;
+}
+
+export interface ClientsResponse {
+  mcpUrl: string;
+  clients: ClientStatusItem[];
+}
+
 async function readError(res: Response): Promise<string> {
   const text = await res.text().catch(() => "");
   if (!text) return `HTTP ${res.status} ${res.statusText}`;
@@ -459,4 +483,89 @@ export async function transcribeAudio(params: {
   } catch {
     return { text: rawText };
   }
+}
+
+export async function startServiceSession(
+  recipeId: string,
+  opts: { gpuPreferences?: GpuTier[]; idleTimeoutSec?: number } = {},
+): Promise<SessionRecord> {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(recipeId)}/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(opts),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  const data = (await res.json()) as { session: SessionRecord };
+  return data.session;
+}
+
+export async function updateCostPolicy(patch: Partial<CostPolicy>): Promise<CostPolicy> {
+  const res = await fetch("/api/policy", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  const data = (await res.json()) as { policy: CostPolicy };
+  return data.policy;
+}
+
+export async function fetchOutputs(limit = 30): Promise<ArchivedOutputItem[]> {
+  const res = await fetch(`/api/outputs?limit=${limit}`);
+  if (!res.ok) return [];
+  const data = (await res.json()) as { outputs?: ArchivedOutputItem[] };
+  return data.outputs ?? [];
+}
+
+export async function fetchClients(): Promise<ClientsResponse> {
+  const res = await fetch("/api/clients");
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as ClientsResponse;
+}
+
+export async function connectClientApi(
+  clientId: ClientStatusItem["id"],
+  url?: string,
+): Promise<{
+  ok: boolean;
+  path: string;
+  changed: boolean;
+  backupPath?: string;
+  clients: ClientStatusItem[];
+}> {
+  const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/connect`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(url ? { url } : {}),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as {
+    ok: boolean;
+    path: string;
+    changed: boolean;
+    backupPath?: string;
+    clients: ClientStatusItem[];
+  };
+}
+
+export async function disconnectClientApi(clientId: ClientStatusItem["id"]): Promise<{
+  ok: boolean;
+  path: string;
+  changed: boolean;
+  backupPath?: string;
+  clients: ClientStatusItem[];
+}> {
+  const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/disconnect`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as {
+    ok: boolean;
+    path: string;
+    changed: boolean;
+    backupPath?: string;
+    clients: ClientStatusItem[];
+  };
 }
