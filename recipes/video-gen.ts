@@ -1,7 +1,7 @@
 // recipes/video-gen.ts
 //
-// Built-in service recipe for Lightricks LTX-Video text-to-video generation
-// serving POST /generate (H.264 MP4) on L4/A100/G4/T4 Colab GPUs.
+// Built-in service recipe for Lightricks LTX-Video and Wan2.1/Wan2.2 text-to-video
+// generation serving POST /generate (H.264 MP4) on L4/A100/G4/T4 Colab GPUs.
 
 import { type GpuTier, defineRecipe, z } from "../src/core/recipe-api.js";
 import {
@@ -23,23 +23,37 @@ export interface CuratedVideoModel {
 
 export const CURATED_VIDEO_MODELS: readonly CuratedVideoModel[] = [
   {
-    id: "Lightricks/LTX-Video",
-    label: "LTX-Video (Default)",
+    id: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+    label: "Wan 2.1 T2V 1.3B (Default)",
     minVramGb: 16,
     recommendedGpu: "L4",
-    note: "Fast real-time DiT text-to-video model with VAE tiling/slicing (default).",
+    note: "Fast, live-verified 1.3B DiT (WanPipeline) with smooth natural motion on L4/A100/G4.",
+  },
+  {
+    id: "Lightricks/LTX-Video",
+    label: "LTX-Video 2B",
+    minVramGb: 18,
+    recommendedGpu: "L4",
+    note: "Crisp 2B DiT text-to-video model (LTXPipeline, 52GB+ RAM recommended: L4/A100/G4).",
   },
   {
     id: "Lightricks/LTX-Video-0.9.5",
     label: "LTX-Video 0.9.5",
-    minVramGb: 16,
+    minVramGb: 18,
     recommendedGpu: "L4",
-    note: "Upgraded LTX-Video 0.9.5 checkpoint with improved motion coherence.",
+    note: "Refined LTX-Video 0.9.5 checkpoint (LTXPipeline) with improved motion coherence.",
+  },
+  {
+    id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+    label: "Wan 2.2 TI2V 5B",
+    minVramGb: 22,
+    recommendedGpu: "L4",
+    note: "2026 5B TI2V model (WanPipeline) for high-fidelity video on L4/A100/G4.",
   },
 ];
 
 export const VideoGenParamsSchema = z.object({
-  model: z.string().min(1).default("Lightricks/LTX-Video"),
+  model: z.string().min(1).default("Wan-AI/Wan2.1-T2V-1.3B-Diffusers"),
   defaultSteps: z.number().int().min(4).max(50).default(20),
   hfToken: z.string().min(1).optional(),
 });
@@ -63,7 +77,6 @@ import imageio
 import numpy as np
 import torch
 import uvicorn
-from diffusers import LTXPipeline
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -71,6 +84,7 @@ from pydantic import BaseModel
 ${watchdogCode}
 
 MODEL_ID = ${JSON.stringify(params.model)}
+IS_WAN = "wan" in MODEL_ID.lower()
 DEFAULT_STEPS = ${params.defaultSteps}
 REMOTE_PORT = ${port}
 
@@ -95,6 +109,16 @@ def _clear_cuda_cache() -> None:
             pass
 
 
+def _detect_vram_gb() -> float:
+    if torch.cuda.is_available():
+        try:
+            props = torch.cuda.get_device_properties(0)
+            return float(props.total_memory) / float(1024 ** 3)
+        except Exception:
+            pass
+    return 0.0
+
+
 def _snap_dim(value: int, low: int = 256, high: int = 768, multiple: int = 32) -> int:
     clamped = max(low, min(high, int(value)))
     snapped = int(round(clamped / float(multiple))) * multiple
@@ -104,6 +128,12 @@ def _snap_dim(value: int, low: int = 256, high: int = 768, multiple: int = 32) -
 def _snap_ltx_frames(value: int, low: int = 9, high: int = 97) -> int:
     clamped = max(low, min(high, int(value)))
     snapped = int(round((clamped - 1) / 8.0)) * 8 + 1
+    return max(low, min(high, snapped))
+
+
+def _snap_wan_frames(value: int, low: int = 9, high: int = 81) -> int:
+    clamped = max(low, min(high, int(value)))
+    snapped = int(round((clamped - 1) / 4.0)) * 4 + 1
     return max(low, min(high, snapped))
 
 
@@ -121,6 +151,29 @@ def _from_pretrained_with_dtype(loader, model_id: str, dtype, base_kwargs: dict[
         return loader(model_id, **{**base_kwargs, primary_key: dtype})
     except TypeError:
         return loader(model_id, **{**base_kwargs, alt_key: dtype})
+
+
+def _frame_to_uint8_rgb(frame: Any) -> np.ndarray:
+    if hasattr(frame, "convert"):
+        return np.array(frame.convert("RGB"), dtype=np.uint8)
+    if isinstance(frame, torch.Tensor):
+        arr = frame.detach().cpu().numpy()
+    else:
+        arr = np.asarray(frame)
+    if arr.ndim == 3 and arr.shape[0] in (1, 3, 4) and arr.shape[-1] not in (1, 3, 4):
+        arr = np.transpose(arr, (1, 2, 0))
+    if arr.dtype != np.uint8:
+        if arr.size > 0 and float(np.nanmax(arr)) > 1.5:
+            arr = np.clip(arr, 0.0, 255.0).astype(np.uint8)
+        else:
+            arr = (np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
+    if arr.ndim == 2:
+        arr = np.stack([arr, arr, arr], axis=-1)
+    elif arr.ndim == 3 and arr.shape[-1] == 1:
+        arr = np.repeat(arr, 3, axis=-1)
+    elif arr.ndim == 3 and arr.shape[-1] == 4:
+        arr = arr[:, :, :3]
+    return arr
 
 
 def _load_pipeline():
@@ -143,7 +196,49 @@ def _load_pipeline():
     if hf_token:
         load_kwargs["token"] = hf_token
 
-    pipe = _from_pretrained_with_dtype(LTXPipeline.from_pretrained, MODEL_ID, dtype, load_kwargs)
+    if IS_WAN:
+        from diffusers import WanPipeline
+
+        wan_kwargs = dict(load_kwargs)
+        try:
+            from diffusers import AutoencoderKLWan
+
+            vae_kwargs = dict(load_kwargs)
+            vae_kwargs["subfolder"] = "vae"
+            wan_kwargs["vae"] = _from_pretrained_with_dtype(
+                AutoencoderKLWan.from_pretrained, MODEL_ID, torch.float32, vae_kwargs
+            )
+        except Exception:
+            pass
+        try:
+            pipe = _from_pretrained_with_dtype(
+                WanPipeline.from_pretrained, MODEL_ID, dtype, wan_kwargs
+            )
+        except Exception:
+            pipe = _from_pretrained_with_dtype(
+                WanPipeline.from_pretrained, MODEL_ID, dtype, load_kwargs
+            )
+    else:
+        from diffusers import LTXPipeline
+
+        pipe = _from_pretrained_with_dtype(
+            LTXPipeline.from_pretrained, MODEL_ID, dtype, load_kwargs
+        )
+        vram_gb = _detect_vram_gb()
+        if has_cuda and use_bf16 and 0.0 < vram_gb < 20.0:
+            transformer = getattr(pipe, "transformer", None)
+            if (
+                transformer is not None
+                and hasattr(transformer, "enable_layerwise_casting")
+                and hasattr(torch, "float8_e4m3fn")
+            ):
+                try:
+                    transformer.enable_layerwise_casting(
+                        storage_dtype=torch.float8_e4m3fn,
+                        compute_dtype=torch.bfloat16,
+                    )
+                except Exception:
+                    pass
 
     if has_cuda:
         pipe.enable_model_cpu_offload()
@@ -168,7 +263,7 @@ class VideoGenerateRequest(BaseModel):
     height: int = 320
     num_frames: int = 25
     num_inference_steps: int = DEFAULT_STEPS
-    guidance_scale: float = 3.0
+    guidance_scale: Optional[float] = None
     fps: int = 16
     seed: Optional[int] = None
 
@@ -186,6 +281,7 @@ def health():
         "status": "ok",
         "recipe": "video-gen",
         "model": MODEL_ID,
+        "pipeline": "wan" if IS_WAN else "ltx",
         "ready": _pipeline is not None,
     }
 
@@ -212,12 +308,21 @@ def generate_video(req: VideoGenerateRequest):
     if not prompt:
         raise HTTPException(status_code=400, detail="prompt must not be empty")
 
-    width = _snap_dim(req.width, 256, 768, 32)
-    height = _snap_dim(req.height, 256, 768, 32)
-    num_frames = _snap_ltx_frames(req.num_frames, 9, 97)
+    if IS_WAN:
+        width = _snap_dim(req.width, 256, 832, 16)
+        height = _snap_dim(req.height, 256, 832, 16)
+        num_frames = _snap_wan_frames(req.num_frames, 9, 81)
+        default_guidance = 5.0
+    else:
+        width = _snap_dim(req.width, 256, 768, 32)
+        height = _snap_dim(req.height, 256, 768, 32)
+        num_frames = _snap_ltx_frames(req.num_frames, 9, 97)
+        default_guidance = 3.0
+
     steps = max(4, min(50, int(req.num_inference_steps)))
     fps = max(8, min(30, int(req.fps)))
-    guidance_scale = max(1.0, min(15.0, float(req.guidance_scale)))
+    raw_guidance = req.guidance_scale if req.guidance_scale is not None else default_guidance
+    guidance_scale = max(1.0, min(15.0, float(raw_guidance)))
 
     pipe = _load_pipeline()
     generator = None
@@ -245,7 +350,14 @@ def generate_video(req: VideoGenerateRequest):
             ) from err
         raise HTTPException(status_code=500, detail=f"Video generation failed: {err}") from err
 
-    frames = list(result.frames[0]) if getattr(result, "frames", None) else []
+    raw_frames = getattr(result, "frames", None)
+    if raw_frames is None or len(raw_frames) == 0:
+        raise HTTPException(status_code=500, detail="Video pipeline produced no frames")
+
+    first_batch = raw_frames[0]
+    if isinstance(first_batch, torch.Tensor):
+        first_batch = first_batch.detach().cpu().numpy()
+    frames = list(first_batch)
     if not frames:
         raise HTTPException(status_code=500, detail="Video pipeline produced no frames")
 
@@ -263,13 +375,7 @@ def generate_video(req: VideoGenerateRequest):
         )
         try:
             for frame in frames:
-                if hasattr(frame, "convert"):
-                    arr = np.array(frame.convert("RGB"))
-                else:
-                    arr = np.asarray(frame)
-                    if arr.dtype != np.uint8:
-                        arr = (np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
-                writer.append_data(arr)
+                writer.append_data(_frame_to_uint8_rgb(frame))
         finally:
             writer.close()
 
@@ -303,14 +409,14 @@ if __name__ == "__main__":
 export const videoGenRecipe = defineRecipe({
   spec: {
     id: "video-gen",
-    name: "LTX-Video Text-to-Video",
+    name: "Text-to-Video (LTX-Video / Wan2.1 & Wan2.2)",
     description:
-      "Serves a FastAPI text-to-video worker using Lightricks LTX-Video (diffusers) encoding universal H.264 MP4 output on L4/A100/G4/T4 GPUs.",
+      "Serves a FastAPI text-to-video worker supporting Lightricks LTX-Video (LTXPipeline) and Wan2.1/Wan2.2 (WanPipeline) encoding universal H.264 MP4 output on L4/A100/G4/T4 GPUs.",
     kind: "service",
     capability: "video",
-    gpuPreferences: ["L4", "A100", "G4", "T4"],
+    gpuPreferences: ["L4", "A100", "G4"],
     minVramGb: 16,
-    packages: ["imageio", "imageio-ffmpeg", "sentencepiece", "protobuf", "accelerate"],
+    packages: ["imageio", "imageio-ffmpeg", "sentencepiece", "protobuf", "accelerate", "ftfy"],
     remotePort: 8095,
     healthPath: "/health",
     defaultIdleTimeoutSec: 600,
@@ -334,6 +440,7 @@ export const videoGenRecipe = defineRecipe({
       { spec: "protobuf", importName: "google.protobuf" },
       { spec: "diffusers", importName: "diffusers" },
       { spec: "accelerate", importName: "accelerate" },
+      { spec: "ftfy", importName: "ftfy" },
       { spec: "fastapi", importName: "fastapi" },
       { spec: "uvicorn", importName: "uvicorn" },
       { spec: "pillow", importName: "PIL" },

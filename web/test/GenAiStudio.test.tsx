@@ -160,6 +160,59 @@ describe("GenAiStudio", () => {
     expect(container.textContent).toContain("Uploaded audio transcript");
   });
 
+  it("selects Image model & formula strip and passes model to /v1/images/generations", async () => {
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.startsWith("/api/outputs")) {
+        return jsonResponse({ outputs: [] });
+      }
+      return jsonResponse({
+        created: 1732700000,
+        data: [
+          {
+            url: "/outputs/images/forge-01.png",
+            local_path: "./outputs/images/forge-01.png",
+          },
+        ],
+      });
+    });
+
+    const { container } = await render(
+      <GenAiStudio sessions={[]} onRefresh={onRefresh} initialTab="image" />,
+    );
+    await flushMicrotasks();
+
+    const modelSelect = container.querySelector<HTMLSelectElement>("#img-model")!;
+    expect(modelSelect).not.toBeNull();
+    expect(modelSelect.value).toBe("Tongyi-MAI/Z-Image-Turbo");
+    const optionValues = Array.from(modelSelect.options).map((o) => o.value);
+    expect(optionValues).toEqual([
+      "Tongyi-MAI/Z-Image-Turbo",
+      "black-forest-labs/FLUX.1-schnell",
+      "stabilityai/sdxl-turbo",
+    ]);
+
+    const formulaStrip = container.querySelector('[data-testid="model-formula-strip"]')!;
+    expect(formulaStrip.textContent).toContain("Ungated");
+    expect(formulaStrip.textContent).toContain("9 steps");
+
+    await setSelectValue(modelSelect, "black-forest-labs/FLUX.1-schnell");
+    expect(formulaStrip.textContent).toContain("Needs HF_TOKEN");
+    expect(formulaStrip.textContent).toContain("4 steps");
+
+    const form = modelSelect.closest("form")!;
+    await submitForm(form);
+    await flushMicrotasks();
+
+    const imgCall = fetchSpy.mock.calls.find(([u]) => String(u) === "/v1/images/generations");
+    expect(imgCall).toBeDefined();
+    expect(JSON.parse(String(imgCall?.[1]?.body))).toMatchObject({
+      model: "black-forest-labs/FLUX.1-schnell",
+      size: "1024x1024",
+    });
+  });
+
   it("generates music on the Music tab with genre chip, duration, and model", async () => {
     const onRefresh = vi.fn().mockResolvedValue(undefined);
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
@@ -191,6 +244,12 @@ describe("GenAiStudio", () => {
 
     const durationInput = container.querySelector<HTMLInputElement>("#music-duration")!;
     const modelSelect = container.querySelector<HTMLSelectElement>("#music-model")!;
+    const musicOptions = Array.from(modelSelect.options).map((o) => o.value);
+    expect(musicOptions).toEqual([
+      "facebook/musicgen-small",
+      "facebook/musicgen-medium",
+      "facebook/musicgen-melody",
+    ]);
     await setInputValue(durationInput, "12");
     await setSelectValue(modelSelect, "facebook/musicgen-medium");
 
@@ -211,7 +270,7 @@ describe("GenAiStudio", () => {
     expect(container.textContent).toContain("./outputs/music/synth-01.wav");
   });
 
-  it("generates video on the Video tab and renders inline video player with metadata badges", async () => {
+  it("generates video on the Video tab, auto-adjusts formula defaults, and renders inline player", async () => {
     const onRefresh = vi.fn().mockResolvedValue(undefined);
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
@@ -236,9 +295,27 @@ describe("GenAiStudio", () => {
     );
     await flushMicrotasks();
 
+    const videoModelSelect = container.querySelector<HTMLSelectElement>("#video-model")!;
     const resSelect = container.querySelector<HTMLSelectElement>("#video-resolution")!;
     const framesSelect = container.querySelector<HTMLSelectElement>("#video-frames")!;
+    const stepsInput = container.querySelector<HTMLInputElement>("#video-steps")!;
     const negInput = container.querySelector<HTMLInputElement>("#video-neg-prompt")!;
+
+    expect(Array.from(videoModelSelect.options).map((o) => o.value)).toEqual([
+      "Lightricks/LTX-Video",
+      "Lightricks/LTX-Video-0.9.5",
+      "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+      "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+    ]);
+
+    // Switching model auto-adjusts optimal steps, resolution, and frames
+    await setSelectValue(videoModelSelect, "Wan-AI/Wan2.2-TI2V-5B-Diffusers");
+    expect(resSelect.value).toBe("832x480");
+    expect(stepsInput.value).toBe("30");
+    expect(framesSelect.value).toBe("41");
+    expect(container.textContent).toContain("Diffusers WanPipeline");
+    expect(container.textContent).toContain("H.264 MP4");
+
     await setSelectValue(resSelect, "640x384");
     await setSelectValue(framesSelect, "41");
     await setInputValue(negInput, "blurry, flicker");
@@ -253,6 +330,8 @@ describe("GenAiStudio", () => {
       width: 640,
       height: 384,
       numFrames: 41,
+      steps: 30,
+      model: "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
       negativePrompt: "blurry, flicker",
     });
 
@@ -264,7 +343,7 @@ describe("GenAiStudio", () => {
     expect(container.textContent).toContain("A100");
   });
 
-  it("analyzes a recently archived image on the Vision tab", async () => {
+  it("analyzes a recently archived image on the Vision tab with Regular & Abliterated VLMs", async () => {
     const onRefresh = vi.fn().mockResolvedValue(undefined);
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
@@ -285,7 +364,7 @@ describe("GenAiStudio", () => {
       }
       return jsonResponse({
         text: "The UI shows a dark sidebar with clear typography and balanced spacing.",
-        model: "Qwen/Qwen2.5-VL-7B-Instruct",
+        model: "Qwen/Qwen3-VL-8B-Instruct",
         width: 1024,
         height: 768,
         elapsed_sec: 1.4,
@@ -304,7 +383,7 @@ describe("GenAiStudio", () => {
     expect(quickPickBtn).not.toBeNull();
     await click(quickPickBtn!);
 
-    // Click quick prompt chip & select 7B VL model
+    // Click quick prompt chip & verify Vision optgroups
     const auditChip = Array.from(container.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("Audit UI / layout"),
     );
@@ -312,7 +391,14 @@ describe("GenAiStudio", () => {
     await click(auditChip!);
 
     const modelSelect = container.querySelector<HTMLSelectElement>("#vision-model")!;
-    await setSelectValue(modelSelect, "Qwen/Qwen2.5-VL-7B-Instruct");
+    const visionGroups = Array.from(modelSelect.querySelectorAll("optgroup")).map((g) => g.label);
+    expect(visionGroups).toEqual(["Regular VLMs", "Abliterated / Uncensored VLMs"]);
+    const visionValues = Array.from(modelSelect.options).map((o) => o.value);
+    expect(visionValues).toContain("LiquidAI/LFM2-VL-1.6B");
+    expect(visionValues).toContain("thinkingmachines/Inkling-2-Mini");
+    expect(visionValues).toContain("huihui-ai/Qwen2.5-VL-7B-Instruct-abliterated");
+
+    await setSelectValue(modelSelect, "Qwen/Qwen3-VL-8B-Instruct");
 
     const form = modelSelect.closest("form")!;
     await submitForm(form);
@@ -322,14 +408,14 @@ describe("GenAiStudio", () => {
     expect(visionCall).toBeDefined();
     expect(JSON.parse(String(visionCall?.[1]?.body))).toMatchObject({
       imagePath: "./outputs/images/dashboard.png",
-      model: "Qwen/Qwen2.5-VL-7B-Instruct",
+      model: "Qwen/Qwen3-VL-8B-Instruct",
     });
 
     expect(container.textContent).toContain("dark sidebar with clear typography");
     expect(container.textContent).toContain("1.4s");
   });
 
-  it("streams LLM Chat tokens via SSE and supports grouped Standard & Abliterated models", async () => {
+  it("streams LLM Chat tokens via SSE and supports grouped 2026, Standard & Abliterated models", async () => {
     const onRefresh = vi.fn().mockResolvedValue(undefined);
     const encoder = new TextEncoder();
 
@@ -364,10 +450,26 @@ describe("GenAiStudio", () => {
     const modelSelect = container.querySelector<HTMLSelectElement>("#chat-model-select")!;
     expect(modelSelect).not.toBeNull();
     const groups = Array.from(modelSelect.querySelectorAll("optgroup")).map((g) => g.label);
-    expect(groups).toContain("Standard Models");
-    expect(groups).toContain("Abliterated / Uncensored");
+    expect(groups).toEqual([
+      "Liquid AI & Inkling (2026 Architectures)",
+      "Standard Open-Weight LLMs",
+      "Abliterated / Uncensored (Ungated)",
+      "Custom",
+    ]);
 
-    await setSelectValue(modelSelect, "huihui-ai/Qwen3-8B-abliterated");
+    const allChatValues = Array.from(modelSelect.options).map((o) => o.value);
+    expect(allChatValues).toContain("LiquidAI/LFM2.5-1.2B-Instruct");
+    expect(allChatValues).toContain("thinkingmachines/Inkling-2-Mini");
+    expect(allChatValues).toContain(
+      "PhillyLabs/LFM2.5-2.6B-UNCENSORED-ABLITERATED-PHILADELPHIA-CLASS",
+    );
+
+    await setSelectValue(modelSelect, "huihui-ai/Huihui-Qwen3-8B-abliterated-v2");
+    const formulaStrip = container.querySelector('[data-testid="model-formula-strip"]')!;
+    expect(formulaStrip.textContent).toContain("Ungated");
+    expect(formulaStrip.textContent).toContain("Abliterated");
+    expect(formulaStrip.textContent).toContain("18 GB VRAM");
+    expect(formulaStrip.textContent).toContain("Streaming SSE");
 
     const chatInput = container.querySelector<HTMLInputElement>(
       'input[aria-label="Chat message"]',
@@ -379,7 +481,7 @@ describe("GenAiStudio", () => {
     const chatCall = fetchSpy.mock.calls.find(([u]) => String(u) === "/v1/chat/completions");
     expect(chatCall).toBeDefined();
     expect(JSON.parse(String(chatCall?.[1]?.body))).toMatchObject({
-      model: "huihui-ai/Qwen3-8B-abliterated",
+      model: "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
       stream: true,
     });
     expect(container.textContent).toContain("Colab Forge!");

@@ -81,10 +81,127 @@ const MUSIC_GENRE_CHIPS = [
   },
 ];
 
-const MUSIC_MODELS = ["facebook/musicgen-small", "facebook/musicgen-medium"] as const;
+interface ModelFormulaOption {
+  id: string;
+  label: string;
+  gating: "ungated" | "gated";
+  abliterated?: boolean;
+  gpu: string;
+  vram: string;
+  formula: string;
+}
 
-const VIDEO_RESOLUTIONS = ["512x320", "640x384", "512x512"] as const;
-const VIDEO_FRAME_COUNTS = [17, 25, 41] as const;
+type NonEmptyModels<T = ModelFormulaOption> = readonly [T, ...T[]];
+
+const IMAGE_MODELS: NonEmptyModels = [
+  {
+    id: "Tongyi-MAI/Z-Image-Turbo",
+    label: "Z-Image-Turbo (6B · Ungated · L4 · 9 steps)",
+    gating: "ungated",
+    gpu: "L4 / A100",
+    vram: "16 GB VRAM",
+    formula: "9 steps · 6B DiT · High-detail default",
+  },
+  {
+    id: "black-forest-labs/FLUX.1-schnell",
+    label: "FLUX.1-schnell (12B · Needs HF_TOKEN · L4 · 4 steps)",
+    gating: "gated",
+    gpu: "L4 / A100",
+    vram: "24 GB VRAM",
+    formula: "4 steps · 12B Rectified Flow",
+  },
+  {
+    id: "stabilityai/sdxl-turbo",
+    label: "SDXL-Turbo (Ungated · T4 fast · 4 steps)",
+    gating: "ungated",
+    gpu: "T4 / L4",
+    vram: "8 GB VRAM",
+    formula: "4 steps · Fast T4 fallback",
+  },
+];
+
+const MUSIC_MODELS: NonEmptyModels = [
+  {
+    id: "facebook/musicgen-small",
+    label: "MusicGen Small · 300M · T4/L4 · Fast",
+    gating: "ungated",
+    gpu: "T4 / L4",
+    vram: "4 GB VRAM",
+    formula: "300M · 32 kHz Stereo WAV",
+  },
+  {
+    id: "facebook/musicgen-medium",
+    label: "MusicGen Medium · 1.5B · L4/A100 · Richer Mix",
+    gating: "ungated",
+    gpu: "L4 / A100",
+    vram: "8 GB VRAM",
+    formula: "1.5B · 32 kHz Stereo WAV",
+  },
+  {
+    id: "facebook/musicgen-melody",
+    label: "MusicGen Melody · 1.5B · L4/A100 · Melodic",
+    gating: "ungated",
+    gpu: "L4 / A100",
+    vram: "8 GB VRAM",
+    formula: "1.5B Melody · 32 kHz Stereo WAV",
+  },
+];
+
+const VIDEO_RESOLUTIONS = ["512x320", "640x384", "512x512", "768x512", "832x480"] as const;
+const VIDEO_FRAME_COUNTS = [17, 25, 41, 49] as const;
+
+interface VideoModelFormulaOption extends ModelFormulaOption {
+  defaultResolution: (typeof VIDEO_RESOLUTIONS)[number];
+  defaultFrames: (typeof VIDEO_FRAME_COUNTS)[number];
+  defaultSteps: number;
+}
+
+const VIDEO_MODELS: NonEmptyModels<VideoModelFormulaOption> = [
+  {
+    id: "Lightricks/LTX-Video",
+    label: "LTX-Video (2B DiT · L4 · Fast)",
+    gating: "ungated",
+    gpu: "L4 / A100",
+    vram: "12 GB VRAM",
+    formula: "18 steps · Diffusers LTXPipeline · H.264 MP4",
+    defaultResolution: "512x320",
+    defaultFrames: 25,
+    defaultSteps: 18,
+  },
+  {
+    id: "Lightricks/LTX-Video-0.9.5",
+    label: "LTX-Video 0.9.5 (2B DiT · L4 · Refined)",
+    gating: "ungated",
+    gpu: "L4 / A100",
+    vram: "16 GB VRAM",
+    formula: "24 steps · Diffusers LTXPipeline · H.264 MP4",
+    defaultResolution: "768x512",
+    defaultFrames: 25,
+    defaultSteps: 24,
+  },
+  {
+    id: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+    label: "Wan 2.1 1.3B (T4/L4 · Natural Motion)",
+    gating: "ungated",
+    gpu: "T4 / L4",
+    vram: "10 GB VRAM",
+    formula: "28 steps · Diffusers WanPipeline · H.264 MP4",
+    defaultResolution: "832x480",
+    defaultFrames: 25,
+    defaultSteps: 28,
+  },
+  {
+    id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+    label: "Wan 2.2 5B TI2V (L4/A100/G4 · High Detail)",
+    gating: "ungated",
+    gpu: "L4 / A100 / G4",
+    vram: "24 GB VRAM",
+    formula: "30 steps · Diffusers WanPipeline · H.264 MP4",
+    defaultResolution: "832x480",
+    defaultFrames: 41,
+    defaultSteps: 30,
+  },
+];
 
 const VISION_PROMPT_CHIPS = [
   {
@@ -103,26 +220,252 @@ const VISION_PROMPT_CHIPS = [
   },
 ];
 
-const VISION_MODELS = [
-  "Qwen/Qwen2.5-VL-3B-Instruct",
-  "Qwen/Qwen2.5-VL-7B-Instruct",
-  "huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated",
-] as const;
+const VISION_REGULAR_MODELS: NonEmptyModels = [
+  {
+    id: "Qwen/Qwen2.5-VL-3B-Instruct",
+    label: "Qwen2.5-VL 3B · T4/L4 · Fast OCR & QA",
+    gating: "ungated",
+    gpu: "T4 / L4",
+    vram: "8 GB VRAM",
+    formula: "3B VLM · Fast multimodal",
+  },
+  {
+    id: "Qwen/Qwen3-VL-4B-Instruct",
+    label: "Qwen3-VL 4B · T4/L4 · UI & Doc Audit",
+    gating: "ungated",
+    gpu: "T4 / L4",
+    vram: "10 GB VRAM",
+    formula: "4B VLM · Sharp OCR & reasoning",
+  },
+  {
+    id: "Qwen/Qwen3-VL-8B-Instruct",
+    label: "Qwen3-VL 8B · L4/A100 · High Accuracy",
+    gating: "ungated",
+    gpu: "L4 / A100",
+    vram: "18 GB VRAM",
+    formula: "8B VLM · Flagship visual QA",
+  },
+  {
+    id: "LiquidAI/LFM2-VL-1.6B",
+    label: "LFM2-VL 1.6B · T4/L4 · Ultra-fast",
+    gating: "ungated",
+    gpu: "T4 / L4",
+    vram: "4 GB VRAM",
+    formula: "1.6B Hybrid VLM · Low latency",
+  },
+  {
+    id: "LiquidAI/LFM2-VL-3B",
+    label: "LFM2-VL 3B · T4/L4 · Compact VLM",
+    gating: "ungated",
+    gpu: "T4 / L4",
+    vram: "7 GB VRAM",
+    formula: "3B Hybrid VLM · Balanced",
+  },
+  {
+    id: "thinkingmachines/Inkling-2-Mini",
+    label: "Inkling 2 Mini (26B MoE NVFP4) · A100/G4",
+    gating: "ungated",
+    gpu: "A100 / G4",
+    vram: "18 GB VRAM",
+    formula: "26B MoE Multimodal NVFP4",
+  },
+];
 
-const CHAT_STANDARD_MODELS = [
-  "Qwen/Qwen2.5-7B-Instruct",
-  "Qwen/Qwen2.5-3B-Instruct",
-  "Qwen/Qwen2.5-1.5B-Instruct",
-] as const;
+const VISION_ABLITERATED_MODELS: readonly ModelFormulaOption[] = [
+  {
+    id: "huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated",
+    label: "Qwen3-VL 8B Abliterated · L4/A100",
+    gating: "ungated",
+    abliterated: true,
+    gpu: "L4 / A100",
+    vram: "18 GB VRAM",
+    formula: "8B Uncensored VLM",
+  },
+  {
+    id: "huihui-ai/Qwen2.5-VL-7B-Instruct-abliterated",
+    label: "Qwen2.5-VL 7B Abliterated · L4/A100",
+    gating: "ungated",
+    abliterated: true,
+    gpu: "L4 / A100",
+    vram: "16 GB VRAM",
+    formula: "7B Uncensored VLM",
+  },
+];
 
-const CHAT_ABLITERATED_MODELS = [
-  "huihui-ai/Qwen3-8B-abliterated",
-  "huihui-ai/Qwen3-4B-abliterated",
-  "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3",
-  "OehmJoa/Llama-3.2-3B-Instruct-abliterated",
-] as const;
+const ALL_VISION_MODELS: readonly ModelFormulaOption[] = [
+  ...VISION_REGULAR_MODELS,
+  ...VISION_ABLITERATED_MODELS,
+];
+
+const CHAT_LIQUID_INKLING_MODELS: readonly ModelFormulaOption[] = [
+  {
+    id: "LiquidAI/LFM2.5-1.2B-Instruct",
+    label: "LFM2.5 1.2B · T4/L4 · Ultra-fast",
+    gating: "ungated",
+    gpu: "T4 / L4",
+    vram: "3 GB VRAM",
+    formula: "Hybrid LFM2.5 · Streaming SSE",
+  },
+  {
+    id: "LiquidAI/LFM2.5-2.6B",
+    label: "LFM2.5 2.6B · T4/L4",
+    gating: "ungated",
+    gpu: "T4 / L4",
+    vram: "6 GB VRAM",
+    formula: "Hybrid LFM2.5 · Streaming SSE",
+  },
+  {
+    id: "LiquidAI/LFM2.5-24B-A2B",
+    label: "LFM2.5 24B MoE (2B active) · A100/G4",
+    gating: "ungated",
+    gpu: "A100 / G4",
+    vram: "24 GB VRAM",
+    formula: "24B MoE (2B active) · Streaming SSE",
+  },
+  {
+    id: "thinkingmachines/Inkling-2-Mini",
+    label: "Inkling 2 Mini (26B MoE NVFP4) · A100/G4",
+    gating: "ungated",
+    gpu: "A100 / G4",
+    vram: "18 GB VRAM",
+    formula: "26B MoE NVFP4 · Streaming SSE",
+  },
+];
+
+const CHAT_STANDARD_MODELS: NonEmptyModels = [
+  {
+    id: "Qwen/Qwen3-8B",
+    label: "Qwen3 8B · L4/A100",
+    gating: "ungated",
+    gpu: "L4 / A100",
+    vram: "18 GB VRAM",
+    formula: "Streaming SSE",
+  },
+  {
+    id: "Qwen/Qwen3-4B",
+    label: "Qwen3 4B · T4/L4",
+    gating: "ungated",
+    gpu: "T4 / L4",
+    vram: "10 GB VRAM",
+    formula: "Streaming SSE",
+  },
+  {
+    id: "Qwen/Qwen2.5-7B-Instruct",
+    label: "Qwen2.5 7B · L4/A100",
+    gating: "ungated",
+    gpu: "L4 / A100",
+    vram: "16 GB VRAM",
+    formula: "Streaming SSE",
+  },
+  {
+    id: "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+    label: "DeepSeek-R1 Distill 7B · L4/A100",
+    gating: "ungated",
+    gpu: "L4 / A100",
+    vram: "16 GB VRAM",
+    formula: "Reasoning CoT · Streaming SSE",
+  },
+];
+
+const CHAT_ABLITERATED_MODELS: readonly ModelFormulaOption[] = [
+  {
+    id: "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
+    label: "Qwen3 8B Abliterated v2 · L4/A100",
+    gating: "ungated",
+    abliterated: true,
+    gpu: "L4 / A100",
+    vram: "18 GB VRAM",
+    formula: "Streaming SSE",
+  },
+  {
+    id: "huihui-ai/Huihui-Qwen3.5-4B-abliterated",
+    label: "Qwen3.5 4B Abliterated · T4/L4",
+    gating: "ungated",
+    abliterated: true,
+    gpu: "T4 / L4",
+    vram: "10 GB VRAM",
+    formula: "Streaming SSE",
+  },
+  {
+    id: "PhillyLabs/LFM2.5-2.6B-UNCENSORED-ABLITERATED-PHILADELPHIA-CLASS",
+    label: "LFM2.5 2.6B Abliterated · T4/L4",
+    gating: "ungated",
+    abliterated: true,
+    gpu: "T4 / L4",
+    vram: "6 GB VRAM",
+    formula: "Hybrid LFM2.5 · Streaming SSE",
+  },
+  {
+    id: "mlabonne/gemma-3-4b-it-abliterated",
+    label: "Gemma 3 4B Abliterated · T4/L4",
+    gating: "ungated",
+    abliterated: true,
+    gpu: "T4 / L4",
+    vram: "10 GB VRAM",
+    formula: "Streaming SSE",
+  },
+  {
+    id: "OehmJoa/Llama-3.2-3B-Instruct-abliterated",
+    label: "Llama 3.2 3B Abliterated · T4/L4",
+    gating: "ungated",
+    abliterated: true,
+    gpu: "T4 / L4",
+    vram: "8 GB VRAM",
+    formula: "Streaming SSE",
+  },
+  {
+    id: "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3",
+    label: "Qwen2.5 0.5B Abliterated · CPU/T4",
+    gating: "ungated",
+    abliterated: true,
+    gpu: "CPU / T4",
+    vram: "2 GB VRAM",
+    formula: "Ultra-light · Streaming SSE",
+  },
+];
+
+const ALL_CHAT_MODELS: readonly ModelFormulaOption[] = [
+  ...CHAT_LIQUID_INKLING_MODELS,
+  ...CHAT_STANDARD_MODELS,
+  ...CHAT_ABLITERATED_MODELS,
+];
+
+const CUSTOM_CHAT_FORMULA: ModelFormulaOption = {
+  id: "",
+  label: "Custom HF model…",
+  gating: "ungated",
+  gpu: "Auto GPU",
+  vram: "Depends on weights",
+  formula: "Custom HF repo · Streaming SSE",
+};
 
 const CUSTOM_MODEL_SENTINEL = "__custom__";
+
+function ModelFormulaStrip({
+  model,
+  customRepoId,
+}: {
+  model: ModelFormulaOption;
+  customRepoId?: string;
+}) {
+  const repoId = customRepoId !== undefined ? customRepoId : model.id;
+  return (
+    <div className="model-formula-strip" data-testid="model-formula-strip">
+      <span className={`formula-pill ${model.gating === "gated" ? "gated" : "ok"}`}>
+        {model.gating === "gated" ? "Needs HF_TOKEN" : "Ungated"}
+      </span>
+      {model.abliterated && <span className="formula-pill abliterated">Abliterated</span>}
+      <span className="formula-meta">
+        {model.gpu} · {model.vram} · {model.formula}
+      </span>
+      {repoId && (
+        <code className="formula-repo" title={repoId}>
+          {repoId}
+        </code>
+      )}
+    </div>
+  );
+}
 
 function findActiveSession(sessions: SessionRecord[], recipeId: string): SessionRecord | undefined {
   return sessions.find(
@@ -174,6 +517,7 @@ export function GenAiStudio({
   const [imgPrompt, setImgPrompt] = useState(
     "A cinematic editorial photo of a glowing GPU forge in a minimalist studio",
   );
+  const [imgModel, setImgModel] = useState<string>(IMAGE_MODELS[0].id);
   const [imgSize, setImgSize] = useState("1024x1024");
   const [imgLoading, setImgLoading] = useState(false);
   const [imgError, setImgError] = useState<string | null>(null);
@@ -185,7 +529,7 @@ export function GenAiStudio({
     "Chill lo-fi hip-hop beats with warm vinyl crackle, mellow Rhodes electric piano, and soft boom-bap drums",
   );
   const [musicDuration, setMusicDuration] = useState(8);
-  const [musicModel, setMusicModel] = useState<string>(MUSIC_MODELS[0]);
+  const [musicModel, setMusicModel] = useState<string>(MUSIC_MODELS[0].id);
   const [musicLoading, setMusicLoading] = useState(false);
   const [musicError, setMusicError] = useState<string | null>(null);
   const [musicResult, setMusicResult] = useState<MusicGenerationResult | null>(null);
@@ -195,9 +539,10 @@ export function GenAiStudio({
     "Slow cinematic dolly shot across a sunlit alpine lake at dawn with soft mist rising over glassy water",
   );
   const [videoNegPrompt, setVideoNegPrompt] = useState("");
-  const [videoResolution, setVideoResolution] = useState<string>(VIDEO_RESOLUTIONS[0]);
-  const [videoFrames, setVideoFrames] = useState<number>(VIDEO_FRAME_COUNTS[1]);
-  const [videoSteps, setVideoSteps] = useState(18);
+  const [videoModel, setVideoModel] = useState<string>(VIDEO_MODELS[0].id);
+  const [videoResolution, setVideoResolution] = useState<string>(VIDEO_MODELS[0].defaultResolution);
+  const [videoFrames, setVideoFrames] = useState<number>(VIDEO_MODELS[0].defaultFrames);
+  const [videoSteps, setVideoSteps] = useState<number>(VIDEO_MODELS[0].defaultSteps);
   const [videoLoading, setVideoLoading] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [videoResult, setVideoResult] = useState<VideoGenerationResult | null>(null);
@@ -210,7 +555,7 @@ export function GenAiStudio({
   const [visionPrompt, setVisionPrompt] = useState(
     "Describe this image in detail, including subjects, setting, lighting, colors, and composition.",
   );
-  const [visionModel, setVisionModel] = useState<string>(VISION_MODELS[0]);
+  const [visionModel, setVisionModel] = useState<string>(VISION_REGULAR_MODELS[0].id);
   const [visionLoading, setVisionLoading] = useState(false);
   const [visionError, setVisionError] = useState<string | null>(null);
   const [visionResult, setVisionResult] = useState<VisionAnalysisResult | null>(null);
@@ -239,7 +584,7 @@ export function GenAiStudio({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // LLM Chat state
-  const [chatModelSelect, setChatModelSelect] = useState<string>(CHAT_STANDARD_MODELS[0]);
+  const [chatModelSelect, setChatModelSelect] = useState<string>(CHAT_STANDARD_MODELS[0].id);
   const [customChatModel, setCustomChatModel] = useState("");
   const [chatInput, setChatInput] = useState("");
   const [chatLoading, setChatLoading] = useState(false);
@@ -250,8 +595,18 @@ export function GenAiStudio({
 
   const effectiveChatModel =
     chatModelSelect === CUSTOM_MODEL_SENTINEL
-      ? customChatModel.trim() || CHAT_STANDARD_MODELS[0]
+      ? customChatModel.trim() || CHAT_STANDARD_MODELS[0].id
       : chatModelSelect;
+
+  const selectedImageFormula = IMAGE_MODELS.find((m) => m.id === imgModel) ?? IMAGE_MODELS[0];
+  const selectedMusicFormula = MUSIC_MODELS.find((m) => m.id === musicModel) ?? MUSIC_MODELS[0];
+  const selectedVideoFormula = VIDEO_MODELS.find((m) => m.id === videoModel) ?? VIDEO_MODELS[0];
+  const selectedVisionFormula =
+    ALL_VISION_MODELS.find((m) => m.id === visionModel) ?? VISION_REGULAR_MODELS[0];
+  const selectedChatFormula =
+    chatModelSelect === CUSTOM_MODEL_SENTINEL
+      ? CUSTOM_CHAT_FORMULA
+      : (ALL_CHAT_MODELS.find((m) => m.id === chatModelSelect) ?? CHAT_STANDARD_MODELS[0]);
 
   const anyLoading =
     imgLoading ||
@@ -346,13 +701,27 @@ export function GenAiStudio({
     setVisionError(null);
   }
 
+  function handleVideoModelChange(nextModelId: string) {
+    setVideoModel(nextModelId);
+    const spec = VIDEO_MODELS.find((m) => m.id === nextModelId);
+    if (spec) {
+      setVideoResolution(spec.defaultResolution);
+      setVideoFrames(spec.defaultFrames);
+      setVideoSteps(spec.defaultSteps);
+    }
+  }
+
   async function handleGenerateImage(e: React.FormEvent) {
     e.preventDefault();
     if (!imgPrompt.trim()) return;
     setImgLoading(true);
     setImgError(null);
     try {
-      const result = await generateImage({ prompt: imgPrompt.trim(), size: imgSize });
+      const result = await generateImage({
+        prompt: imgPrompt.trim(),
+        size: imgSize,
+        model: imgModel,
+      });
       const items: GalleryItem[] = result.data
         .map((d, idx) => {
           const src = d.url ?? (d.b64_json ? `data:image/png;base64,${d.b64_json}` : "");
@@ -411,6 +780,7 @@ export function GenAiStudio({
         height,
         numFrames: videoFrames,
         steps: videoSteps,
+        model: videoModel,
       });
       setVideoResult(res);
       reloadArchived();
@@ -662,7 +1032,7 @@ export function GenAiStudio({
               <div>
                 <h2 className="card-title">Image Generation</h2>
                 <p className="card-sub">
-                  <code>image-flux</code> · FLUX.1-schnell (L4/A100) / SDXL-Turbo (T4) · 1.24–2.33
+                  <code>image-flux</code> · Z-Image-Turbo · FLUX.1-schnell · SDXL-Turbo · 1.24–2.33
                   CU/hr
                 </p>
               </div>
@@ -678,6 +1048,23 @@ export function GenAiStudio({
             )}
 
             <form className="form-stack" onSubmit={(e) => void handleGenerateImage(e)}>
+              <div className="field">
+                <label htmlFor="img-model">Model &amp; Formula</label>
+                <select
+                  id="img-model"
+                  className="select"
+                  value={imgModel}
+                  onChange={(e) => setImgModel(e.target.value)}
+                >
+                  {IMAGE_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+                <ModelFormulaStrip model={selectedImageFormula} />
+              </div>
+
               <div className="field">
                 <label htmlFor="img-prompt">Prompt</label>
                 <textarea
@@ -842,7 +1229,7 @@ export function GenAiStudio({
               </div>
 
               <div className="field">
-                <label htmlFor="music-model">Model</label>
+                <label htmlFor="music-model">Model &amp; Formula</label>
                 <select
                   id="music-model"
                   className="select"
@@ -850,11 +1237,12 @@ export function GenAiStudio({
                   onChange={(e) => setMusicModel(e.target.value)}
                 >
                   {MUSIC_MODELS.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
+                    <option key={m.id} value={m.id}>
+                      {m.label}
                     </option>
                   ))}
                 </select>
+                <ModelFormulaStrip model={selectedMusicFormula} />
               </div>
 
               <button type="submit" className="btn btn-primary" disabled={musicLoading}>
@@ -967,7 +1355,8 @@ export function GenAiStudio({
               <div>
                 <h2 className="card-title">Video Generation</h2>
                 <p className="card-sub">
-                  <code>video-gen</code> · Text-to-Video on L4/A100/G4 · POST /api/generate/video
+                  <code>video-gen</code> · LTX-Video &amp; Wan 2.1/2.2 on T4/L4/A100/G4 · POST
+                  /api/generate/video
                 </p>
               </div>
               <span className={`badge ${videoSession ? "ok" : "accent"}`}>
@@ -982,6 +1371,23 @@ export function GenAiStudio({
             )}
 
             <form className="form-stack" onSubmit={(e) => void handleGenerateVideo(e)}>
+              <div className="field">
+                <label htmlFor="video-model">Video Model &amp; Formula</label>
+                <select
+                  id="video-model"
+                  className="select"
+                  value={videoModel}
+                  onChange={(e) => handleVideoModelChange(e.target.value)}
+                >
+                  {VIDEO_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+                <ModelFormulaStrip model={selectedVideoFormula} />
+              </div>
+
               <div className="field">
                 <label htmlFor="video-prompt">Video Prompt</label>
                 <textarea
@@ -1051,8 +1457,8 @@ export function GenAiStudio({
                   id="video-steps"
                   className="range-input"
                   type="range"
-                  min={12}
-                  max={30}
+                  min={10}
+                  max={50}
                   step={1}
                   value={videoSteps}
                   onChange={(e) => setVideoSteps(Number.parseInt(e.target.value, 10) || 18)}
@@ -1184,8 +1590,8 @@ export function GenAiStudio({
               <div>
                 <h2 className="card-title">Vision Analysis (VLM)</h2>
                 <p className="card-sub">
-                  <code>vision-vlm</code> · Qwen-VL Multimodal on T4/L4/A100 · POST
-                  /api/generate/vision
+                  <code>vision-vlm</code> · Qwen-VL · LFM2-VL · Inkling-2-Mini (Regular &amp;
+                  Abliterated) · POST /api/generate/vision
                 </p>
               </div>
               <span className={`badge ${visionSession ? "ok" : "accent"}`}>
@@ -1328,19 +1734,29 @@ export function GenAiStudio({
               </div>
 
               <div className="field">
-                <label htmlFor="vision-model">Vision Model</label>
+                <label htmlFor="vision-model">Vision Model &amp; Formula</label>
                 <select
                   id="vision-model"
                   className="select"
                   value={visionModel}
                   onChange={(e) => setVisionModel(e.target.value)}
                 >
-                  {VISION_MODELS.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
+                  <optgroup label="Regular VLMs">
+                    {VISION_REGULAR_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Abliterated / Uncensored VLMs">
+                    {VISION_ABLITERATED_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
                 </select>
+                <ModelFormulaStrip model={selectedVisionFormula} />
               </div>
 
               <button
@@ -1829,46 +2245,61 @@ export function GenAiStudio({
             </div>
           </div>
 
-          <div className="chat-model-bar">
-            <label htmlFor="chat-model-select" className="chat-model-label">
-              Model
-            </label>
-            <select
-              id="chat-model-select"
-              className="select chat-model-select"
-              value={chatModelSelect}
-              onChange={(e) => setChatModelSelect(e.target.value)}
-            >
-              <optgroup label="Standard Models">
-                {CHAT_STANDARD_MODELS.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="Abliterated / Uncensored">
-                {CHAT_ABLITERATED_MODELS.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="Custom">
-                <option value={CUSTOM_MODEL_SENTINEL}>Custom HF model…</option>
-              </optgroup>
-            </select>
+          <div className="chat-model-panel">
+            <div className="chat-model-bar">
+              <label htmlFor="chat-model-select" className="chat-model-label">
+                Model
+              </label>
+              <select
+                id="chat-model-select"
+                className="select chat-model-select"
+                value={chatModelSelect}
+                onChange={(e) => setChatModelSelect(e.target.value)}
+              >
+                <optgroup label="Liquid AI & Inkling (2026 Architectures)">
+                  {CHAT_LIQUID_INKLING_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Standard Open-Weight LLMs">
+                  {CHAT_STANDARD_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Abliterated / Uncensored (Ungated)">
+                  {CHAT_ABLITERATED_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Custom">
+                  <option value={CUSTOM_MODEL_SENTINEL}>Custom HF model…</option>
+                </optgroup>
+              </select>
 
-            {chatModelSelect === CUSTOM_MODEL_SENTINEL && (
-              <input
-                id="chat-model-input"
-                className="input input-compact"
-                style={{ maxWidth: 320 }}
-                value={customChatModel}
-                onChange={(e) => setCustomChatModel(e.target.value)}
-                placeholder="org/repo-name (e.g. mistralai/Mistral-7B-Instruct-v0.3)"
-                aria-label="Custom Hugging Face model ID"
-              />
-            )}
+              {chatModelSelect === CUSTOM_MODEL_SENTINEL && (
+                <input
+                  id="chat-model-input"
+                  className="input input-compact"
+                  style={{ maxWidth: 320 }}
+                  value={customChatModel}
+                  onChange={(e) => setCustomChatModel(e.target.value)}
+                  placeholder="org/repo-name (e.g. mistralai/Mistral-7B-Instruct-v0.3)"
+                  aria-label="Custom Hugging Face model ID"
+                />
+              )}
+            </div>
+            <ModelFormulaStrip
+              model={selectedChatFormula}
+              customRepoId={
+                chatModelSelect === CUSTOM_MODEL_SENTINEL ? effectiveChatModel : undefined
+              }
+            />
           </div>
 
           {chatError && <div className="banner error">{chatError}</div>}

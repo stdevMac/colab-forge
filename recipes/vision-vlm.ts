@@ -29,15 +29,47 @@ export const CURATED_VISION_MODELS: readonly CuratedVisionModel[] = [
     category: "standard",
     minVramGb: 12,
     recommendedGpu: "T4",
-    note: "Compact, accurate 3B vision-language model fitting comfortably on T4/L4 (default).",
+    note: "Compact, accurate 3B vision-language model fitting comfortably on T4/L4 (default, ungated).",
   },
   {
-    id: "Qwen/Qwen2.5-VL-7B-Instruct",
-    label: "Qwen 2.5 VL 7B Instruct",
+    id: "Qwen/Qwen3-VL-4B-Instruct",
+    label: "Qwen 3 VL 4B Instruct",
     category: "standard",
-    minVramGb: 18,
+    minVramGb: 12,
+    recommendedGpu: "T4",
+    note: "Next-gen Qwen3-VL 4B multimodal model with strong OCR and reasoning on T4/L4 (ungated).",
+  },
+  {
+    id: "Qwen/Qwen3-VL-8B-Instruct",
+    label: "Qwen 3 VL 8B Instruct",
+    category: "standard",
+    minVramGb: 20,
     recommendedGpu: "L4",
-    note: "High-accuracy 7B vision-language model for detailed OCR, diagrams, and reasoning.",
+    note: "High-accuracy Qwen3-VL 8B multimodal model for diagrams, OCR, and visual reasoning (ungated).",
+  },
+  {
+    id: "LiquidAI/LFM2-VL-1.6B",
+    label: "Liquid AI LFM2-VL 1.6B",
+    category: "standard",
+    minVramGb: 6,
+    recommendedGpu: "T4",
+    note: "Ultra-fast Liquid AI 1.6B hybrid vision-language model for T4/edge GPUs (ungated).",
+  },
+  {
+    id: "LiquidAI/LFM2-VL-3B",
+    label: "Liquid AI LFM2-VL 3B",
+    category: "standard",
+    minVramGb: 8,
+    recommendedGpu: "T4",
+    note: "Fast Liquid AI 3B multimodal VLM with strong visual QA on T4/L4 (ungated).",
+  },
+  {
+    id: "thinkingmachines/Inkling-2-Mini",
+    label: "Thinking Machines Inkling 2 Mini",
+    category: "standard",
+    minVramGb: 32,
+    recommendedGpu: "A100",
+    note: "Thinking Machines 26.4B (3.4B active) multimodal looped MoE in NVFP4/MXFP8 (ungated).",
   },
   {
     id: "huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated",
@@ -45,7 +77,15 @@ export const CURATED_VISION_MODELS: readonly CuratedVisionModel[] = [
     category: "abliterated",
     minVramGb: 20,
     recommendedGpu: "L4",
-    note: "Uncensored Qwen3-VL 8B multimodal instruct model for L4/A100 GPUs.",
+    note: "Uncensored Qwen3-VL 8B multimodal instruct model for L4/A100 GPUs (ungated).",
+  },
+  {
+    id: "huihui-ai/Qwen2.5-VL-7B-Instruct-abliterated",
+    label: "Qwen 2.5 VL 7B Abliterated",
+    category: "abliterated",
+    minVramGb: 18,
+    recommendedGpu: "L4",
+    note: "Uncensored Qwen2.5-VL 7B multimodal instruct model for L4/A100 GPUs (ungated).",
   },
 ];
 
@@ -77,7 +117,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException
 from PIL import Image
 from pydantic import BaseModel
-from transformers import AutoModelForImageTextToText, AutoProcessor
+from transformers import AutoConfig, AutoModelForImageTextToText, AutoProcessor
 
 ${watchdogCode}
 
@@ -145,11 +185,19 @@ def _load_model():
         and torch.cuda.get_device_capability(0)[0] >= 8
         and torch.cuda.is_bf16_supported()
     )
-    dtype = torch.bfloat16 if use_bf16 else (torch.float16 if has_cuda else torch.float32)
+    dtype: Any = torch.bfloat16 if use_bf16 else (torch.float16 if has_cuda else torch.float32)
 
     proc_kwargs: dict[str, Any] = {"trust_remote_code": TRUST_REMOTE_CODE}
     if hf_token:
         proc_kwargs["token"] = hf_token
+
+    try:
+        cfg = AutoConfig.from_pretrained(MODEL_ID, **proc_kwargs)
+        if getattr(cfg, "quantization_config", None) is not None:
+            dtype = "auto"
+    except Exception:
+        pass
+
     processor = AutoProcessor.from_pretrained(MODEL_ID, **proc_kwargs)
 
     try:
@@ -247,19 +295,38 @@ def analyze_image(req: VisionAnalyzeRequest):
             ],
         }
     ]
-    text_prompt = processor.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=True,
-    )
-    inputs = processor(
-        text=[text_prompt],
-        images=[pil_img],
-        padding=True,
-        return_tensors="pt",
-    )
+    inputs: Any = None
+    try:
+        text_prompt = processor.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        candidate = processor(
+            text=[text_prompt],
+            images=[pil_img],
+            padding=True,
+            return_tensors="pt",
+        )
+        if hasattr(candidate, "keys") and "input_ids" in candidate:
+            inputs = candidate
+    except Exception:
+        inputs = None
+
+    if inputs is None:
+        inputs = processor.apply_chat_template(
+            messages,
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+        )
+
     device = next(model.parameters()).device
-    inputs = inputs.to(device)
+    if hasattr(inputs, "to"):
+        inputs = inputs.to(device)
+    else:
+        inputs = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()}
 
     do_sample = float(req.temperature) > 0.0
     gen_kwargs: dict[str, Any] = {
@@ -286,7 +353,8 @@ def analyze_image(req: VisionAnalyzeRequest):
 
     input_len = int(inputs["input_ids"].shape[-1])
     generated_ids = output_ids[:, input_len:]
-    decoded = processor.batch_decode(
+    decoder = processor if hasattr(processor, "batch_decode") else getattr(processor, "tokenizer", processor)
+    decoded = decoder.batch_decode(
         generated_ids,
         skip_special_tokens=True,
         clean_up_tokenization_spaces=False,
@@ -311,12 +379,12 @@ if __name__ == "__main__":
 export const visionVlmRecipe = defineRecipe({
   spec: {
     id: "vision-vlm",
-    name: "Qwen Vision-Language Model (VLM)",
+    name: "Vision-Language Model (Qwen-VL / LFM2-VL / Inkling)",
     description:
-      "Serves a FastAPI vision-language worker using Qwen2.5-VL / Qwen3-VL (transformers) for multimodal image analysis on L4/T4/A100 GPUs.",
+      "Serves a FastAPI vision-language worker supporting Qwen2.5-VL, Qwen3-VL, Liquid AI LFM2-VL, and Inkling-2-Mini (transformers) for multimodal image analysis on L4/T4/A100/G4 GPUs.",
     kind: "service",
     capability: "vision",
-    gpuPreferences: ["L4", "T4", "A100"],
+    gpuPreferences: ["L4", "T4", "A100", "G4"],
     minVramGb: 12,
     packages: ["qwen-vl-utils", "accelerate"],
     remotePort: 8096,

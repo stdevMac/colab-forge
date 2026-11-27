@@ -23,6 +23,7 @@ import {
   DEFAULT_DAEMON_PORT,
   DEFAULT_REMOTE_PORT,
   type DaemonStatus,
+  GPU_SPECS,
   type GpuTier,
   type JobLogEntry,
   type JobLogStream,
@@ -393,6 +394,7 @@ export class Orchestrator {
 
     const existing = this.findReadyService(recipeId);
     let sessionToStop: string | null = null;
+    let sessionToHotSwap: ManagedSession | null = null;
     if (existing) {
       const overCap = this.costGuard.isSessionOverCap(existing.record);
       const modelMismatch = this.hasModelMismatch(existing.record, opts.params);
@@ -416,15 +418,27 @@ export class Orchestrator {
         );
       }
 
-      sessionToStop = existing.record.name;
+      const requestedGpus = opts.gpuPreferences;
+      const gpuCompatible =
+        !requestedGpus || requestedGpus.length === 0 || requestedGpus.includes(existing.record.gpu);
+
+      if (!overCap && modelMismatch && gpuCompatible && existing.tunnel?.isOpen()) {
+        sessionToHotSwap = existing;
+      } else {
+        sessionToStop = existing.record.name;
+      }
     }
 
-    // Register the in-flight slot synchronously BEFORE awaiting stopSession/bootService
-    // so concurrent callers serialize cleanly onto the same teardown + reboot cycle.
+    // Register the in-flight slot synchronously BEFORE awaiting hotSwap/stopSession/bootService
+    // so concurrent callers serialize cleanly onto the same switch or reboot cycle.
     const abortController = new AbortController();
-    const sessionName = `cf-${recipe.spec.id}-${ulid().slice(-8).toLowerCase()}`;
+    const sessionName =
+      sessionToHotSwap?.record.name ?? `cf-${recipe.spec.id}-${ulid().slice(-8).toLowerCase()}`;
 
     const bootPromise = (async () => {
+      if (sessionToHotSwap) {
+        return this.hotSwapService(sessionToHotSwap, recipe, opts, abortController);
+      }
       if (sessionToStop) {
         await this.stopSession(sessionToStop);
       }
@@ -1013,33 +1027,37 @@ export class Orchestrator {
       };
 
       const bootstrapScript = recipe.buildBootstrapScript(validatedParams, ctx);
-      if (bootstrapScript.trim().length > 0) {
-        const bootRes = await this.provider.runRemoteScript(sessionName, bootstrapScript, {
-          signal,
-          env,
-        });
-        if (bootRes.exitCode !== 0) {
-          throw new Error(
-            this.redactText(
-              `Bootstrap failed for ${recipe.spec.id} (exit ${bootRes.exitCode}): ${bootRes.stderr || bootRes.stdout}`,
-              envSecrets,
-            ),
-          );
-        }
-      }
-
-      record.stage = "starting-worker";
       const runScript = recipe.buildRunScript(validatedParams, ctx);
-      if (runScript.trim().length > 0) {
-        const runRes = await this.provider.runRemoteScript(sessionName, runScript, {
+      const combinedBootScript = [bootstrapScript, runScript]
+        .filter((s) => s.trim().length > 0)
+        .join("\n\n");
+
+      if (combinedBootScript.length > 0) {
+        record.stage = "starting-worker";
+        let bootRes = await this.provider.runRemoteScript(sessionName, combinedBootScript, {
           background: true,
           signal,
           env,
         });
-        if (runRes.exitCode !== 0) {
+        // Retry once on transient Colab SSH proxy handoff (exit 255 / 429)
+        if (
+          bootRes.exitCode === 255 &&
+          !signal.aborted &&
+          /banner exchange|already-active ssh|connection closed|timed out/i.test(
+            `${bootRes.stdout}\n${bootRes.stderr}`,
+          )
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 2500));
+          bootRes = await this.provider.runRemoteScript(sessionName, combinedBootScript, {
+            background: true,
+            signal,
+            env,
+          });
+        }
+        if (bootRes.exitCode !== 0) {
           throw new Error(
             this.redactText(
-              `Worker startup failed for ${recipe.spec.id} (exit ${runRes.exitCode}): ${runRes.stderr || runRes.stdout}`,
+              `Worker startup failed for ${recipe.spec.id} (exit ${bootRes.exitCode}): ${bootRes.stderr || bootRes.stdout}`,
               envSecrets,
             ),
           );
@@ -1052,6 +1070,9 @@ export class Orchestrator {
           retryable: false,
         });
       }
+
+      // Brief pause so google-colab-cli releases the previous single-slot SSH proxy before opening the tunnel
+      await new Promise((resolve) => setTimeout(resolve, 1500));
 
       record.stage = "opening-tunnel";
       const tunnel = await this.provider.openTunnel(sessionName, remotePort, undefined, {
@@ -1085,17 +1106,201 @@ export class Orchestrator {
 
       return this.snapshotSession(managed);
     } catch (err) {
+      let finalErr: unknown = err;
       record.status = "error";
-      record.error = this.formatError(err);
       if (managed.tunnel) {
         await managed.tunnel.close().catch(() => undefined);
         managed.tunnel = undefined;
       }
+      if (provisioned && !isAbortError(err, signal)) {
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          const logRes = await this.provider.runRemoteScript(
+            sessionName,
+            "tail -n 35 /tmp/colab_forge_worker.log 2>/dev/null || true",
+            { timeoutMs: 12_000 },
+          );
+          const remoteLog = logRes.stdout.trim();
+          if (remoteLog) {
+            const baseMsg = err instanceof Error ? err.message : String(err);
+            finalErr = new Error(`${baseMsg}\nRemote worker log:\n${remoteLog}`);
+          }
+        } catch {
+          // Best-effort diagnostics only.
+        }
+      }
+      record.error = this.formatError(finalErr);
       if (provisioned || (provisionAttempted && isAbortError(err, signal))) {
         await this.provider.stop(sessionName).catch(() => undefined);
       }
       this.sessions.delete(sessionName);
       this.costGuard.invalidateUsageCache();
+      throw finalErr;
+    }
+  }
+
+  /**
+   * Hot-swaps the remote worker process on an already-warm Colab VM when the user
+   * switches models on the same service recipe (e.g. LFM2.5 -> Qwen3-Abliterated or
+   * Wan2.1 -> LTX-Video). Avoids burning a new Colab GPU assignment, preserves the
+   * remote Hugging Face disk cache, and eliminates rapid-spinup 503 cooldowns.
+   */
+  private async hotSwapService(
+    managed: ManagedSession,
+    recipe: RecipePlugin,
+    opts: EnsureServiceOptions,
+    abortController: AbortController,
+  ): Promise<SessionRecord> {
+    const signal = abortController.signal;
+    const record = managed.record;
+    const sessionName = record.name;
+
+    if (signal.aborted) {
+      throw new ProviderError("Model switch cancelled", { code: "CANCELLED", retryable: false });
+    }
+
+    const validatedParams = recipe.spec.paramsSchema.parse(opts.params ?? {}) as Record<
+      string,
+      unknown
+    >;
+    await recipe.preflight?.(validatedParams);
+
+    const { activeModel, configKey } = computeServiceConfig(validatedParams);
+    const remotePort = record.remotePort || recipe.spec.remotePort || DEFAULT_REMOTE_PORT;
+    const healthPath = recipe.spec.healthPath ?? "/health";
+    const idleTimeoutSec = opts.idleTimeoutSec ?? record.idleTimeoutSec;
+
+    record.status = "bootstrapping";
+    record.stage = "switching-model";
+    record.activeModel = activeModel;
+    record.configKey = configKey;
+    record.idleTimeoutSec = idleTimeoutSec;
+    this.bumpSessionActivity(record, Date.now());
+
+    try {
+      // google-colab-cli permits only ONE active `colab ssh --proxy-mode` connection
+      // per runtime at a time (HTTP 429 otherwise). Close the existing SSH tunnel first,
+      // wait briefly for Colab to release the SSH slot, run stop+bootstrap+start in ONE
+      // SSH invocation, and then re-open the tunnel.
+      if (managed.tunnel) {
+        await managed.tunnel.close().catch(() => undefined);
+        managed.tunnel = undefined;
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
+
+      const env = await this.buildRecipeEnv(validatedParams);
+      const envSecrets = Object.values(env);
+
+      // Cleanly terminate previous remote worker PID (never kill the SSH session's process group!)
+      const stopPrevScript = [
+        "set +e",
+        "if [ -f /tmp/colab_forge_worker.pid ]; then",
+        "  OLD_PID=$(cat /tmp/colab_forge_worker.pid 2>/dev/null || true)",
+        '  if [ -n "$OLD_PID" ] && [ "$OLD_PID" -gt 1 ] 2>/dev/null; then',
+        '    kill -TERM "$OLD_PID" 2>/dev/null || true',
+        "    for _i in 1 2 3 4 5; do",
+        '      kill -0 "$OLD_PID" 2>/dev/null || break',
+        "      sleep 1",
+        "    done",
+        '    kill -KILL "$OLD_PID" 2>/dev/null || true',
+        "  fi",
+        "  rm -f /tmp/colab_forge_worker.pid",
+        "fi",
+        "sleep 1",
+        "set -e",
+      ].join("\n");
+
+      const gpuSpec = GPU_SPECS[record.gpu];
+      const ctx: RecipeBuildContext = {
+        sessionName,
+        gpu: record.gpu,
+        vramGb: gpuSpec?.vramGb ?? 15.4,
+        remotePort,
+        idleTimeoutSec,
+        remoteWorkDir: `/content/colab-forge/${sessionName}`,
+        remoteOutputDir: recipe.remoteOutputDir ?? "/content/output",
+        env,
+      };
+
+      const bootstrapScript = recipe.buildBootstrapScript(validatedParams, ctx);
+      const runScript = recipe.buildRunScript(validatedParams, ctx);
+      const combinedSwapScript = [stopPrevScript, bootstrapScript, runScript]
+        .filter((s) => s.trim().length > 0)
+        .join("\n\n");
+
+      record.stage = "starting-worker";
+      let swapRes = await this.provider.runRemoteScript(sessionName, combinedSwapScript, {
+        background: true,
+        signal,
+        env,
+      });
+      if (
+        swapRes.exitCode === 255 &&
+        !signal.aborted &&
+        /banner exchange|already-active ssh|connection closed|timed out/i.test(
+          `${swapRes.stdout}\n${swapRes.stderr}`,
+        )
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        swapRes = await this.provider.runRemoteScript(sessionName, combinedSwapScript, {
+          background: true,
+          signal,
+          env,
+        });
+      }
+      if (swapRes.exitCode !== 0) {
+        throw new Error(
+          this.redactText(
+            `Model switch failed for ${recipe.spec.id} (exit ${swapRes.exitCode}): ${swapRes.stderr || swapRes.stdout}`,
+            envSecrets,
+          ),
+        );
+      }
+
+      if (signal.aborted) {
+        throw new ProviderError("Model switch cancelled", { code: "CANCELLED", retryable: false });
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+
+      record.stage = "opening-tunnel";
+      const tunnel = await this.provider.openTunnel(sessionName, remotePort, undefined, {
+        onDead: (reason) => {
+          this.handleTunnelDead(sessionName, reason);
+        },
+      });
+      managed.tunnel = tunnel;
+      record.localPort = tunnel.localPort;
+      record.endpoint = tunnel.url;
+
+      record.stage = "waiting-health";
+      const normalizedHealthPath = healthPath.startsWith("/") ? healthPath : `/${healthPath}`;
+      const baseUrl = managed.tunnel.url.replace(/\/$/, "");
+      const healthUrl = `${baseUrl}${normalizedHealthPath}`;
+      await this.waitForHealth(healthUrl, sessionName, signal);
+
+      const readyNowMs = Date.now();
+      record.status = "ready";
+      record.stage = "ready";
+      record.inFlightRequests = 0;
+      managed.bootReservedUntil = readyNowMs + BOOT_RESERVATION_MS;
+      record.lastActivityAt = new Date(readyNowMs).toISOString();
+      if (record.idleTimeoutSec > 0) {
+        record.idleDeadlineAt = new Date(readyNowMs + record.idleTimeoutSec * 1000).toISOString();
+      }
+      record.urls = {
+        base: managed.tunnel.url,
+        health: healthUrl,
+      };
+      this.logger.info(
+        { sessionName, recipeId: recipe.spec.id, activeModel, gpu: record.gpu },
+        "Hot-swapped model on existing warm Colab VM without re-provisioning",
+      );
+      return this.snapshotSession(managed);
+    } catch (err) {
+      record.status = "error";
+      record.error = this.formatError(err);
+      await this.stopSession(sessionName).catch(() => undefined);
       throw err;
     }
   }

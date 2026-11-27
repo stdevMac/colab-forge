@@ -2,16 +2,26 @@ import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EmbedServeParamsSchema, embedServeRecipe } from "../recipes/embed-serve.js";
 import {
+  CURATED_EMBED_MODELS,
+  EmbedServeParamsSchema,
+  embedServeRecipe,
+} from "../recipes/embed-serve.js";
+import {
+  CURATED_IMAGE_MODELS,
   DEFAULT_FLUX_MODEL,
   DEFAULT_SDXL_TURBO_MODEL,
+  DEFAULT_Z_IMAGE_MODEL,
   ImageFluxParamsSchema,
   imageFluxRecipe,
   resolveImageModel,
 } from "../recipes/image-flux.js";
-import { LlmServeParamsSchema, llmServeRecipe } from "../recipes/llm-serve.js";
-import { MusicGenParamsSchema, musicGenRecipe } from "../recipes/music-gen.js";
+import { CURATED_LLM_MODELS, LlmServeParamsSchema, llmServeRecipe } from "../recipes/llm-serve.js";
+import {
+  CURATED_MUSIC_MODELS,
+  MusicGenParamsSchema,
+  musicGenRecipe,
+} from "../recipes/music-gen.js";
 import {
   REMOTE_HF_TRANSFER_EXPORT,
   REMOTE_LAST_HIT_FILE,
@@ -24,8 +34,16 @@ import {
   trainSftLoraRecipe,
   validateJsonlDataset,
 } from "../recipes/train-sft-lora.js";
-import { VideoGenParamsSchema, videoGenRecipe } from "../recipes/video-gen.js";
-import { VisionVlmParamsSchema, visionVlmRecipe } from "../recipes/vision-vlm.js";
+import {
+  CURATED_VIDEO_MODELS,
+  VideoGenParamsSchema,
+  videoGenRecipe,
+} from "../recipes/video-gen.js";
+import {
+  CURATED_VISION_MODELS,
+  VisionVlmParamsSchema,
+  visionVlmRecipe,
+} from "../recipes/vision-vlm.js";
 import { VoiceTtsParamsSchema, voiceTtsRecipe } from "../recipes/voice-tts.js";
 import { WhisperSttParamsSchema, whisperSttRecipe } from "../recipes/whisper-stt.js";
 import { CostGuard } from "../src/core/cost-guard.js";
@@ -743,6 +761,65 @@ describe("custom user YAML recipes", () => {
       userRecipesDir: path.join(os.tmpdir(), "colab-forge-nonexistent-dir-999999"),
     });
     expect(registry.list()).toHaveLength(10);
+  });
+});
+
+describe("2026 curated model catalogs and multi-architecture loaders", () => {
+  it("exposes curated regular & abliterated models across LLM, Image, Video, Vision, Music, and Embeddings", () => {
+    const llmIds = CURATED_LLM_MODELS.map((m) => m.id);
+    expect(llmIds).toEqual(
+      expect.arrayContaining([
+        "LiquidAI/LFM2.5-1.2B-Instruct",
+        "thinkingmachines/Inkling-2-Mini",
+        "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
+        "PhillyLabs/LFM2.5-2.6B-UNCENSORED-ABLITERATED-PHILADELPHIA-CLASS",
+      ]),
+    );
+    expect(CURATED_IMAGE_MODELS.map((m) => m.id)).toContain(DEFAULT_Z_IMAGE_MODEL);
+    expect(CURATED_VIDEO_MODELS.map((m) => m.id)).toEqual(
+      expect.arrayContaining(["Lightricks/LTX-Video", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"]),
+    );
+    expect(CURATED_VISION_MODELS.map((m) => m.id)).toEqual(
+      expect.arrayContaining([
+        "Qwen/Qwen2.5-VL-3B-Instruct",
+        "LiquidAI/LFM2-VL-1.6B",
+        "huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated",
+      ]),
+    );
+    expect(CURATED_MUSIC_MODELS.map((m) => m.id)).toContain("facebook/musicgen-melody");
+    expect(CURATED_EMBED_MODELS.map((m) => m.id)).toContain("Qwen/Qwen3-Embedding-0.6B");
+
+    const ctx = makeContext({ gpu: "L4", vramGb: 23 });
+    const llmRun = llmServeRecipe.buildRunScript(
+      LlmServeParamsSchema.parse({ model: "thinkingmachines/Inkling-2-Mini" }),
+      ctx,
+    );
+    expect(llmRun).toContain("quantization_config");
+    expect(llmRun).toContain("AutoModelForImageTextToText");
+
+    const imgRun = imageFluxRecipe.buildRunScript(
+      ImageFluxParamsSchema.parse({ model: DEFAULT_Z_IMAGE_MODEL }),
+      ctx,
+    );
+    expect(imgRun).toContain("ZImagePipeline");
+    expect(imgRun).toContain("Tongyi-MAI/Z-Image-Turbo");
+
+    const wanRun = videoGenRecipe.buildRunScript(
+      VideoGenParamsSchema.parse({ model: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers" }),
+      { ...ctx, remotePort: 8095 },
+    );
+    const wanBoot = videoGenRecipe.buildBootstrapScript(
+      VideoGenParamsSchema.parse({ model: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers" }),
+      { ...ctx, remotePort: 8095 },
+    );
+    expect(wanBoot).toContain("ftfy");
+    expect(wanRun).toContain("WanPipeline");
+
+    const embedRun = embedServeRecipe.buildRunScript(
+      EmbedServeParamsSchema.parse({ model: "Qwen/Qwen3-Embedding-0.6B" }),
+      { ...ctx, remotePort: 8097 },
+    );
+    expect(embedRun).toContain("_last_token_pool");
   });
 });
 

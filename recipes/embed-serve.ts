@@ -30,6 +30,13 @@ export const CURATED_EMBED_MODELS: readonly CuratedEmbedModel[] = [
     note: "Ultra-fast 384-dim English retrieval embeddings (default).",
   },
   {
+    id: "Qwen/Qwen3-Embedding-0.6B",
+    label: "Qwen3 Embedding 0.6B (1024d)",
+    minVramGb: 4,
+    recommendedGpu: "T4",
+    note: "Top-ranked 2026 0.6B multilingual 32K-context embeddings with last-token pooling (ungated).",
+  },
+  {
     id: "BAAI/bge-base-en-v1.5",
     label: "BGE Base EN v1.5 (768d)",
     minVramGb: 4,
@@ -95,7 +102,9 @@ register_watchdog_routes(app)
 
 _tokenizer: Any = None
 _model: Any = None
+_use_last_token_pooling: bool = False
 _embed_lock = threading.Lock()
+_CAUSAL_EMBED_MODEL_TYPES = frozenset({"qwen3", "qwen2", "llama", "mistral"})
 
 
 def _is_cuda_oom(exc: BaseException) -> bool:
@@ -112,8 +121,20 @@ def _clear_cuda_cache() -> None:
             pass
 
 
+def _last_token_pool(last_hidden_states: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+    left_padding = bool((attention_mask[:, -1].sum() == attention_mask.shape[0]).item())
+    if left_padding:
+        return last_hidden_states[:, -1]
+    sequence_lengths = torch.clamp(attention_mask.sum(dim=1) - 1, min=0)
+    batch_size = last_hidden_states.shape[0]
+    return last_hidden_states[
+        torch.arange(batch_size, device=last_hidden_states.device),
+        sequence_lengths,
+    ]
+
+
 def _load_model():
-    global _tokenizer, _model
+    global _tokenizer, _model, _use_last_token_pooling
     if _tokenizer is not None and _model is not None:
         return _tokenizer, _model
 
@@ -121,7 +142,12 @@ def _load_model():
         os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
     ).strip() or None
     has_cuda = torch.cuda.is_available()
-    dtype = torch.float16 if has_cuda else torch.float32
+    use_bf16 = (
+        has_cuda
+        and torch.cuda.get_device_capability(0)[0] >= 8
+        and torch.cuda.is_bf16_supported()
+    )
+    dtype = torch.bfloat16 if use_bf16 else (torch.float16 if has_cuda else torch.float32)
 
     tok_kwargs: dict[str, Any] = {}
     model_kwargs: dict[str, Any] = {}
@@ -143,6 +169,15 @@ def _load_model():
         model = AutoModel.from_pretrained(MODEL_ID, **{**model_kwargs, primary_key: dtype})
     except TypeError:
         model = AutoModel.from_pretrained(MODEL_ID, **{**model_kwargs, alt_key: dtype})
+
+    model_type = str(getattr(getattr(model, "config", None), "model_type", "") or "").lower()
+    _use_last_token_pooling = (
+        model_type in _CAUSAL_EMBED_MODEL_TYPES and "embedding" in MODEL_ID.lower()
+    )
+    if _use_last_token_pooling:
+        tokenizer.padding_side = "left"
+        if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
+            tokenizer.pad_token = tokenizer.eos_token
 
     if has_cuda:
         model = model.to("cuda")
@@ -173,6 +208,7 @@ def health():
         "status": "ok",
         "recipe": "embed-serve",
         "model": MODEL_ID,
+        "pooling": "last_token" if _use_last_token_pooling else "mean",
         "ready": _model is not None,
     }
 
@@ -217,18 +253,21 @@ def create_embeddings(req: EmbeddingsRequest):
     encoded = {k: v.to(device) for k, v in encoded.items()}
 
     try:
-        with _embed_lock, torch.inference_mode():
+        with busy_heartbeat(), _embed_lock, torch.inference_mode():
             outputs = model(**encoded)
             token_embeddings = outputs.last_hidden_state.float()
-            attention_mask = (
-                encoded["attention_mask"]
-                .unsqueeze(-1)
-                .expand(token_embeddings.size())
-                .float()
-            )
-            sum_embeddings = torch.sum(token_embeddings * attention_mask, dim=1)
-            sum_mask = torch.clamp(attention_mask.sum(dim=1), min=1e-9)
-            pooled = sum_embeddings / sum_mask
+            if _use_last_token_pooling:
+                pooled = _last_token_pool(token_embeddings, encoded["attention_mask"])
+            else:
+                attention_mask = (
+                    encoded["attention_mask"]
+                    .unsqueeze(-1)
+                    .expand(token_embeddings.size())
+                    .float()
+                )
+                sum_embeddings = torch.sum(token_embeddings * attention_mask, dim=1)
+                sum_mask = torch.clamp(attention_mask.sum(dim=1), min=1e-9)
+                pooled = sum_embeddings / sum_mask
             if NORMALIZE:
                 pooled = F.normalize(pooled, p=2, dim=1)
             vectors = pooled.cpu().tolist()
@@ -279,7 +318,7 @@ export const embedServeRecipe = defineRecipe({
     id: "embed-serve",
     name: "OpenAI-Compatible Embeddings Server",
     description:
-      "Serves OpenAI-compatible /v1/embeddings using pre-installed transformers + torch with attention-masked mean pooling and L2 normalization on T4/L4 GPUs.",
+      "Serves OpenAI-compatible /v1/embeddings using pre-installed transformers + torch with attention-masked mean pooling (BERT/XLM-R) or last-token pooling (Qwen3-Embedding) and L2 normalization on T4/L4 GPUs.",
     kind: "service",
     capability: "embeddings",
     gpuPreferences: ["T4", "L4"],

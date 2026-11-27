@@ -27,52 +27,100 @@ export interface CuratedLlmModel {
 
 export const CURATED_LLM_MODELS: readonly CuratedLlmModel[] = [
   {
+    id: "LiquidAI/LFM2.5-1.2B-Instruct",
+    label: "Liquid AI LFM2.5 1.2B Instruct",
+    category: "standard",
+    minVramGb: 4,
+    recommendedGpu: "T4",
+    note: "Ultra-fast Liquid AI hybrid conv+attention 1.2B instruct model (ungated).",
+  },
+  {
+    id: "LiquidAI/LFM2.5-2.6B",
+    label: "Liquid AI LFM2.5 2.6B",
+    category: "standard",
+    minVramGb: 6,
+    recommendedGpu: "T4",
+    note: "Liquid AI LFM2.5 2.6B hybrid architecture model for T4/L4 GPUs (ungated).",
+  },
+  {
+    id: "LiquidAI/LFM2.5-24B-A2B",
+    label: "Liquid AI LFM2.5 24B-A2B MoE",
+    category: "standard",
+    minVramGb: 48,
+    recommendedGpu: "A100",
+    note: "Liquid AI 24B MoE (2B active params; 48 GB bf16 / 24 GB quantized, ungated).",
+  },
+  {
+    id: "thinkingmachines/Inkling-2-Mini",
+    label: "Thinking Machines Inkling 2 Mini",
+    category: "standard",
+    minVramGb: 32,
+    recommendedGpu: "A100",
+    note: "Thinking Machines 26.4B (3.4B active) multimodal looped MoE in NVFP4/MXFP8 (ungated).",
+  },
+  {
+    id: "Qwen/Qwen3-4B",
+    label: "Qwen 3 4B",
+    category: "standard",
+    minVramGb: 10,
+    recommendedGpu: "T4",
+    note: "Strong compact Qwen3 4B model with thinking/non-thinking modes for T4/L4 (ungated).",
+  },
+  {
+    id: "Qwen/Qwen3-8B",
+    label: "Qwen 3 8B",
+    category: "standard",
+    minVramGb: 18,
+    recommendedGpu: "L4",
+    note: "High-capability Qwen3 8B model with native reasoning support for L4/A100 (ungated).",
+  },
+  {
     id: "Qwen/Qwen2.5-7B-Instruct",
     label: "Qwen 2.5 7B Instruct",
     category: "standard",
     minVramGb: 16,
     recommendedGpu: "L4",
-    note: "Balanced general-purpose 7B instruction model (default).",
+    note: "Balanced general-purpose 7B instruction model (default, ungated).",
   },
   {
-    id: "Qwen/Qwen2.5-3B-Instruct",
-    label: "Qwen 2.5 3B Instruct",
+    id: "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+    label: "DeepSeek-R1 Distill Qwen 7B",
     category: "standard",
-    minVramGb: 8,
-    recommendedGpu: "T4",
-    note: "Fast, lightweight 3B instruct model ideal for T4 GPUs.",
-  },
-  {
-    id: "Qwen/Qwen2.5-1.5B-Instruct",
-    label: "Qwen 2.5 1.5B Instruct",
-    category: "standard",
-    minVramGb: 4,
-    recommendedGpu: "T4",
-    note: "Ultra-fast 1.5B instruct model with minimal VRAM footprint.",
-  },
-  {
-    id: "huihui-ai/Qwen3-8B-abliterated",
-    label: "Qwen 3 8B Abliterated",
-    category: "abliterated",
-    minVramGb: 20,
+    minVramGb: 16,
     recommendedGpu: "L4",
-    note: "Verified uncensored Qwen3 8B safetensors model with native thinking support.",
+    note: "Chain-of-thought reasoning 7B distilled from DeepSeek-R1 for L4/A100 (ungated).",
   },
   {
-    id: "huihui-ai/Qwen3-4B-abliterated",
-    label: "Qwen 3 4B Abliterated",
+    id: "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
+    label: "Qwen 3 8B Abliterated v2",
     category: "abliterated",
-    minVramGb: 12,
-    recommendedGpu: "T4",
-    note: "Compact uncensored Qwen3 4B safetensors model for T4/L4 GPUs.",
+    minVramGb: 18,
+    recommendedGpu: "L4",
+    note: "Verified ungated uncensored Qwen3 8B v2 model with native thinking support.",
   },
   {
-    id: "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3",
-    label: "Qwen 2.5 0.5B Abliterated v3",
+    id: "huihui-ai/Huihui-Qwen3.5-4B-abliterated",
+    label: "Qwen 3.5 4B Abliterated",
     category: "abliterated",
-    minVramGb: 2,
+    minVramGb: 10,
     recommendedGpu: "T4",
-    note: "Tiny uncensored 0.5B safetensors model for rapid testing and low VRAM.",
+    note: "Verified ungated uncensored Qwen3.5 4B model for T4/L4 GPUs.",
+  },
+  {
+    id: "PhillyLabs/LFM2.5-2.6B-UNCENSORED-ABLITERATED-PHILADELPHIA-CLASS",
+    label: "LFM2.5 2.6B Abliterated",
+    category: "abliterated",
+    minVramGb: 6,
+    recommendedGpu: "T4",
+    note: "Verified ungated abliterated Liquid AI LFM2.5 2.6B model for T4/L4.",
+  },
+  {
+    id: "mlabonne/gemma-3-4b-it-abliterated",
+    label: "Gemma 3 4B IT Abliterated",
+    category: "abliterated",
+    minVramGb: 10,
+    recommendedGpu: "T4",
+    note: "Verified ungated abliterated Gemma 3 4B instruct model for T4/L4.",
   },
   {
     id: "OehmJoa/Llama-3.2-3B-Instruct-abliterated",
@@ -80,7 +128,15 @@ export const CURATED_LLM_MODELS: readonly CuratedLlmModel[] = [
     category: "abliterated",
     minVramGb: 8,
     recommendedGpu: "T4",
-    note: "Verified uncensored Llama 3.2 3B instruct safetensors model.",
+    note: "Verified ungated uncensored Llama 3.2 3B instruct model for T4/L4.",
+  },
+  {
+    id: "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3",
+    label: "Qwen 2.5 0.5B Abliterated v3",
+    category: "abliterated",
+    minVramGb: 2,
+    recommendedGpu: "T4",
+    note: "Ultra-fast ungated 0.5B abliterated edge/test model for CPU/T4.",
   },
 ];
 
@@ -216,7 +272,9 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from transformers import (
+    AutoConfig,
     AutoModelForCausalLM,
+    AutoProcessor,
     AutoTokenizer,
     StoppingCriteria,
     StoppingCriteriaList,
@@ -259,6 +317,22 @@ class _CancelStoppingCriteria(StoppingCriteria):
         return self._cancel_event.is_set()
 
 
+def _from_pretrained_with_dtype(model_cls, model_id: str, dtype, base_kwargs: dict[str, Any]):
+    primary_key = "torch_dtype"
+    try:
+        sig = inspect.signature(model_cls.from_pretrained).parameters
+        if "dtype" in sig:
+            primary_key = "dtype"
+    except Exception:
+        primary_key = "torch_dtype"
+
+    alt_key = "torch_dtype" if primary_key == "dtype" else "dtype"
+    try:
+        return model_cls.from_pretrained(model_id, **{**base_kwargs, primary_key: dtype})
+    except TypeError:
+        return model_cls.from_pretrained(model_id, **{**base_kwargs, alt_key: dtype})
+
+
 def _load_model():
     global _tokenizer, _model
     if _model is not None and _tokenizer is not None:
@@ -267,13 +341,25 @@ def _load_model():
     hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip() or None
     has_cuda = torch.cuda.is_available()
     use_bf16 = has_cuda and torch.cuda.get_device_capability(0)[0] >= 8 and torch.cuda.is_bf16_supported()
-    dtype = torch.bfloat16 if use_bf16 else (torch.float16 if has_cuda else torch.float32)
+    dtype: Any = torch.bfloat16 if use_bf16 else (torch.float16 if has_cuda else torch.float32)
 
     tok_kwargs: dict[str, Any] = {"trust_remote_code": TRUST_REMOTE_CODE}
     if hf_token:
         tok_kwargs["token"] = hf_token
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, **tok_kwargs)
-    if tokenizer.pad_token is None:
+
+    try:
+        cfg = AutoConfig.from_pretrained(MODEL_ID, **tok_kwargs)
+        if getattr(cfg, "quantization_config", None) is not None:
+            dtype = "auto"
+    except Exception:
+        pass
+
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, **tok_kwargs)
+    except Exception:
+        processor = AutoProcessor.from_pretrained(MODEL_ID, **tok_kwargs)
+        tokenizer = getattr(processor, "tokenizer", processor)
+    if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
         tokenizer.pad_token = tokenizer.eos_token
 
     model_kwargs: dict[str, Any] = {
@@ -283,19 +369,14 @@ def _load_model():
     if hf_token:
         model_kwargs["token"] = hf_token
 
-    primary_key = "torch_dtype"
     try:
-        sig = inspect.signature(AutoModelForCausalLM.from_pretrained).parameters
-        if "dtype" in sig:
-            primary_key = "dtype"
-    except Exception:
-        primary_key = "torch_dtype"
+        model = _from_pretrained_with_dtype(AutoModelForCausalLM, MODEL_ID, dtype, model_kwargs)
+    except (ValueError, KeyError):
+        from transformers import AutoModelForImageTextToText
 
-    alt_key = "torch_dtype" if primary_key == "dtype" else "dtype"
-    try:
-        model = AutoModelForCausalLM.from_pretrained(MODEL_ID, **{**model_kwargs, primary_key: dtype})
-    except TypeError:
-        model = AutoModelForCausalLM.from_pretrained(MODEL_ID, **{**model_kwargs, alt_key: dtype})
+        model = _from_pretrained_with_dtype(
+            AutoModelForImageTextToText, MODEL_ID, dtype, model_kwargs
+        )
 
     model.eval()
     _tokenizer = tokenizer
@@ -677,8 +758,8 @@ export const llmServeRecipe = defineRecipe({
       "Launches an OpenAI-compatible vLLM inference server bound to 127.0.0.1 with automatic fallback to a built-in FastAPI + transformers server (streaming & non-streaming) and idle watchdog.",
     kind: "service",
     capability: "llm",
-    gpuPreferences: ["G4", "A100", "L4"],
-    minVramGb: 20,
+    gpuPreferences: ["G4", "A100", "L4", "T4"],
+    minVramGb: 12,
     packages: ["vllm", "hf_transfer"],
     remotePort: DEFAULT_REMOTE_PORT,
     healthPath: "/health",

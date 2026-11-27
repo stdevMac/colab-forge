@@ -76,6 +76,27 @@ function recipeTone(capability: string): string {
   }
 }
 
+function recipeFormulaHint(capability: string): string | null {
+  switch (capability) {
+    case "llm":
+      return "LFM2.5 · Inkling-2-Mini · Qwen3 · Abliterated";
+    case "image":
+      return "Z-Image-Turbo · FLUX.1-schnell · SDXL-Turbo";
+    case "video":
+      return "LTX-Video · Wan 2.1 1.3B · Wan 2.2 5B TI2V";
+    case "vision":
+      return "Qwen-VL · LFM2-VL · Inkling · Abliterated";
+    case "music":
+      return "MusicGen Small · Medium · Melody";
+    case "tts":
+      return "Kokoro-82M · Ungated · 24 kHz WAV";
+    case "stt":
+      return "Faster-Whisper · Ungated · Auto-lang";
+    default:
+      return null;
+  }
+}
+
 export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProps) {
   const [recipes, setRecipes] = useState<SerializedRecipeSpec[]>([]);
   const [loading, setLoading] = useState(true);
@@ -259,6 +280,12 @@ export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProp
                         : `${Math.round(recipe.defaultIdleTimeoutSec / 60)}m idle`}
                     </span>
                   </div>
+                  {recipeFormulaHint(recipe.capability) && (
+                    <div className="spec-row">
+                      <span className="spec-label">Models</span>
+                      <span className="mono-dim">{recipeFormulaHint(recipe.capability)}</span>
+                    </div>
+                  )}
                 </div>
 
                 {(busy || isSessionWaking(activeSession)) && (

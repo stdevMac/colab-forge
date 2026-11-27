@@ -293,6 +293,32 @@ describe("CostGuard, StateStore & Orchestrator", () => {
     }
   });
 
+  it("hot-swaps models on the same warm GPU VM without re-provisioning", async () => {
+    const { provider, orchestrator } = await buildHarness();
+
+    try {
+      const first = await orchestrator.ensureService("llm-serve", {
+        params: { model: "LiquidAI/LFM2.5-1.2B-Instruct" },
+      });
+      expect(first.activeModel).toBe("LiquidAI/LFM2.5-1.2B-Instruct");
+      expect(provider.provisionCalls).toHaveLength(1);
+
+      // Clear post-boot reservation by simulating one completed request
+      orchestrator.beginServiceRequest(first.name);
+      orchestrator.endServiceRequest(first.name);
+
+      const swapped = await orchestrator.ensureService("llm-serve", {
+        params: { model: "huihui-ai/Huihui-Qwen3-8B-abliterated-v2" },
+      });
+      expect(swapped.name).toBe(first.name);
+      expect(swapped.activeModel).toBe("huihui-ai/Huihui-Qwen3-8B-abliterated-v2");
+      expect(provider.provisionCalls).toHaveLength(1);
+      expect(provider.stopCalls).toHaveLength(0);
+    } finally {
+      await orchestrator.shutdown();
+    }
+  });
+
   it("stops managed sessions on shutdown() when stopOnDaemonExit is true", async () => {
     const { provider, orchestrator } = await buildHarness({ stopOnDaemonExit: true });
 

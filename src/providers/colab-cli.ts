@@ -99,7 +99,7 @@ const VALID_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SESSION_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const ORPHAN_ID_RE = /^[a-zA-Z0-9._:-]+$/;
 
-const COLAB_QUICK_TIMEOUT_MS = 25_000;
+const COLAB_QUICK_TIMEOUT_MS = 45_000;
 const COLAB_PROVISION_TIMEOUT_MS = 120_000;
 const MAX_RECONNECT_ATTEMPTS = 3;
 
