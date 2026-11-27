@@ -639,7 +639,7 @@ describe("HTTP API, OpenAI Proxy & Streamable HTTP MCP", () => {
     expect(statusAfter.sessions).toHaveLength(0);
   });
 
-  it("exposes all 13 MCP tools over Streamable HTTP /mcp and executes tools/list + tools/call", async () => {
+  it("exposes all 17 MCP tools over Streamable HTTP /mcp and executes tools/list + tools/call", async () => {
     const transport = new StreamableHTTPClientTransport(new URL(`${started!.url}/mcp`));
     const client = new Client({ name: "colab-forge-test-client", version: "1.0.0" });
 
@@ -648,6 +648,7 @@ describe("HTTP API, OpenAI Proxy & Streamable HTTP MCP", () => {
 
       const listed = await client.listTools();
       const toolNames = listed.tools.map((t) => t.name);
+      expect(toolNames).toHaveLength(17);
       expect(toolNames).toEqual(
         expect.arrayContaining([
           "colab_status",
@@ -660,6 +661,10 @@ describe("HTTP API, OpenAI Proxy & Streamable HTTP MCP", () => {
           "generate_speech",
           "transcribe_audio",
           "chat_completion",
+          "generate_music",
+          "generate_video",
+          "analyze_image",
+          "create_embeddings",
           "extend_session",
           "stop_session",
           "stop_all_sessions",
@@ -747,6 +752,49 @@ describe("HTTP API, OpenAI Proxy & Streamable HTTP MCP", () => {
         .text;
       const jobStatusParsed = JSON.parse(jobStatusText) as { job: { state: string } };
       expect(jobStatusParsed.job.state).toBe("completed");
+
+      // generate_music -> archives local WAV
+      const musicCall = await client.callTool({
+        name: "generate_music",
+        arguments: { prompt: "warm analog synthwave bassline", durationSec: 6 },
+      });
+      const musicParsed = JSON.parse(
+        (musicCall.content as Array<{ type: string; text: string }>)[0]!.text,
+      ) as { localPath: string; url: string };
+      expect(musicParsed.localPath).toMatch(/music\/.+\.wav$/);
+      expect((await stat(musicParsed.localPath)).size).toBeGreaterThan(0);
+
+      // generate_video -> archives local MP4
+      const videoCall = await client.callTool({
+        name: "generate_video",
+        arguments: { prompt: "slow pan over neon Tokyo street", numFrames: 25, steps: 10 },
+      });
+      const videoParsed = JSON.parse(
+        (videoCall.content as Array<{ type: string; text: string }>)[0]!.text,
+      ) as { localPath: string; url: string };
+      expect(videoParsed.localPath).toMatch(/videos\/.+\.mp4$/);
+      expect((await stat(videoParsed.localPath)).size).toBeGreaterThan(0);
+
+      // analyze_image -> reads archived image safely and returns vision text
+      const visionCall = await client.callTool({
+        name: "analyze_image",
+        arguments: { imagePath: imgParsed.localPath, prompt: "Describe what you see" },
+      });
+      const visionParsed = JSON.parse(
+        (visionCall.content as Array<{ type: string; text: string }>)[0]!.text,
+      ) as { text: string };
+      expect(visionParsed.text).toContain("Mock vision");
+
+      // create_embeddings -> returns normalized vectors
+      const embedCall = await client.callTool({
+        name: "create_embeddings",
+        arguments: { input: ["colab forge", "gpu orchestration"] },
+      });
+      const embedParsed = JSON.parse(
+        (embedCall.content as Array<{ type: string; text: string }>)[0]!.text,
+      ) as { count: number; dimensions: number };
+      expect(embedParsed.count).toBe(2);
+      expect(embedParsed.dimensions).toBeGreaterThan(0);
 
       // stop_all_sessions
       const stopCall = await client.callTool({ name: "stop_all_sessions", arguments: {} });

@@ -7,6 +7,7 @@ import {
   OverviewIcon,
   PlugIcon,
   PowerIcon,
+  SearchIcon,
   SparklesIcon,
   SunIcon,
 } from "./Icons";
@@ -22,6 +23,7 @@ interface SidebarProps {
   onStopAll: () => Promise<void>;
   stoppingAll: boolean;
   isDesktopOverlay: boolean;
+  onOpenCommandPalette?: () => void;
 }
 
 export function Sidebar({
@@ -34,6 +36,7 @@ export function Sidebar({
   onStopAll,
   stoppingAll,
   isDesktopOverlay,
+  onOpenCommandPalette,
 }: SidebarProps) {
   const activeSessions = (status?.sessions ?? []).filter(
     (s) => s.status !== "stopped" && s.status !== "error",
@@ -83,7 +86,7 @@ export function Sidebar({
     },
     {
       id: "connect",
-      label: "Connect & Doctor",
+      label: "Connect & Secrets",
       shortcut: "⌘5",
       icon: <PlugIcon size={16} />,
     },
@@ -111,6 +114,19 @@ export function Sidebar({
           </div>
         </div>
       </div>
+
+      {onOpenCommandPalette && (
+        <button
+          type="button"
+          className="sidebar-search-btn"
+          onClick={onOpenCommandPalette}
+          aria-label="Open Command Palette"
+        >
+          <SearchIcon size={14} />
+          <span className="sidebar-search-label">Quick Jump…</span>
+          <kbd className="kbd">⌘K</kbd>
+        </button>
+      )}
 
       <nav className="sidebar-nav" aria-label="Primary navigation">
         <div className="sidebar-section-label">Workspace</div>

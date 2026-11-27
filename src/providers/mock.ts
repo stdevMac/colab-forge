@@ -44,6 +44,30 @@ function createMockWavBuffer(): Buffer {
   return buf;
 }
 
+function createMockMp4Buffer(): Buffer {
+  const buf = Buffer.alloc(24);
+  buf.writeUInt32BE(24, 0);
+  buf.write("ftyp", 4, "ascii");
+  buf.write("isom", 8, "ascii");
+  buf.writeUInt32BE(0x200, 12);
+  buf.write("isom", 16, "ascii");
+  buf.write("mp41", 20, "ascii");
+  return buf;
+}
+
+function createMockNormalizedEmbedding(text: string, dim = 8): number[] {
+  const raw: number[] = [];
+  for (let i = 0; i < dim; i++) {
+    let acc = (i + 1) * 31;
+    for (let j = 0; j < text.length; j++) {
+      acc = (acc * 33 + text.charCodeAt(j) + i) % 10007;
+    }
+    raw.push(((acc % 2001) - 1000) / 1000);
+  }
+  const norm = Math.sqrt(raw.reduce((sum, v) => sum + v * v, 0)) || 1;
+  return raw.map((v) => v / norm);
+}
+
 async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
@@ -365,6 +389,7 @@ export class MockComputeProvider implements ComputeProvider {
     const session = this.sessions.get(sessionName);
     const gpu: GpuTier = session?.gpu ?? "T4";
     const wavBuffer = createMockWavBuffer();
+    const mp4Buffer = createMockMp4Buffer();
 
     const server = http.createServer(async (req, res) => {
       const method = (req.method ?? "GET").toUpperCase();
@@ -412,6 +437,78 @@ export class MockComputeProvider implements ComputeProvider {
           "Content-Length": String(wavBuffer.length),
         });
         res.end(wavBuffer);
+        return;
+      }
+
+      if (method === "POST" && urlPath === "/generate") {
+        await readJsonBody(req);
+        if (sessionName.toLowerCase().includes("video") || remotePort === 8095) {
+          res.writeHead(200, {
+            "Content-Type": "video/mp4",
+            "Content-Length": String(mp4Buffer.length),
+            "X-Frames": "25",
+            "X-Fps": "16",
+            "X-Width": "512",
+            "X-Height": "320",
+          });
+          res.end(mp4Buffer);
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "audio/wav",
+          "Content-Length": String(wavBuffer.length),
+          "X-Sample-Rate": "32000",
+          "X-Duration-Sec": "8.00",
+        });
+        res.end(wavBuffer);
+        return;
+      }
+
+      if (method === "POST" && urlPath === "/analyze") {
+        await readJsonBody(req);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            text: "Mock vision analysis: studio desk scene.",
+            model: "Qwen/Qwen2.5-VL-3B-Instruct",
+            width: 512,
+            height: 512,
+            elapsed_sec: 0.12,
+          }),
+        );
+        return;
+      }
+
+      if (method === "POST" && urlPath === "/v1/embeddings") {
+        const body = await readJsonBody(req);
+        const inputs =
+          typeof body.input === "string"
+            ? [body.input]
+            : Array.isArray(body.input)
+              ? body.input.map((item) => String(item))
+              : [""];
+        const model =
+          typeof body.model === "string" && body.model ? body.model : "BAAI/bge-small-en-v1.5";
+        const totalTokens = inputs.reduce(
+          (acc, text) => acc + Math.max(1, text.trim().split(/\s+/).filter(Boolean).length),
+          0,
+        );
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: inputs.map((text, index) => ({
+              object: "embedding",
+              index,
+              embedding: createMockNormalizedEmbedding(text, 8),
+            })),
+            model,
+            usage: {
+              prompt_tokens: totalTokens,
+              total_tokens: totalTokens,
+            },
+          }),
+        );
         return;
       }
 

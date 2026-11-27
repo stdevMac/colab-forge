@@ -4,21 +4,26 @@ import {
   type CostPolicy,
   type DaemonStatus,
   type JobRecord,
+  type OrphanSession,
   type SessionRecord,
   fetchOutputs,
+  stopOrphanSession,
   updateCostPolicy,
 } from "../api";
 import type { GenAiSubTab } from "./GenAiStudio";
 import {
+  AlertIcon,
   AudioWaveIcon,
   ChevronIcon,
   FlameIcon,
   ImageIcon,
   MessageIcon,
   MicIcon,
+  MusicIcon,
   ShieldIcon,
   SlidersIcon,
   StopIcon,
+  VideoIcon,
 } from "./Icons";
 import type { StudioTab } from "./TopBar";
 
@@ -41,14 +46,18 @@ function computeRemaining(session: SessionRecord, nowMs: number): { label: strin
   if (session.idleTimeoutSec <= 0) {
     return { label: "auto-stop on finish", pct: 100 };
   }
+  const deadlineMs = session.idleDeadlineAt ? Date.parse(session.idleDeadlineAt) : Number.NaN;
   const lastMs = Date.parse(session.lastActivityAt);
-  if (Number.isNaN(lastMs)) {
+  const targetMs = !Number.isNaN(deadlineMs)
+    ? deadlineMs
+    : !Number.isNaN(lastMs)
+      ? lastMs + session.idleTimeoutSec * 1000
+      : Number.NaN;
+
+  if (Number.isNaN(targetMs)) {
     return { label: `${session.idleTimeoutSec}s`, pct: 100 };
   }
-  const remaining = Math.max(
-    0,
-    Math.round((lastMs + session.idleTimeoutSec * 1000 - nowMs) / 1000),
-  );
+  const remaining = Math.max(0, Math.round((targetMs - nowMs) / 1000));
   const mins = Math.floor(remaining / 60);
   const secs = remaining % 60;
   const pct = Math.max(0, Math.min(100, (remaining / session.idleTimeoutSec) * 100));
@@ -68,6 +77,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function orphanTarget(orphan: OrphanSession): string {
+  return orphan.name || orphan.endpoint || "";
+}
+
 export function OverviewView({
   status,
   onNavigate,
@@ -77,6 +90,8 @@ export function OverviewView({
 }: OverviewViewProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [busySession, setBusySession] = useState<string | null>(null);
+  const [busyOrphan, setBusyOrphan] = useState<string | null>(null);
+  const [orphanError, setOrphanError] = useState<string | null>(null);
   const [outputs, setOutputs] = useState<ArchivedOutputItem[]>([]);
   const [editingPolicy, setEditingPolicy] = useState(false);
   const [policyDraft, setPolicyDraft] = useState<CostPolicy | null>(null);
@@ -89,12 +104,15 @@ export function OverviewView({
   }, []);
 
   useEffect(() => {
-    void fetchOutputs(8).then(setOutputs);
+    void fetchOutputs(8)
+      .then(setOutputs)
+      .catch(() => {});
   }, []);
 
   const balanceCu = status?.usage?.balanceCu ?? 0;
   const burnRate = status?.usage?.burnRateCuHr ?? 0;
   const policy = status?.policy;
+  const orphans = status?.orphans ?? [];
   const activeSessions = (status?.sessions ?? []).filter(
     (s) => s.status !== "stopped" && s.status !== "error",
   );
@@ -121,8 +139,75 @@ export function OverviewView({
     }
   }
 
+  async function handleStopOrphan(orphan: OrphanSession) {
+    const target = orphanTarget(orphan);
+    if (!target) return;
+    setBusyOrphan(target);
+    setOrphanError(null);
+    try {
+      await stopOrphanSession(target);
+      await onRefresh();
+    } catch (err: unknown) {
+      setOrphanError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyOrphan(null);
+    }
+  }
+
   return (
     <div className="view-stack">
+      {/* Orphaned Colab GPU Alert Banner */}
+      {orphans.length > 0 && (
+        <section className="orphan-banner" role="alert">
+          <div className="orphan-banner-head">
+            <div className="orphan-banner-title">
+              <AlertIcon size={16} />
+              <strong>
+                Orphaned Colab GPU{orphans.length === 1 ? "" : "s"} Detected ({orphans.length})
+              </strong>
+            </div>
+            <span className="card-sub">
+              Running on Google Colab outside active daemon sessions and still consuming Compute
+              Units.
+            </span>
+          </div>
+
+          {orphanError && <div className="banner error">{orphanError}</div>}
+
+          <div className="orphan-list">
+            {orphans.map((orphan) => {
+              const target = orphanTarget(orphan);
+              const busy = busyOrphan === target;
+              return (
+                <div className="orphan-row" key={target || `${orphan.gpu}-${orphan.status}`}>
+                  <div className="orphan-row-meta">
+                    {orphan.gpu && <span className="gpu-tag sm">{orphan.gpu}</span>}
+                    <code className="mono-ellipsis" title={target}>
+                      {orphan.name || orphan.endpoint}
+                    </code>
+                    {orphan.endpoint && orphan.name && orphan.endpoint !== orphan.name && (
+                      <span className="card-sub mono-ellipsis" title={orphan.endpoint}>
+                        {orphan.endpoint}
+                      </span>
+                    )}
+                    <span className="badge warn">{orphan.status}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-xs"
+                    disabled={busy || !target}
+                    onClick={() => void handleStopOrphan(orphan)}
+                  >
+                    <StopIcon size={11} />
+                    <span>{busy ? "Stopping…" : "Stop GPU"}</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Hero Reserve & Cost Guard */}
       <section className="hero-card">
         <div className="hero-main">
@@ -131,6 +216,13 @@ export function OverviewView({
             <span>Google Colab Compute Reserve</span>
             {policySaved && <span className="badge ok">Guardrails updated</span>}
           </div>
+
+          {status?.usageError && (
+            <output className="banner warn">
+              <AlertIcon size={14} style={{ flexShrink: 0 }} />
+              <span>Could not refresh Colab usage balance: {status.usageError}</span>
+            </output>
+          )}
 
           <div className="hero-balance-row">
             <div className="hero-balance">
@@ -275,6 +367,11 @@ export function OverviewView({
                       <span className="gpu-tag">{session.gpu}</span>
                       <strong>{session.recipeId}</strong>
                       <span className="badge accent">{session.stage ?? session.status}</span>
+                      {session.activeModel && (
+                        <span className="badge mono-badge" title={session.activeModel}>
+                          {session.activeModel}
+                        </span>
+                      )}
                     </div>
                     <div className="rack-card-actions">
                       {session.idleTimeoutSec > 0 && (
@@ -365,8 +462,8 @@ export function OverviewView({
               <ImageIcon size={18} />
             </div>
             <div className="launch-body">
-              <div className="launch-title">Image Studio</div>
-              <div className="launch-sub">FLUX.1-schnell on L4/A100 or SDXL-Turbo on T4</div>
+              <div className="launch-title">Image, Video &amp; Music Studio</div>
+              <div className="launch-sub">FLUX.1, MusicGen, Text-to-Video &amp; Qwen-VL on GPU</div>
             </div>
             <ChevronIcon size={16} className="launch-arrow" />
           </button>
@@ -397,7 +494,7 @@ export function OverviewView({
             <div className="launch-body">
               <div className="launch-title">Open LLM Chat &amp; API</div>
               <div className="launch-sub">
-                Serve open weights behind local OpenAI /v1 &amp; MCP endpoints
+                Stream open or abliterated weights behind local OpenAI /v1 &amp; MCP
               </div>
             </div>
             <ChevronIcon size={16} className="launch-arrow" />
@@ -454,7 +551,9 @@ export function OverviewView({
           <div className="card-header">
             <div>
               <h3 className="card-title">Recent Generated Outputs</h3>
-              <p className="card-sub">Locally archived images, audio, and transcripts.</p>
+              <p className="card-sub">
+                Locally archived images, music, videos, audio, and transcripts.
+              </p>
             </div>
             <button
               type="button"
@@ -466,34 +565,83 @@ export function OverviewView({
           </div>
           {outputs.length === 0 ? (
             <div className="empty-mini">
-              Generated images, voice clips, and transcripts will appear here automatically.
+              Generated images, music tracks, videos, voice clips, and transcripts will appear here
+              automatically.
             </div>
           ) : (
             <div className="output-mini-grid">
-              {outputs.slice(0, 6).map((item) => (
-                <div className="output-mini-item" key={item.relativePath}>
-                  {item.kind === "image" ? (
-                    <a
-                      href={item.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="output-thumb-link"
-                    >
-                      <img src={item.url} alt={item.filename} className="output-thumb" />
-                    </a>
-                  ) : (
-                    <div className="output-file-icon">
-                      {item.kind === "audio" ? <AudioWaveIcon size={18} /> : <MicIcon size={18} />}
+              {outputs.slice(0, 6).map((item) => {
+                if (item.kind === "music" || item.kind === "audio") {
+                  const isMusic = item.kind === "music";
+                  return (
+                    <div className="output-mini-item is-media" key={item.relativePath}>
+                      <div className="output-media-head">
+                        <span className={`badge ${isMusic ? "accent" : "ok"}`}>
+                          {isMusic ? <MusicIcon size={11} /> : <AudioWaveIcon size={11} />}
+                          <span>{isMusic ? "music" : "audio"}</span>
+                        </span>
+                        <span className="output-mini-name" title={item.filename}>
+                          {item.filename}
+                        </span>
+                        <span className="card-sub">{formatBytes(item.sizeBytes)}</span>
+                      </div>
+                      {/* biome-ignore lint/a11y/useMediaCaption: archived generated audio/music */}
+                      <audio controls preload="none" src={item.url} className="output-mini-audio" />
                     </div>
-                  )}
-                  <div className="output-mini-meta">
-                    <div className="output-mini-name" title={item.filename}>
-                      {item.filename}
+                  );
+                }
+
+                if (item.kind === "video") {
+                  return (
+                    <div className="output-mini-item is-media" key={item.relativePath}>
+                      <div className="output-media-head">
+                        <span className="badge accent">
+                          <VideoIcon size={11} />
+                          <span>video</span>
+                        </span>
+                        <span className="output-mini-name" title={item.filename}>
+                          {item.filename}
+                        </span>
+                        <span className="card-sub">{formatBytes(item.sizeBytes)}</span>
+                      </div>
+                      <video
+                        controls
+                        loop
+                        playsInline
+                        muted
+                        preload="metadata"
+                        src={item.url}
+                        className="output-video-thumb"
+                      />
                     </div>
-                    <div className="card-sub">{formatBytes(item.sizeBytes)}</div>
+                  );
+                }
+
+                return (
+                  <div className="output-mini-item" key={item.relativePath}>
+                    {item.kind === "image" ? (
+                      <a
+                        href={item.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="output-thumb-link"
+                      >
+                        <img src={item.url} alt={item.filename} className="output-thumb" />
+                      </a>
+                    ) : (
+                      <div className="output-file-icon">
+                        <MicIcon size={18} />
+                      </div>
+                    )}
+                    <div className="output-mini-meta">
+                      <div className="output-mini-name" title={item.filename}>
+                        {item.filename}
+                      </div>
+                      <div className="card-sub">{formatBytes(item.sizeBytes)}</div>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

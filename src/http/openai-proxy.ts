@@ -21,7 +21,17 @@ const GENERIC_MODEL_ALIASES = new Set([
   "tts-1-hd",
   "whisper-1",
   "whisper-stt",
+  "music-gen",
+  "video-gen",
+  "vision-vlm",
+  "embed-serve",
+  "text-embedding-3-small",
 ]);
+
+const MUSIC_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
+const VIDEO_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
+const VISION_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
+const EMBEDDINGS_REQUEST_TIMEOUT_MS = 2 * 60 * 1000;
 
 function extractServiceModelParams(model?: string): Record<string, unknown> | undefined {
   const trimmed = typeof model === "string" ? model.trim() : "";
@@ -29,6 +39,22 @@ function extractServiceModelParams(model?: string): Record<string, unknown> | un
     return undefined;
   }
   return { model: trimmed };
+}
+
+function resolveGpuPreferences(gpu?: GpuTier, gpuPreferences?: GpuTier[]): GpuTier[] | undefined {
+  if (gpuPreferences && gpuPreferences.length > 0) {
+    return gpuPreferences;
+  }
+  if (gpu) {
+    return [gpu];
+  }
+  return undefined;
+}
+
+function parsePositiveNumberHeader(raw: string | null, fallback: number): number {
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 function clampSteps(value: unknown): number | undefined {
@@ -111,6 +137,117 @@ export interface TranscriptionResponse {
   url?: string;
   [key: string]: unknown;
 }
+
+export interface GenerateMusicParams {
+  prompt: string;
+  duration_sec?: number;
+  durationSec?: number;
+  guidance_scale?: number;
+  guidanceScale?: number;
+  seed?: number;
+  model?: string;
+  gpu?: GpuTier;
+  gpuPreferences?: GpuTier[];
+  recipeId?: string;
+}
+
+export interface GenerateMusicResult {
+  wavBuffer: Buffer;
+  localPath: string;
+  url: string;
+  filename: string;
+  sampleRate: number;
+  durationSec: number;
+  session: SessionRecord;
+}
+
+export interface GenerateVideoParams {
+  prompt: string;
+  negative_prompt?: string;
+  negativePrompt?: string;
+  width?: number;
+  height?: number;
+  num_frames?: number;
+  numFrames?: number;
+  steps?: number;
+  num_inference_steps?: number;
+  guidance_scale?: number;
+  guidanceScale?: number;
+  fps?: number;
+  seed?: number;
+  model?: string;
+  gpu?: GpuTier;
+  gpuPreferences?: GpuTier[];
+  recipeId?: string;
+}
+
+export interface GenerateVideoResult {
+  mp4Buffer: Buffer;
+  localPath: string;
+  url: string;
+  filename: string;
+  frames: number;
+  fps: number;
+  width: number;
+  height: number;
+  session: SessionRecord;
+}
+
+export interface VisionAnalysisParams {
+  imageBase64?: string;
+  image_base64?: string;
+  imagePath?: string;
+  image_path?: string;
+  prompt?: string;
+  max_tokens?: number;
+  maxTokens?: number;
+  temperature?: number;
+  model?: string;
+  gpu?: GpuTier;
+  gpuPreferences?: GpuTier[];
+  recipeId?: string;
+}
+
+export interface VisionAnalysisResult {
+  text: string;
+  model: string;
+  width: number;
+  height: number;
+  elapsedSec: number;
+  session: SessionRecord;
+}
+
+export interface EmbeddingsParams {
+  input: string | string[];
+  model?: string;
+  encoding_format?: string;
+  gpu?: GpuTier;
+  gpuPreferences?: GpuTier[];
+  recipeId?: string;
+}
+
+export interface EmbeddingDataItem {
+  object: string;
+  embedding: number[];
+  index: number;
+}
+
+export interface EmbeddingsUsage {
+  prompt_tokens: number;
+  total_tokens: number;
+}
+
+export interface EmbeddingsResponse {
+  object: string;
+  data: EmbeddingDataItem[];
+  model: string;
+  usage: EmbeddingsUsage;
+  [key: string]: unknown;
+}
+
+export type RunEmbeddingsResult = EmbeddingsResponse & {
+  session: SessionRecord;
+};
 
 function sendOpenAiError(res: Response, err: unknown): void {
   if (err instanceof CostGuardError) {
@@ -503,6 +640,348 @@ export async function transcribeAudioViaOrchestrator(
   }
 }
 
+export async function runMusicGeneration(
+  orchestrator: Orchestrator,
+  body: GenerateMusicParams,
+): Promise<GenerateMusicResult> {
+  if (typeof body.prompt !== "string" || body.prompt.trim().length === 0) {
+    const e = new Error("Missing required field: prompt") as Error & {
+      statusCode?: number;
+      code?: string;
+    };
+    e.statusCode = 400;
+    e.code = "MISSING_PROMPT";
+    throw e;
+  }
+
+  const serviceParams = extractServiceModelParams(body.model);
+  const session = await orchestrator.ensureService(body.recipeId ?? "music-gen", {
+    gpuPreferences: resolveGpuPreferences(body.gpu, body.gpuPreferences),
+    ...(serviceParams ? { params: serviceParams } : {}),
+  });
+
+  if (!session.endpoint) {
+    throw new Error(`Service session "${session.name}" has no active tunnel endpoint.`);
+  }
+
+  const durationSecInput = body.duration_sec ?? body.durationSec;
+  const guidanceScaleInput = body.guidance_scale ?? body.guidanceScale;
+  const upstreamBody: Record<string, unknown> = {
+    prompt: body.prompt.trim(),
+    ...(durationSecInput !== undefined ? { duration_sec: durationSecInput } : {}),
+    ...(guidanceScaleInput !== undefined ? { guidance_scale: guidanceScaleInput } : {}),
+    ...(body.seed !== undefined ? { seed: body.seed } : {}),
+  };
+
+  orchestrator.beginServiceRequest(session.name);
+  try {
+    const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/generate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(upstreamBody),
+      signal: AbortSignal.timeout(MUSIC_REQUEST_TIMEOUT_MS),
+    });
+
+    if (!upstream.ok) {
+      const errText = await upstream.text().catch(() => "");
+      throw new Error(
+        `Upstream music worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      );
+    }
+
+    const wavBuffer = Buffer.from(await upstream.arrayBuffer());
+    const sampleRate = Math.round(
+      parsePositiveNumberHeader(upstream.headers.get("x-sample-rate"), 32000),
+    );
+    const durationSec = parsePositiveNumberHeader(
+      upstream.headers.get("x-duration-sec"),
+      durationSecInput ?? 8,
+    );
+
+    const musicDir = path.join(orchestrator.getOutputsDir(), "music");
+    await mkdir(musicDir, { recursive: true });
+
+    const filename = `${ulid()}.wav`;
+    const localPath = path.join(musicDir, filename);
+    await writeFile(localPath, wavBuffer);
+    const url = `/outputs/music/${filename}`;
+
+    return {
+      wavBuffer,
+      localPath,
+      url,
+      filename,
+      sampleRate,
+      durationSec,
+      session,
+    };
+  } finally {
+    orchestrator.endServiceRequest(session.name);
+  }
+}
+
+export async function runVideoGeneration(
+  orchestrator: Orchestrator,
+  body: GenerateVideoParams,
+): Promise<GenerateVideoResult> {
+  if (typeof body.prompt !== "string" || body.prompt.trim().length === 0) {
+    const e = new Error("Missing required field: prompt") as Error & {
+      statusCode?: number;
+      code?: string;
+    };
+    e.statusCode = 400;
+    e.code = "MISSING_PROMPT";
+    throw e;
+  }
+
+  const serviceParams = extractServiceModelParams(body.model);
+  const session = await orchestrator.ensureService(body.recipeId ?? "video-gen", {
+    gpuPreferences: resolveGpuPreferences(body.gpu, body.gpuPreferences),
+    ...(serviceParams ? { params: serviceParams } : {}),
+  });
+
+  if (!session.endpoint) {
+    throw new Error(`Service session "${session.name}" has no active tunnel endpoint.`);
+  }
+
+  const negativePrompt = body.negative_prompt ?? body.negativePrompt;
+  const numFrames = body.num_frames ?? body.numFrames;
+  const clampedSteps = clampSteps(body.num_inference_steps ?? body.steps);
+  const guidanceScale = body.guidance_scale ?? body.guidanceScale;
+
+  const upstreamBody: Record<string, unknown> = {
+    prompt: body.prompt.trim(),
+    ...(negativePrompt !== undefined ? { negative_prompt: negativePrompt } : {}),
+    ...(body.width !== undefined ? { width: body.width } : {}),
+    ...(body.height !== undefined ? { height: body.height } : {}),
+    ...(numFrames !== undefined ? { num_frames: numFrames } : {}),
+    ...(clampedSteps !== undefined
+      ? { steps: clampedSteps, num_inference_steps: clampedSteps }
+      : {}),
+    ...(guidanceScale !== undefined ? { guidance_scale: guidanceScale } : {}),
+    ...(body.fps !== undefined ? { fps: body.fps } : {}),
+    ...(body.seed !== undefined ? { seed: body.seed } : {}),
+  };
+
+  orchestrator.beginServiceRequest(session.name);
+  try {
+    const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/generate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(upstreamBody),
+      signal: AbortSignal.timeout(VIDEO_REQUEST_TIMEOUT_MS),
+    });
+
+    if (!upstream.ok) {
+      const errText = await upstream.text().catch(() => "");
+      throw new Error(
+        `Upstream video worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      );
+    }
+
+    const mp4Buffer = Buffer.from(await upstream.arrayBuffer());
+    const frames = Math.round(
+      parsePositiveNumberHeader(upstream.headers.get("x-frames"), numFrames ?? 0),
+    );
+    const fps = Math.round(
+      parsePositiveNumberHeader(upstream.headers.get("x-fps"), body.fps ?? 16),
+    );
+    const width = Math.round(
+      parsePositiveNumberHeader(upstream.headers.get("x-width"), body.width ?? 0),
+    );
+    const height = Math.round(
+      parsePositiveNumberHeader(upstream.headers.get("x-height"), body.height ?? 0),
+    );
+
+    const videosDir = path.join(orchestrator.getOutputsDir(), "videos");
+    await mkdir(videosDir, { recursive: true });
+
+    const filename = `${ulid()}.mp4`;
+    const localPath = path.join(videosDir, filename);
+    await writeFile(localPath, mp4Buffer);
+    const url = `/outputs/videos/${filename}`;
+
+    return {
+      mp4Buffer,
+      localPath,
+      url,
+      filename,
+      frames,
+      fps,
+      width,
+      height,
+      session,
+    };
+  } finally {
+    orchestrator.endServiceRequest(session.name);
+  }
+}
+
+export async function runVisionAnalysis(
+  orchestrator: Orchestrator,
+  body: VisionAnalysisParams,
+): Promise<VisionAnalysisResult> {
+  let imageBase64 = body.imageBase64 ?? body.image_base64;
+  const rawPath = body.imagePath ?? body.image_path;
+
+  if ((!imageBase64 || imageBase64.trim().length === 0) && rawPath) {
+    const safePath = await assertSafeLocalPath(expandHomePath(rawPath), {
+      kind: "file",
+      maxBytes: 25 * 1024 * 1024,
+      label: "Image file",
+    });
+    try {
+      const bytes = await readFile(safePath.realPath);
+      imageBase64 = bytes.toString("base64");
+    } catch (err) {
+      const e = new Error(
+        `Unable to read image file "${rawPath}": ${err instanceof Error ? err.message : String(err)}`,
+      ) as Error & { statusCode?: number; code?: string };
+      e.statusCode = 400;
+      e.code = "INVALID_IMAGE_FILE";
+      throw e;
+    }
+  }
+
+  if (!imageBase64 || imageBase64.trim().length === 0) {
+    const e = new Error(
+      "Missing required image input: provide 'imageBase64'/'image_base64' or 'imagePath'/'image_path'.",
+    ) as Error & { statusCode?: number; code?: string };
+    e.statusCode = 400;
+    e.code = "MISSING_IMAGE";
+    throw e;
+  }
+
+  const serviceParams = extractServiceModelParams(body.model);
+  const session = await orchestrator.ensureService(body.recipeId ?? "vision-vlm", {
+    gpuPreferences: resolveGpuPreferences(body.gpu, body.gpuPreferences),
+    ...(serviceParams ? { params: serviceParams } : {}),
+  });
+
+  if (!session.endpoint) {
+    throw new Error(`Service session "${session.name}" has no active tunnel endpoint.`);
+  }
+
+  const maxTokens = body.max_tokens ?? body.maxTokens;
+  const upstreamBody: Record<string, unknown> = {
+    image_base64: imageBase64,
+    ...(body.prompt !== undefined ? { prompt: body.prompt } : {}),
+    ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+    ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
+  };
+
+  orchestrator.beginServiceRequest(session.name);
+  try {
+    const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/analyze`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(upstreamBody),
+      signal: AbortSignal.timeout(VISION_REQUEST_TIMEOUT_MS),
+    });
+
+    if (!upstream.ok) {
+      const errText = await upstream.text().catch(() => "");
+      throw new Error(
+        `Upstream vision worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      );
+    }
+
+    const raw = (await upstream.json()) as {
+      text?: unknown;
+      model?: unknown;
+      width?: unknown;
+      height?: unknown;
+      elapsed_sec?: unknown;
+      elapsedSec?: unknown;
+    };
+
+    const text = typeof raw.text === "string" ? raw.text : "";
+    const model =
+      typeof raw.model === "string" && raw.model.length > 0
+        ? raw.model
+        : (body.model ?? session.activeModel ?? "vision-vlm");
+    const width = typeof raw.width === "number" && Number.isFinite(raw.width) ? raw.width : 0;
+    const height = typeof raw.height === "number" && Number.isFinite(raw.height) ? raw.height : 0;
+    const elapsedSec =
+      typeof raw.elapsed_sec === "number" && Number.isFinite(raw.elapsed_sec)
+        ? raw.elapsed_sec
+        : typeof raw.elapsedSec === "number" && Number.isFinite(raw.elapsedSec)
+          ? raw.elapsedSec
+          : 0;
+
+    return {
+      text,
+      model,
+      width,
+      height,
+      elapsedSec,
+      session,
+    };
+  } finally {
+    orchestrator.endServiceRequest(session.name);
+  }
+}
+
+export async function runEmbeddings(
+  orchestrator: Orchestrator,
+  body: EmbeddingsParams,
+): Promise<RunEmbeddingsResult> {
+  const validString = typeof body.input === "string" && body.input.trim().length > 0;
+  const validArray =
+    Array.isArray(body.input) &&
+    body.input.length > 0 &&
+    body.input.every((item) => typeof item === "string");
+  if (!validString && !validArray) {
+    const e = new Error(
+      "Missing required field: input (must be a non-empty string or array of strings).",
+    ) as Error & { statusCode?: number; code?: string };
+    e.statusCode = 400;
+    e.code = "INVALID_EMBEDDINGS_INPUT";
+    throw e;
+  }
+
+  const serviceParams = extractServiceModelParams(body.model);
+  const session = await orchestrator.ensureService(body.recipeId ?? "embed-serve", {
+    gpuPreferences: resolveGpuPreferences(body.gpu, body.gpuPreferences),
+    ...(serviceParams ? { params: serviceParams } : {}),
+  });
+
+  if (!session.endpoint) {
+    throw new Error(`Service session "${session.name}" has no active tunnel endpoint.`);
+  }
+
+  const upstreamBody: Record<string, unknown> = {
+    input: body.input,
+    ...(body.model ? { model: body.model } : {}),
+    ...(body.encoding_format ? { encoding_format: body.encoding_format } : {}),
+  };
+
+  orchestrator.beginServiceRequest(session.name);
+  try {
+    const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/embeddings`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(upstreamBody),
+      signal: AbortSignal.timeout(EMBEDDINGS_REQUEST_TIMEOUT_MS),
+    });
+
+    if (!upstream.ok) {
+      const errText = await upstream.text().catch(() => "");
+      throw new Error(
+        `Upstream embeddings worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      );
+    }
+
+    const payload = (await upstream.json()) as EmbeddingsResponse;
+    return {
+      ...payload,
+      session,
+    };
+  } finally {
+    orchestrator.endServiceRequest(session.name);
+  }
+}
+
 export function createOpenAiProxyRouter(orchestrator: Orchestrator): Router {
   const router = express.Router();
 
@@ -776,6 +1255,30 @@ export function createOpenAiProxyRouter(orchestrator: Orchestrator): Router {
         if (!res.writableEnded) res.end();
         return;
       }
+      sendOpenAiError(res, err);
+    }
+  });
+
+  router.post("/embeddings", async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as EmbeddingsParams;
+      const validString = typeof body.input === "string" && body.input.trim().length > 0;
+      const validArray =
+        Array.isArray(body.input) &&
+        body.input.length > 0 &&
+        body.input.every((item) => typeof item === "string");
+      if (!validString && !validArray) {
+        res.status(400).json({
+          error: {
+            message: "Missing required field: input (non-empty string or array of strings)",
+            type: "invalid_request_error",
+          },
+        });
+        return;
+      }
+      const { session: _session, ...payload } = await runEmbeddings(orchestrator, body);
+      res.status(200).json(payload);
+    } catch (err) {
       sendOpenAiError(res, err);
     }
   });

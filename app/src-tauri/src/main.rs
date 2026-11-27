@@ -32,8 +32,8 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt as _;
 use tauri_plugin_opener::OpenerExt as _;
 use tray_status::{
-    fetch_tray_summary, format_status_line, format_tooltip, now_unix_secs, select_visual,
-    stop_all_gpus, TraySummary, TrayVisual, POLL_EVERY,
+    fetch_tray_summary, format_status_line, format_stop_all_label, format_tooltip, now_unix_secs,
+    select_visual, should_enable_stop_all, stop_all_gpus, TraySummary, TrayVisual, POLL_EVERY,
 };
 
 const WINDOW: &str = "studio";
@@ -313,7 +313,11 @@ fn apply_tray_state(app: &AppHandle, snap: &Snapshot, summary: Option<&TraySumma
 
     let _ = st.items.status.set_text(&line);
     let _ = st.items.open_studio.set_enabled(running);
-    let _ = st.items.stop_all.set_enabled(running);
+    let _ = st.items.stop_all.set_text(format_stop_all_label(summary));
+    let _ = st
+        .items
+        .stop_all
+        .set_enabled(should_enable_stop_all(&snap.status, summary));
     let _ = st.items.copy_mcp.set_enabled(running);
 
     if let Some(tray) = app.tray_by_id("main") {
@@ -723,7 +727,28 @@ fn app_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 // ---------------------------------------------------------------- private dir & single instance
 
 fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing symlink directory: {}", dir.display()),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("expected directory, found non-directory: {}", dir.display()),
+            ));
+        }
+    }
     std::fs::create_dir_all(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing unsafe directory path: {}", dir.display()),
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1079,5 +1104,32 @@ mod tests {
         ] {
             assert!(!is_external_link(&Url::parse(bad).unwrap()), "{bad}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_refuses_symlink() {
+        let base = std::env::temp_dir().join(format!("colab-forge-pdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let err = private_dir(&link).expect_err("symlink directory must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // Regular directory still succeeds with 0o700 permissions
+        let ok_dir = base.join("ok");
+        private_dir(&ok_dir).expect("regular directory should succeed");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&ok_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

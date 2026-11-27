@@ -28,6 +28,7 @@ import {
   type JobState,
 } from "../core/types.js";
 import { ProviderError } from "../providers/base.js";
+import { runMusicGeneration, runVideoGeneration, runVisionAnalysis } from "./openai-proxy.js";
 
 export interface ApiRouterOptions {
   version?: string;
@@ -61,6 +62,56 @@ const PreflightDatasetBodySchema = z.object({
 const SetSecretBodySchema = z.object({
   value: z.string().trim().min(1),
 });
+
+const GenerateMusicBodySchema = z.object({
+  prompt: z.string().trim().min(1, "prompt is required"),
+  duration_sec: z.number().min(1).max(30).optional(),
+  durationSec: z.number().min(1).max(30).optional(),
+  guidance_scale: z.number().positive().optional(),
+  guidanceScale: z.number().positive().optional(),
+  seed: z.number().int().optional(),
+  model: z.string().trim().min(1).optional(),
+  gpu: GpuTierSchema.optional(),
+  gpuPreferences: z.array(GpuTierSchema).optional(),
+});
+
+const GenerateVideoBodySchema = z.object({
+  prompt: z.string().trim().min(1, "prompt is required"),
+  negative_prompt: z.string().optional(),
+  negativePrompt: z.string().optional(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+  num_frames: z.number().int().positive().optional(),
+  numFrames: z.number().int().positive().optional(),
+  steps: z.number().int().positive().optional(),
+  num_inference_steps: z.number().int().positive().optional(),
+  guidance_scale: z.number().positive().optional(),
+  guidanceScale: z.number().positive().optional(),
+  fps: z.number().int().positive().optional(),
+  seed: z.number().int().optional(),
+  model: z.string().trim().min(1).optional(),
+  gpu: GpuTierSchema.optional(),
+  gpuPreferences: z.array(GpuTierSchema).optional(),
+});
+
+const GenerateVisionBodySchema = z
+  .object({
+    imageBase64: z.string().trim().min(1).optional(),
+    image_base64: z.string().trim().min(1).optional(),
+    imagePath: z.string().trim().min(1).optional(),
+    image_path: z.string().trim().min(1).optional(),
+    prompt: z.string().optional(),
+    max_tokens: z.number().int().positive().optional(),
+    maxTokens: z.number().int().positive().optional(),
+    temperature: z.number().min(0).max(2).optional(),
+    model: z.string().trim().min(1).optional(),
+    gpu: GpuTierSchema.optional(),
+    gpuPreferences: z.array(GpuTierSchema).optional(),
+  })
+  .refine(
+    (data) => Boolean(data.imageBase64 || data.image_base64 || data.imagePath || data.image_path),
+    { message: "Either imageBase64/image_base64 or imagePath/image_path is required." },
+  );
 
 export interface DatasetPreflightResult {
   ok: boolean;
@@ -807,6 +858,62 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
         return;
       }
       res.json({ job });
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  });
+
+  router.post("/generate/music", async (req: Request, res: Response) => {
+    try {
+      const parsed = GenerateMusicBodySchema.parse(req.body ?? {});
+      const result = await runMusicGeneration(orchestrator, parsed);
+      res.status(200).json({
+        local_path: result.localPath,
+        url: result.url,
+        filename: result.filename,
+        duration_sec: result.durationSec,
+        sample_rate: result.sampleRate,
+        gpu: result.session.gpu,
+        session: result.session.name,
+      });
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  });
+
+  router.post("/generate/video", async (req: Request, res: Response) => {
+    try {
+      const parsed = GenerateVideoBodySchema.parse(req.body ?? {});
+      const result = await runVideoGeneration(orchestrator, parsed);
+      res.status(200).json({
+        local_path: result.localPath,
+        url: result.url,
+        filename: result.filename,
+        frames: result.frames,
+        fps: result.fps,
+        width: result.width,
+        height: result.height,
+        gpu: result.session.gpu,
+        session: result.session.name,
+      });
+    } catch (err) {
+      sendApiError(res, err);
+    }
+  });
+
+  router.post("/generate/vision", async (req: Request, res: Response) => {
+    try {
+      const parsed = GenerateVisionBodySchema.parse(req.body ?? {});
+      const result = await runVisionAnalysis(orchestrator, parsed);
+      res.status(200).json({
+        text: result.text,
+        model: result.model,
+        width: result.width,
+        height: result.height,
+        elapsed_sec: result.elapsedSec,
+        gpu: result.session.gpu,
+        session: result.session.name,
+      });
     } catch (err) {
       sendApiError(res, err);
     }

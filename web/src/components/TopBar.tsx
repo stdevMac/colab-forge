@@ -29,15 +29,15 @@ const TAB_TITLES: Record<StudioTab, { title: string; subtitle: string }> = {
   },
   genai: {
     title: "GenAI Studio",
-    subtitle: "On-demand Image, Voice TTS, Whisper STT, and Open LLM endpoints",
+    subtitle: "On-demand Image, Music, Video, Vision, Speech, Transcribe, and Open LLM endpoints",
   },
   recipes: {
     title: "Recipes & GPUs",
     subtitle: "Built-in & custom YAML GPU workloads",
   },
   connect: {
-    title: "Connect & Doctor",
-    subtitle: "One-click MCP client setup, OpenAI gateway URLs, and health checks",
+    title: "Connect & Secrets",
+    subtitle: "MCP client setup, Local Secrets Vault, OpenAI gateway URLs, and health checks",
   },
 };
 
@@ -45,12 +45,15 @@ function formatCountdown(session: SessionRecord, nowMs: number): string {
   if (session.idleTimeoutSec <= 0) {
     return "auto-stop on finish";
   }
+  const deadlineMs = session.idleDeadlineAt ? Date.parse(session.idleDeadlineAt) : Number.NaN;
   const lastMs = Date.parse(session.lastActivityAt);
-  if (Number.isNaN(lastMs)) return `${session.idleTimeoutSec}s`;
-  const remaining = Math.max(
-    0,
-    Math.round((lastMs + session.idleTimeoutSec * 1000 - nowMs) / 1000),
-  );
+  const targetMs = !Number.isNaN(deadlineMs)
+    ? deadlineMs
+    : !Number.isNaN(lastMs)
+      ? lastMs + session.idleTimeoutSec * 1000
+      : Number.NaN;
+  if (Number.isNaN(targetMs)) return `${session.idleTimeoutSec}s`;
+  const remaining = Math.max(0, Math.round((targetMs - nowMs) / 1000));
   const mins = Math.floor(remaining / 60);
   const secs = remaining % 60;
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;

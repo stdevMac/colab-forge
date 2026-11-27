@@ -69,8 +69,22 @@ impl RotatingLog {
         if st.file.is_some() {
             return;
         }
+        if is_symlink(&self.path) {
+            return;
+        }
         if let Some(dir) = self.path.parent() {
-            let _ = fs::create_dir_all(dir);
+            if is_symlink(dir) {
+                return;
+            }
+            if fs::create_dir_all(dir).is_err() {
+                return;
+            }
+            let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+                return;
+            };
+            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                return;
+            }
         }
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
@@ -104,10 +118,21 @@ impl RotatingLog {
 
     fn rotate(&self, st: &mut State) {
         st.file = None;
-        for i in (1..KEEP).rev() {
-            let _ = fs::rename(numbered(&self.path, i), numbered(&self.path, i + 1));
+        if is_symlink(&self.path) || self.path.parent().is_some_and(is_symlink) {
+            st.size = 0;
+            return;
         }
-        let _ = fs::rename(&self.path, numbered(&self.path, 1));
+        for i in (1..KEEP).rev() {
+            let src = numbered(&self.path, i);
+            let dst = numbered(&self.path, i + 1);
+            if !is_symlink(&src) && !is_symlink(&dst) {
+                let _ = fs::rename(src, dst);
+            }
+        }
+        let first = numbered(&self.path, 1);
+        if !is_symlink(&first) {
+            let _ = fs::rename(&self.path, first);
+        }
         st.size = 0;
     }
 
@@ -213,6 +238,12 @@ fn cut(s: &str, max: usize) -> &str {
     }
 }
 
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 fn numbered(path: &Path, i: u32) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(format!(".{i}"));
@@ -259,18 +290,23 @@ pub fn redact(line: &str, secrets: &[String]) -> String {
         }
     }
     for key in [
+        "hugging_face_hub_token",
+        "hf_token",
+        "wandb_api_key",
         "token",
         "api-key",
         "api_key",
         "apikey",
         "access-key",
         "access_key",
-        "hf_token",
     ] {
         s = mask_after(&s, key, Sep::Assign);
     }
     s = mask_after(&s, "bearer", Sep::Space);
-    mask_after(&s, "basic", Sep::BasicAuth)
+    s = mask_after(&s, "basic", Sep::BasicAuth);
+    s = mask_authorization(&s);
+    s = mask_hf_tokens(&s);
+    mask_sk_tokens(&s)
 }
 
 #[derive(Clone, Copy)]
@@ -295,7 +331,10 @@ fn separator(tail: &str, sep: Sep) -> Option<usize> {
             }
             blanks(&mut i);
             match b.get(i) {
-                Some(b'=') => i += 1,
+                Some(b'=') => {
+                    i += 1;
+                    blanks(&mut i);
+                }
                 Some(b':') => {
                     i += 1;
                     blanks(&mut i);
@@ -324,6 +363,131 @@ fn after_authorization(before: &str) -> bool {
     t.trim_end_matches([' ', '\t', '"', '\''])
         .to_ascii_lowercase()
         .ends_with("authorization")
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn mask_authorization(s: &str) -> String {
+    const KEY: &str = "authorization";
+    let lower = s.to_ascii_lowercase();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut at = 0;
+
+    while let Some(rel) = lower[at..].find(KEY) {
+        let key_start = at + rel;
+        let after_key = key_start + KEY.len();
+        if key_start > 0 && (is_ident_byte(bytes[key_start - 1]) || bytes[key_start - 1] == b'-') {
+            out.push_str(&s[at..after_key]);
+            at = after_key;
+            continue;
+        }
+
+        let mut i = after_key;
+        if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+            i += 1;
+        }
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b':') {
+            out.push_str(&s[at..after_key]);
+            at = after_key;
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let quote = if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+            let q = bytes[i];
+            i += 1;
+            Some(q)
+        } else {
+            None
+        };
+
+        out.push_str(&s[at..i]);
+        let tail = &s[i..];
+        let end = match quote {
+            Some(q) => tail.find(q as char).unwrap_or(tail.len()),
+            None => tail
+                .find(|c: char| matches!(c, ',' | ';' | '}' | ')' | '"' | '\'' | '\r' | '\n'))
+                .unwrap_or(tail.len()),
+        };
+        let val = &tail[..end];
+        let val_lower = val.to_ascii_lowercase();
+        let already_masked = val.is_empty()
+            || val == MASK
+            || val_lower.starts_with(&format!("bearer {MASK}"))
+            || val_lower.starts_with(&format!("basic {MASK}"));
+        if already_masked {
+            out.push_str(val);
+        } else {
+            out.push_str(MASK);
+        }
+        at = i + end;
+    }
+
+    out.push_str(&s[at..]);
+    out
+}
+
+fn mask_hf_tokens(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"hf_") && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            let body_start = i + 3;
+            let mut end = body_start;
+            while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            if end - body_start >= 12 {
+                out.push_str(MASK);
+                i = end;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn mask_sk_tokens(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"sk-") && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            let after_sk = i + 3;
+            let body_start = if bytes[after_sk..].starts_with(b"proj-") {
+                after_sk + 5
+            } else {
+                after_sk
+            };
+            let mut end = body_start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+            {
+                end += 1;
+            }
+            if end - body_start >= 16 || end - after_sk >= 16 {
+                out.push_str(MASK);
+                i = end;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn mask_after(s: &str, key: &str, sep: Sep) -> String {
@@ -429,6 +593,78 @@ mod tests {
         assert_eq!(format_utc(0, 0), "1970-01-01T00:00:00.000Z");
     }
 
+    #[test]
+    fn redacts_all_secret_patterns() {
+        // Standalone Hugging Face token: hf_[A-Za-z0-9]{12,}
+        assert_eq!(
+            redact("downloading with hf_AbCdEf0123456789xyz ok", &[]),
+            "downloading with [redacted] ok"
+        );
+        // Short hf_ prefix below 12 chars is not falsely redacted
+        assert_eq!(redact("ref hf_short123 ok", &[]), "ref hf_short123 ok");
+
+        // OpenAI-style sk- and sk-proj- keys: sk-(?:proj-)?[A-Za-z0-9_-]{16,}
+        assert_eq!(
+            redact("key sk-1234567890abcdef1234 used", &[]),
+            "key [redacted] used"
+        );
+        assert_eq!(
+            redact("key sk-proj-AbCdEf0123456789_-xy used", &[]),
+            "key [redacted] used"
+        );
+        // Non-boundary or too-short strings are left untouched
+        assert_eq!(
+            redact("task-1234567890abcdef1234 done", &[]),
+            "task-1234567890abcdef1234 done"
+        );
+        assert_eq!(redact("sk-short123", &[]), "sk-short123");
+
+        // Bearer <token>
+        assert_eq!(
+            redact("sent Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig header", &[]),
+            "sent Bearer [redacted] header"
+        );
+
+        // Authorization: ... headers (Bearer, Basic, Token, raw, JSON)
+        assert_eq!(
+            redact("Authorization: Basic dXNlcjpwYXNz", &[]),
+            "Authorization: Basic [redacted]"
+        );
+        assert_eq!(
+            redact("Authorization: Token my_secret_token_999", &[]),
+            "Authorization: [redacted]"
+        );
+        assert_eq!(
+            redact("Authorization: raw-secret-value, X-Req: 42", &[]),
+            "Authorization: [redacted], X-Req: 42"
+        );
+        assert_eq!(
+            redact(r#"{"Authorization": "Custom secret-123", "ok": true}"#, &[]),
+            r#"{"Authorization": "[redacted]", "ok": true}"#
+        );
+
+        // Env var assignments
+        assert_eq!(
+            redact("HF_TOKEN=hf_1234567890abcdef", &[]),
+            "HF_TOKEN=[redacted]"
+        );
+        assert_eq!(
+            redact("HF_TOKEN = hf_1234567890abcdef", &[]),
+            "HF_TOKEN = [redacted]"
+        );
+        assert_eq!(
+            redact("HUGGING_FACE_HUB_TOKEN=hf_1234567890abcdef", &[]),
+            "HUGGING_FACE_HUB_TOKEN=[redacted]"
+        );
+        assert_eq!(
+            redact(
+                "WANDB_API_KEY=0123456789abcdef0123456789abcdef01234567",
+                &[]
+            ),
+            "WANDB_API_KEY=[redacted]"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_symlink_log_path() {
@@ -439,6 +675,23 @@ mod tests {
         let log = RotatingLog::new(dir.join("daemon.log"), Arc::new(Mutex::new(Vec::new())));
         log.line("daemon", "hello");
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_log_directory() {
+        let dir = temp_dir("symlink-dir");
+        let target_dir = dir.join("target");
+        fs::create_dir_all(&target_dir).unwrap();
+        let link_dir = dir.join("logs");
+        std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+        let log = RotatingLog::new(
+            link_dir.join("daemon.log"),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        log.line("daemon", "should not write through symlink dir");
+        assert!(!target_dir.join("daemon.log").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

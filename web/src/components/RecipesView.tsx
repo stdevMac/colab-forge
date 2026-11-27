@@ -10,14 +10,17 @@ import { ColdStartProgress, isSessionWaking } from "./ColdStartProgress";
 import type { GenAiSubTab } from "./GenAiStudio";
 import {
   AudioWaveIcon,
+  EyeIcon,
   FlameIcon,
   ImageIcon,
   LayersIcon,
   MessageIcon,
   MicIcon,
+  MusicIcon,
   PlayIcon,
   RefreshIcon,
   StopIcon,
+  VideoIcon,
 } from "./Icons";
 import type { StudioTab } from "./TopBar";
 
@@ -33,6 +36,12 @@ function recipeIcon(capability: string) {
       return <FlameIcon size={18} />;
     case "image":
       return <ImageIcon size={18} />;
+    case "music":
+      return <MusicIcon size={18} />;
+    case "video":
+      return <VideoIcon size={18} />;
+    case "vision":
+      return <EyeIcon size={18} />;
     case "tts":
       return <AudioWaveIcon size={18} />;
     case "stt":
@@ -49,6 +58,12 @@ function recipeTone(capability: string): string {
     case "training":
       return "tone-indigo";
     case "image":
+      return "tone-cyan";
+    case "music":
+      return "tone-violet";
+    case "video":
+      return "tone-amber";
+    case "vision":
       return "tone-cyan";
     case "tts":
       return "tone-emerald";
@@ -120,6 +135,9 @@ export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProp
     }
     const map: Record<string, GenAiSubTab> = {
       image: "image",
+      music: "music",
+      video: "video",
+      vision: "vision",
       tts: "tts",
       stt: "stt",
       llm: "chat",

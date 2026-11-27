@@ -82,6 +82,18 @@ export async function setInputValue(
   });
 }
 
+export async function setSelectValue(select: HTMLSelectElement, value: string): Promise<void> {
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+    if (setter) {
+      setter.call(select, value);
+    } else {
+      select.value = value;
+    }
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
 export async function blur(element: HTMLElement): Promise<void> {
   await act(async () => {
     element.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));

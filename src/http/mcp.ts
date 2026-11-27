@@ -15,6 +15,10 @@ import {
   chatCompletionViaOrchestrator,
   generateImageViaOrchestrator,
   generateSpeechViaOrchestrator,
+  runEmbeddings,
+  runMusicGeneration,
+  runVideoGeneration,
+  runVisionAnalysis,
   transcribeAudioViaOrchestrator,
 } from "./openai-proxy.js";
 
@@ -137,7 +141,7 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
         "List all available training and GenAI recipes with GPU preference chains, estimated CU/hr rates, and parameter schemas.",
       inputSchema: z.object({
         capability: CapabilitySchema.optional().describe(
-          "Optional capability filter (training, image, tts, stt, llm, custom).",
+          "Optional capability filter (training, image, tts, stt, llm, music, video, vision, embeddings, custom).",
         ),
       }),
     },
@@ -465,6 +469,159 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
           sessionName: session.name,
           gpu: session.gpu,
           completion: payload,
+        };
+      }),
+  );
+
+  server.registerTool(
+    "generate_music",
+    {
+      description:
+        "Generate music audio from a text prompt using the music-gen recipe (lazy-boots a Colab GPU if needed), archives the WAV locally under outputs/music/, and returns local path and metadata.",
+      inputSchema: z.object({
+        prompt: z.string().min(1).describe("Text description of the music to generate."),
+        durationSec: z
+          .number()
+          .min(2)
+          .max(30)
+          .optional()
+          .describe("Audio duration in seconds (2..30, default 8)."),
+        guidanceScale: z.number().positive().optional().describe("Classifier-free guidance scale."),
+        seed: z.number().int().optional().describe("Optional random seed."),
+        model: z.string().optional().describe("Optional MusicGen model override."),
+        gpu: GpuTierSchema.optional().describe("Optional preferred GPU tier."),
+      }),
+    },
+    async (args) =>
+      runTool(async () => {
+        const result = await runMusicGeneration(orchestrator, args);
+        return {
+          localPath: result.localPath,
+          url: result.url,
+          filename: result.filename,
+          durationSec: result.durationSec,
+          sampleRate: result.sampleRate,
+          gpu: result.session.gpu,
+        };
+      }),
+  );
+
+  server.registerTool(
+    "generate_video",
+    {
+      description:
+        "Generate an MP4 video from a text prompt using the video-gen recipe (lazy-boots a Colab GPU if needed), archives the MP4 locally under outputs/videos/, and returns local path and metadata.",
+      inputSchema: z.object({
+        prompt: z.string().min(1).describe("Text description of the video to generate."),
+        negativePrompt: z.string().optional().describe("Optional negative prompt."),
+        width: z.number().int().positive().optional().describe("Video width in pixels."),
+        height: z.number().int().positive().optional().describe("Video height in pixels."),
+        numFrames: z.number().int().positive().optional().describe("Number of video frames."),
+        steps: z.number().int().positive().optional().describe("Diffusion inference steps."),
+        fps: z.number().int().positive().optional().describe("Frames per second."),
+        guidanceScale: z.number().positive().optional().describe("Classifier-free guidance scale."),
+        seed: z.number().int().optional().describe("Optional random seed."),
+        model: z.string().optional().describe("Optional video diffusion model override."),
+        gpu: GpuTierSchema.optional().describe("Optional preferred GPU tier."),
+      }),
+    },
+    async (args) =>
+      runTool(async () => {
+        const result = await runVideoGeneration(orchestrator, args);
+        return {
+          localPath: result.localPath,
+          url: result.url,
+          filename: result.filename,
+          frames: result.frames,
+          fps: result.fps,
+          width: result.width,
+          height: result.height,
+          gpu: result.session.gpu,
+        };
+      }),
+  );
+
+  server.registerTool(
+    "analyze_image",
+    {
+      description:
+        "Analyze an image with a Vision-Language Model using the vision-vlm recipe (lazy-boots a Colab GPU if needed). Provide either imagePath or imageBase64.",
+      inputSchema: z.object({
+        imagePath: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Local path to an image file (.png, .jpg, .jpeg, .webp)."),
+        imageBase64: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Base64-encoded image bytes (alternative to imagePath)."),
+        prompt: z.string().optional().describe("Question or instruction about the image."),
+        maxTokens: z.number().int().positive().optional().describe("Maximum tokens to generate."),
+        temperature: z.number().min(0).max(2).optional().describe("Sampling temperature."),
+        model: z.string().optional().describe("Optional Vision-Language model override."),
+        gpu: GpuTierSchema.optional().describe("Optional preferred GPU tier."),
+      }),
+    },
+    async (args) =>
+      runTool(async () => {
+        if (!args.imagePath && !args.imageBase64) {
+          throw new Error("Missing required parameter: provide either imagePath or imageBase64.");
+        }
+        let validatedImagePath: string | undefined;
+        if (args.imagePath) {
+          const safe = await assertSafeLocalPath(expandHomePath(args.imagePath), {
+            kind: "file",
+            maxBytes: 25 * 1024 * 1024,
+            label: "Image file",
+          });
+          validatedImagePath = safe.realPath;
+        }
+        const result = await runVisionAnalysis(orchestrator, {
+          imagePath: validatedImagePath,
+          imageBase64: args.imageBase64,
+          prompt: args.prompt,
+          maxTokens: args.maxTokens,
+          temperature: args.temperature,
+          model: args.model,
+          gpu: args.gpu,
+        });
+        return {
+          text: result.text,
+          model: result.model,
+          width: result.width,
+          height: result.height,
+          elapsedSec: result.elapsedSec,
+          gpu: result.session.gpu,
+        };
+      }),
+  );
+
+  server.registerTool(
+    "create_embeddings",
+    {
+      description:
+        "Generate dense vector embeddings using the embed-serve recipe (lazy-boots a Colab GPU if needed) via the OpenAI-compatible /v1/embeddings worker.",
+      inputSchema: z.object({
+        input: z
+          .union([z.string().min(1), z.array(z.string()).min(1)])
+          .describe("Single text string or non-empty array of strings to embed."),
+        model: z.string().optional().describe("Optional embedding model override."),
+        gpu: GpuTierSchema.optional().describe("Optional preferred GPU tier."),
+      }),
+    },
+    async (args) =>
+      runTool(async () => {
+        const result = await runEmbeddings(orchestrator, args);
+        const data = Array.isArray(result.data) ? result.data : [];
+        const dimensions = Array.isArray(data[0]?.embedding) ? data[0].embedding.length : 0;
+        return {
+          model: result.model,
+          count: data.length,
+          dimensions,
+          data,
+          usage: result.usage,
         };
       }),
   );

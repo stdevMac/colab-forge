@@ -246,3 +246,59 @@ export function ChevronIcon(props: IconProps) {
     </IconBase>
   );
 }
+
+export function MusicIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M9 18V5l12-2v13" />
+      <circle cx="6" cy="18" r="3" />
+      <circle cx="18" cy="16" r="3" />
+    </IconBase>
+  );
+}
+
+export function VideoIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <rect x="2.5" y="6" width="13.5" height="12" rx="2.5" />
+      <path d="M16 10l5.5-3v10L16 14v-4Z" />
+    </IconBase>
+  );
+}
+
+export function EyeIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z" />
+      <circle cx="12" cy="12" r="3" />
+    </IconBase>
+  );
+}
+
+export function KeyIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <circle cx="7.5" cy="14.5" r="4.5" />
+      <path d="M10.8 11.2L20 2l2 2-2.5 2.5 1.8 1.8-2 2-1.8-1.8-3.2 3.2" />
+    </IconBase>
+  );
+}
+
+export function SearchIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <circle cx="11" cy="11" r="7" />
+      <path d="M21 21l-4.35-4.35" />
+    </IconBase>
+  );
+}
+
+export function AlertIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M12 3L2.6 19.2A1.5 1.5 0 0 0 3.9 21.5h16.2a1.5 1.5 0 0 0 1.3-2.3L12 3Z" />
+      <path d="M12 9v4.5" />
+      <circle cx="12" cy="17" r="0.6" fill="currentColor" />
+    </IconBase>
+  );
+}

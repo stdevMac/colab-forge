@@ -7,8 +7,10 @@ import { readFile, readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
+import { embedServeRecipe } from "../../../recipes/embed-serve.js";
 import { imageFluxRecipe } from "../../../recipes/image-flux.js";
 import { llmServeRecipe } from "../../../recipes/llm-serve.js";
+import { musicGenRecipe } from "../../../recipes/music-gen.js";
 import {
   assertSafeRemotePort,
   buildColabPreamble,
@@ -20,6 +22,8 @@ import {
   trainScriptRecipe,
 } from "../../../recipes/train-script.js";
 import { trainSftLoraRecipe } from "../../../recipes/train-sft-lora.js";
+import { videoGenRecipe } from "../../../recipes/video-gen.js";
+import { visionVlmRecipe } from "../../../recipes/vision-vlm.js";
 import { voiceTtsRecipe } from "../../../recipes/voice-tts.js";
 import { whisperSttRecipe } from "../../../recipes/whisper-stt.js";
 import {
@@ -51,6 +55,10 @@ export const BUILTIN_RECIPES: RecipePlugin[] = [
   voiceTtsRecipe as unknown as RecipePlugin,
   whisperSttRecipe as unknown as RecipePlugin,
   llmServeRecipe as unknown as RecipePlugin,
+  musicGenRecipe as unknown as RecipePlugin,
+  videoGenRecipe as unknown as RecipePlugin,
+  visionVlmRecipe as unknown as RecipePlugin,
+  embedServeRecipe as unknown as RecipePlugin,
 ];
 
 export const BUILTIN_RECIPE_IDS: ReadonlySet<string> = new Set(

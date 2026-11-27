@@ -168,6 +168,38 @@ export interface ImageGenerationResult {
   }>;
 }
 
+export interface MusicGenerationResult {
+  local_path: string;
+  url: string;
+  filename: string;
+  duration_sec: number;
+  sample_rate: number;
+  gpu: GpuTier;
+  session: string;
+}
+
+export interface VideoGenerationResult {
+  local_path: string;
+  url: string;
+  filename: string;
+  frames: number;
+  fps: number;
+  width: number;
+  height: number;
+  gpu: GpuTier;
+  session: string;
+}
+
+export interface VisionAnalysisResult {
+  text: string;
+  model: string;
+  width: number;
+  height: number;
+  elapsed_sec: number;
+  gpu: GpuTier;
+  session: string;
+}
+
 export interface SpeechResult {
   blobUrl: string;
   localPath: string | null;
@@ -385,6 +417,81 @@ export async function generateImage(params: {
   return (await res.json()) as ImageGenerationResult;
 }
 
+export async function generateMusic(params: {
+  prompt: string;
+  durationSec?: number;
+  model?: string;
+  guidanceScale?: number;
+  seed?: number;
+}): Promise<MusicGenerationResult> {
+  const payload: Record<string, unknown> = {
+    prompt: params.prompt,
+    ...(params.durationSec !== undefined ? { durationSec: params.durationSec } : {}),
+    ...(params.model?.trim() ? { model: params.model.trim() } : {}),
+    ...(params.guidanceScale !== undefined ? { guidanceScale: params.guidanceScale } : {}),
+    ...(params.seed !== undefined ? { seed: params.seed } : {}),
+  };
+  const res = await fetch("/api/generate/music", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as MusicGenerationResult;
+}
+
+export async function generateVideo(params: {
+  prompt: string;
+  negativePrompt?: string;
+  width?: number;
+  height?: number;
+  numFrames?: number;
+  steps?: number;
+  fps?: number;
+  model?: string;
+}): Promise<VideoGenerationResult> {
+  const payload: Record<string, unknown> = {
+    prompt: params.prompt,
+    ...(params.negativePrompt?.trim() ? { negativePrompt: params.negativePrompt.trim() } : {}),
+    ...(params.width !== undefined ? { width: params.width } : {}),
+    ...(params.height !== undefined ? { height: params.height } : {}),
+    ...(params.numFrames !== undefined ? { numFrames: params.numFrames } : {}),
+    ...(params.steps !== undefined ? { steps: params.steps } : {}),
+    ...(params.fps !== undefined ? { fps: params.fps } : {}),
+    ...(params.model?.trim() ? { model: params.model.trim() } : {}),
+  };
+  const res = await fetch("/api/generate/video", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as VideoGenerationResult;
+}
+
+export async function analyzeImage(params: {
+  imageBase64?: string;
+  imagePath?: string;
+  prompt: string;
+  model?: string;
+  maxTokens?: number;
+}): Promise<VisionAnalysisResult> {
+  const payload: Record<string, unknown> = {
+    prompt: params.prompt,
+    ...(params.imageBase64 ? { imageBase64: params.imageBase64 } : {}),
+    ...(params.imagePath?.trim() ? { imagePath: params.imagePath.trim() } : {}),
+    ...(params.model?.trim() ? { model: params.model.trim() } : {}),
+    ...(params.maxTokens !== undefined ? { maxTokens: params.maxTokens } : {}),
+  };
+  const res = await fetch("/api/generate/vision", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as VisionAnalysisResult;
+}
+
 export async function generateSpeech(params: {
   input: string;
   voice: string;
@@ -429,6 +536,100 @@ export async function sendChatCompletion(params: {
     choices?: Array<{ message?: { content?: string } }>;
   };
   return data.choices?.[0]?.message?.content ?? "(empty response)";
+}
+
+export async function streamChatCompletion(params: {
+  model: string;
+  messages: ChatMessage[];
+  signal?: AbortSignal;
+  onToken: (delta: string) => void;
+}): Promise<string> {
+  const res = await fetch("/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream, application/json",
+    },
+    body: JSON.stringify({
+      model: params.model,
+      messages: params.messages,
+      stream: true,
+    }),
+    signal: params.signal,
+  });
+  if (!res.ok) throw new Error(await readError(res));
+
+  const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+  if (!contentType.includes("text/event-stream") || !res.body) {
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string }; delta?: { content?: string } }>;
+    };
+    const content = data.choices?.[0]?.message?.content ?? data.choices?.[0]?.delta?.content ?? "";
+    if (content) {
+      params.onToken(content);
+    }
+    return content || "(empty response)";
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let fullText = "";
+
+  const processLine = (rawLine: string): boolean => {
+    const line = rawLine.trim();
+    if (!line || line.startsWith(":") || !line.startsWith("data:")) {
+      return false;
+    }
+    const dataStr = line.slice(5).trim();
+    if (!dataStr) return false;
+    if (dataStr === "[DONE]") return true;
+
+    try {
+      const parsed = JSON.parse(dataStr) as {
+        choices?: Array<{
+          delta?: { content?: string };
+          message?: { content?: string };
+        }>;
+      };
+      const delta =
+        parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content ?? "";
+      if (delta) {
+        fullText += delta;
+        params.onToken(delta);
+      }
+    } catch {
+      // Ignore partial or non-JSON SSE chunks
+    }
+    return false;
+  };
+
+  try {
+    let doneStreaming = false;
+    while (!doneStreaming) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (processLine(line)) {
+          doneStreaming = true;
+          break;
+        }
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const line of buffer.split(/\r?\n/)) {
+        if (processLine(line)) break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return fullText || "(empty response)";
 }
 
 export async function preflightDataset(dataset: string): Promise<PreflightDatasetResult> {

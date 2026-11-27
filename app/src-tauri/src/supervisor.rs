@@ -64,9 +64,9 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(45);
 const HEALTH_EVERY: Duration = Duration::from_secs(5);
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 const MAX_BACKOFF_SECS: u64 = 30;
-/// Grace window matching `src/server.ts`'s 15s shutdown timeout so active Colab
-/// GPUs & SSH tunnels shut down cleanly on Quit before any SIGKILL fallback.
-const TERM_GRACE: Duration = Duration::from_secs(15);
+/// Grace window allowing Node's SIGTERM handler to stop active Colab GPUs & SSH
+/// tunnels cleanly on Quit before escalating to process-group SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(10);
 
 impl Supervisor {
     pub fn new(
@@ -151,8 +151,14 @@ impl Supervisor {
         };
         if let Some(child) = child {
             self.log(&format!("shutdown: sending SIGTERM to pid {}", child.id()));
-            terminate(child);
-            self.log("shutdown: daemon exited cleanly");
+            if terminate(child) {
+                self.log("shutdown: daemon exited cleanly");
+            } else {
+                self.log(&format!(
+                    "shutdown: daemon did not exit within {}s; escalated to SIGKILL",
+                    TERM_GRACE.as_secs()
+                ));
+            }
         }
         self.set_status(Status::Stopped);
     }
@@ -368,14 +374,20 @@ impl Supervisor {
     }
 }
 
-/// Gracefully terminate the daemon process group with `SIGTERM`, waiting up to
-/// `TERM_GRACE` (15s) so Colab GPUs and SSH tunnels close cleanly before `SIGKILL`.
-fn terminate(mut child: Child) {
+/// Gracefully terminate the daemon on Unix by sending `SIGTERM` directly to the
+/// daemon PID first (so Node's `SIGTERM` handler can cleanly stop active Colab
+/// GPUs without killing in-flight cleanup subprocesses), waiting up to
+/// `TERM_GRACE` (10s) before escalating to `SIGKILL` / process-group teardown.
+///
+/// Returns `true` if the daemon exited cleanly within the grace period.
+fn terminate(mut child: Child) -> bool {
     #[cfg(unix)]
-    let pgid = child.id() as i32;
+    let pid = i32::try_from(child.id()).ok().filter(|&p| p > 0);
     #[cfg(unix)]
-    unsafe {
-        libc::kill(-pgid, libc::SIGTERM);
+    if let Some(pid) = pid {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
     }
 
     let deadline = Instant::now() + TERM_GRACE;
@@ -389,8 +401,18 @@ fn terminate(mut child: Child) {
     }
 
     #[cfg(unix)]
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
+    if let Some(pid) = pid {
+        if !exited {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
+            }
+        } else {
+            // Reap any straggler descendants left behind after the daemon exited.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
     }
     #[cfg(not(unix))]
     if !exited {
@@ -399,6 +421,7 @@ fn terminate(mut child: Child) {
     if !exited {
         let _ = child.wait();
     }
+    exited
 }
 
 #[cfg(target_os = "macos")]
@@ -577,5 +600,28 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_sends_sigterm_directly_to_pid_for_clean_shutdown() {
+        assert_eq!(TERM_GRACE, Duration::from_secs(10));
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("trap 'exit 0' TERM; while true; do sleep 0.05; done")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        own_process_group(&mut cmd);
+        let child = cmd.spawn().expect("spawn test shell");
+        // Give the shell a moment to register its SIGTERM trap.
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        let clean = terminate(child);
+        assert!(clean, "child should exit cleanly on SIGTERM");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "clean SIGTERM exit should not wait for full grace timeout"
+        );
     }
 }

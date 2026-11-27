@@ -36,6 +36,10 @@ pub struct TraySummary {
     pub burn_rate_cu_hr: f64,
     pub active_sessions_count: usize,
     pub active_jobs_count: usize,
+    #[serde(default, rename = "orphansCount")]
+    pub orphans_count: Option<u32>,
+    #[serde(default, rename = "usageError")]
+    pub usage_error: Option<String>,
     #[serde(default)]
     pub sessions: Vec<SessionSummary>,
     #[serde(default)]
@@ -154,7 +158,9 @@ pub fn select_visual(daemon_status: &DaemonStatus, summary: Option<&TraySummary>
         DaemonStatus::Starting | DaemonStatus::Stopped => TrayVisual::Starting,
         DaemonStatus::Attention(_) => TrayVisual::Attention,
         DaemonStatus::Running => match summary {
-            Some(s) if s.status == "error" => TrayVisual::Attention,
+            Some(s) if s.status == "error" || s.orphans_count.unwrap_or(0) > 0 => {
+                TrayVisual::Attention
+            }
             Some(s)
                 if s.status == "active"
                     || s.active_sessions_count > 0
@@ -167,6 +173,52 @@ pub fn select_visual(daemon_status: &DaemonStatus, summary: Option<&TraySummary>
     }
 }
 
+/// Whether the "Stop All GPUs" tray item should be enabled.
+pub fn should_enable_stop_all(
+    daemon_status: &DaemonStatus,
+    summary: Option<&TraySummary>,
+) -> bool {
+    if *daemon_status != DaemonStatus::Running {
+        return false;
+    }
+    match summary {
+        Some(s) => {
+            s.status == "active"
+                || s.status == "error"
+                || s.active_sessions_count > 0
+                || s.active_jobs_count > 0
+                || s.orphans_count.unwrap_or(0) > 0
+        }
+        None => true,
+    }
+}
+
+/// Label for the "Stop All GPUs" tray menu item, highlighting any orphaned GPUs.
+pub fn format_stop_all_label(summary: Option<&TraySummary>) -> String {
+    let orphans = summary.and_then(|s| s.orphans_count).unwrap_or(0);
+    if orphans > 0 {
+        let unit = if orphans == 1 { "orphan" } else { "orphans" };
+        format!("Stop All GPUs (⚠ {orphans} {unit})")
+    } else {
+        "Stop All GPUs".to_string()
+    }
+}
+
+fn format_orphans_badge(count: u32) -> String {
+    let unit = if count == 1 { "GPU" } else { "GPUs" };
+    format!("⚠ {count} orphaned Colab {unit}")
+}
+
+fn truncate_inline(text: &str, max_chars: usize) -> String {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    if first_line.chars().count() <= max_chars {
+        return first_line.to_string();
+    }
+    let mut out: String = first_line.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 /// Format a `TraySummary` into a concise human-readable tray menu status line.
 ///
 /// Examples:
@@ -174,21 +226,37 @@ pub fn select_visual(daemon_status: &DaemonStatus, summary: Option<&TraySummary>
 /// - `Active · 1 GPU · 2.33 CU/hr · 8m left`
 /// - `Active · 2 GPUs · 4.66 CU/hr · 5m left`
 /// - `Active · 1 job · 2.33 CU/hr`
+/// - `⚠ 2 orphaned Colab GPUs · 999.8 CU (4.66/hr)`
 /// - `Error · Colab usage unavailable`
 pub fn format_summary_line(summary: &TraySummary, now_unix_secs: i64) -> String {
+    let orphans = summary.orphans_count.unwrap_or(0);
+
     if summary.status == "error" {
+        let mut parts = Vec::new();
         if summary.active_sessions_count > 0 {
             let gpu_word = if summary.active_sessions_count == 1 {
                 "GPU"
             } else {
                 "GPUs"
             };
-            return format!(
+            parts.push(format!(
                 "Error · {} {gpu_word} active · Usage check failed",
                 summary.active_sessions_count
-            );
+            ));
+        } else if let Some(err) = summary
+            .usage_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("Error · {}", truncate_inline(err, 64)));
+        } else {
+            parts.push("Error · Colab usage unavailable".to_string());
         }
-        return "Error · Colab usage unavailable".to_string();
+        if orphans > 0 {
+            parts.push(format_orphans_badge(orphans));
+        }
+        return parts.join(" · ");
     }
 
     if summary.status == "active"
@@ -218,7 +286,19 @@ pub fn format_summary_line(summary: &TraySummary, now_unix_secs: i64) -> String 
         {
             parts.push(format_countdown(remaining_secs));
         }
+        if orphans > 0 {
+            parts.push(format_orphans_badge(orphans));
+        }
         return parts.join(" · ");
+    }
+
+    if orphans > 0 {
+        return format!(
+            "{} · {:.1} CU ({:.2}/hr)",
+            format_orphans_badge(orphans),
+            summary.balance_cu,
+            summary.burn_rate_cu_hr
+        );
     }
 
     format!(
@@ -393,6 +473,8 @@ mod tests {
             burn_rate_cu_hr: 4.66,
             active_sessions_count: 2,
             active_jobs_count: 1,
+            orphans_count: None,
+            usage_error: None,
             sessions: vec![
                 SessionSummary {
                     name: "s1".into(),
@@ -429,6 +511,8 @@ mod tests {
             burn_rate_cu_hr: 8.16,
             active_sessions_count: 0,
             active_jobs_count: 1,
+            orphans_count: Some(0),
+            usage_error: None,
             sessions: vec![],
             checked_at: String::new(),
         };
@@ -443,6 +527,8 @@ mod tests {
             burn_rate_cu_hr: 0.0,
             active_sessions_count: 0,
             active_jobs_count: 0,
+            orphans_count: None,
+            usage_error: None,
             sessions: vec![],
             checked_at: String::new(),
         };
@@ -491,5 +577,70 @@ mod tests {
         assert_eq!(format_countdown(480), "8m left");
         assert_eq!(format_countdown(3600), "1h left");
         assert_eq!(format_countdown(4500), "1h 15m left");
+    }
+
+    #[test]
+    fn parses_orphans_and_usage_error_and_enables_stop_all() {
+        let now = parse_iso8601_utc("2026-11-26T12:05:00.000Z").unwrap();
+
+        // Idle with 0 orphans disables Stop All GPUs
+        let idle = parse_tray_summary_response(&http_ok(
+            r#"{"status":"idle","balanceCu":999.0,"burnRateCuHr":0,"activeSessionsCount":0,"activeJobsCount":0,"orphansCount":0,"sessions":[],"checkedAt":"2026-11-26T12:05:00.000Z"}"#,
+        ))
+        .expect("idle with zero orphans");
+        assert_eq!(idle.orphans_count, Some(0));
+        assert!(!should_enable_stop_all(&DaemonStatus::Running, Some(&idle)));
+        assert_eq!(format_stop_all_label(Some(&idle)), "Stop All GPUs");
+
+        // Idle with 2 orphaned Colab GPUs: surfaces warning in status/tooltip, attention visual, enables Stop All GPUs
+        let orphaned = parse_tray_summary_response(&http_ok(
+            r#"{"status":"idle","balanceCu":995.2,"burnRateCuHr":4.66,"activeSessionsCount":0,"activeJobsCount":0,"orphansCount":2,"sessions":[],"checkedAt":"2026-11-26T12:05:00.000Z"}"#,
+        ))
+        .expect("idle with orphans");
+        assert_eq!(orphaned.orphans_count, Some(2));
+        let line = format_summary_line(&orphaned, now);
+        assert_eq!(line, "⚠ 2 orphaned Colab GPUs · 995.2 CU (4.66/hr)");
+        assert_eq!(
+            format_tooltip(&line),
+            "Colab Forge — ⚠ 2 orphaned Colab GPUs · 995.2 CU (4.66/hr)"
+        );
+        assert_eq!(
+            select_visual(&DaemonStatus::Running, Some(&orphaned)),
+            TrayVisual::Attention
+        );
+        assert!(should_enable_stop_all(
+            &DaemonStatus::Running,
+            Some(&orphaned)
+        ));
+        assert!(!should_enable_stop_all(
+            &DaemonStatus::Stopped,
+            Some(&orphaned)
+        ));
+        assert_eq!(
+            format_stop_all_label(Some(&orphaned)),
+            "Stop All GPUs (⚠ 2 orphans)"
+        );
+
+        // Error state with usageError + 1 orphan
+        let err_with_orphan = parse_tray_summary_response(&http_ok(
+            r#"{"status":"error","balanceCu":0,"burnRateCuHr":0,"activeSessionsCount":0,"activeJobsCount":0,"orphansCount":1,"usageError":"colab auth expired","sessions":[],"checkedAt":"2026-11-26T12:05:00.000Z"}"#,
+        ))
+        .expect("error with usageError and orphan");
+        assert_eq!(
+            err_with_orphan.usage_error.as_deref(),
+            Some("colab auth expired")
+        );
+        assert_eq!(
+            format_summary_line(&err_with_orphan, now),
+            "Error · colab auth expired · ⚠ 1 orphaned Colab GPU"
+        );
+        assert!(should_enable_stop_all(
+            &DaemonStatus::Running,
+            Some(&err_with_orphan)
+        ));
+        assert_eq!(
+            format_stop_all_label(Some(&err_with_orphan)),
+            "Stop All GPUs (⚠ 1 orphan)"
+        );
     }
 }

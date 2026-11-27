@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  analyzeImage,
   cancelJob,
   fetchDoctor,
   fetchStatus,
   fileToBase64,
+  generateMusic,
+  generateVideo,
   preflightDataset,
+  streamChatCompletion,
   transcribeAudio,
 } from "../src/api";
 import { jsonResponse } from "./render-helper";
@@ -152,5 +156,117 @@ describe("api helpers", () => {
       body: "{}",
     });
     expect(job.state).toBe("cancelled");
+  });
+
+  it("generateMusic, generateVideo, and analyzeImage call the /api/generate/* endpoints", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonResponse({
+          local_path: "./outputs/music/track.wav",
+          url: "/outputs/music/track.wav",
+          filename: "track.wav",
+          duration_sec: 8,
+          sample_rate: 32000,
+          gpu: "T4",
+          session: "cf-music-1",
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          local_path: "./outputs/videos/clip.mp4",
+          url: "/outputs/videos/clip.mp4",
+          filename: "clip.mp4",
+          frames: 25,
+          fps: 16,
+          width: 512,
+          height: 320,
+          gpu: "L4",
+          session: "cf-video-1",
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          text: "A serene mountain landscape.",
+          model: "Qwen/Qwen2.5-VL-3B-Instruct",
+          width: 1024,
+          height: 768,
+          elapsed_sec: 1.8,
+          gpu: "L4",
+          session: "cf-vision-1",
+        }),
+      );
+
+    const music = await generateMusic({
+      prompt: "lofi chill beats",
+      durationSec: 8,
+      model: "facebook/musicgen-small",
+    });
+    expect(music.filename).toBe("track.wav");
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe("/api/generate/music");
+
+    const video = await generateVideo({
+      prompt: "ocean waves",
+      width: 512,
+      height: 320,
+      numFrames: 25,
+      steps: 18,
+    });
+    expect(video.frames).toBe(25);
+    expect(fetchSpy.mock.calls[1]?.[0]).toBe("/api/generate/video");
+
+    const vision = await analyzeImage({
+      imagePath: "./outputs/pic.png",
+      prompt: "Describe this",
+      model: "Qwen/Qwen2.5-VL-3B-Instruct",
+    });
+    expect(vision.text).toBe("A serene mountain landscape.");
+    expect(fetchSpy.mock.calls[2]?.[0]).toBe("/api/generate/vision");
+  });
+
+  it("streamChatCompletion streams SSE delta chunks and falls back cleanly to JSON", async () => {
+    const encoder = new TextEncoder();
+    const sseStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\ndata: {"choices":[{"delta":{"content":" world"}}]}\n\n',
+          ),
+        );
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    });
+
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(sseStream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          choices: [{ message: { content: "Fallback JSON reply" } }],
+        }),
+      );
+
+    const tokens: string[] = [];
+    const streamed = await streamChatCompletion({
+      model: "Qwen/Qwen2.5-7B-Instruct",
+      messages: [{ role: "user", content: "Hi" }],
+      onToken: (delta) => tokens.push(delta),
+    });
+    expect(tokens).toEqual(["Hello", " world"]);
+    expect(streamed).toBe("Hello world");
+
+    const fallbackTokens: string[] = [];
+    const fallback = await streamChatCompletion({
+      model: "Qwen/Qwen2.5-7B-Instruct",
+      messages: [{ role: "user", content: "Hi" }],
+      onToken: (delta) => fallbackTokens.push(delta),
+    });
+    expect(fallbackTokens).toEqual(["Fallback JSON reply"]);
+    expect(fallback).toBe("Fallback JSON reply");
   });
 });

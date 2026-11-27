@@ -2,16 +2,53 @@ import { useCallback, useEffect, useState } from "react";
 import {
   type ClientStatusItem,
   type DoctorResponse,
+  type SecretMetadata,
   connectClientApi,
+  deleteSecret,
   disconnectClientApi,
   fetchClients,
   fetchDoctor,
+  fetchSecrets,
+  saveSecret,
 } from "../api";
-import { CheckIcon, CopyIcon, PlugIcon, RefreshIcon } from "./Icons";
+import { CheckIcon, CopyIcon, KeyIcon, PlugIcon, RefreshIcon, ShieldIcon } from "./Icons";
 
 type SnippetClient = "claude-code" | "cursor" | "codex" | "antigravity";
 
-export function ConnectSetup() {
+interface ConnectSetupProps {
+  refreshTrigger?: number;
+}
+
+const DEFAULT_SECRETS: readonly SecretMetadata[] = [
+  {
+    name: "HF_TOKEN",
+    isSet: false,
+    description: "Hugging Face token for gated models & private datasets",
+  },
+  {
+    name: "WANDB_API_KEY",
+    isSet: false,
+    description: "Weights & Biases API key for training telemetry",
+  },
+];
+
+function mergeSecrets(remote: SecretMetadata[]): SecretMetadata[] {
+  const byName = new Map<string, SecretMetadata>();
+  for (const def of DEFAULT_SECRETS) {
+    byName.set(def.name, { ...def });
+  }
+  for (const item of remote) {
+    const existing = byName.get(item.name);
+    byName.set(item.name, {
+      ...existing,
+      ...item,
+      description: item.description ?? existing?.description,
+    });
+  }
+  return Array.from(byName.values());
+}
+
+export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
   const origin =
     typeof window !== "undefined" && window.location.origin.startsWith("http")
       ? window.location.origin
@@ -28,6 +65,17 @@ export function ConnectSetup() {
   const [clients, setClients] = useState<ClientStatusItem[]>([]);
   const [busyClient, setBusyClient] = useState<string | null>(null);
   const [clientNotice, setClientNotice] = useState<string | null>(null);
+
+  // Local Secrets Vault state
+  const [secrets, setSecrets] = useState<SecretMetadata[]>(() => mergeSecrets([]));
+  const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
+  const [busySecret, setBusySecret] = useState<string | null>(null);
+  const [secretNotice, setSecretNotice] = useState<{ tone: "info" | "error"; text: string } | null>(
+    null,
+  );
+  const [addingCustom, setAddingCustom] = useState(false);
+  const [customKeyName, setCustomKeyName] = useState("");
+  const [customKeyValue, setCustomKeyValue] = useState("");
 
   const loadDoctor = useCallback(async () => {
     setLoadingDoctor(true);
@@ -51,10 +99,21 @@ export function ConnectSetup() {
     }
   }, []);
 
+  const loadSecrets = useCallback(async () => {
+    try {
+      const list = await fetchSecrets();
+      setSecrets(mergeSecrets(list));
+    } catch {
+      // Keep default secret rows visible even if daemon is starting or older
+    }
+  }, []);
+
   useEffect(() => {
+    void refreshTrigger;
     void loadDoctor();
     void loadClients();
-  }, [loadDoctor, loadClients]);
+    void loadSecrets();
+  }, [loadDoctor, loadClients, loadSecrets, refreshTrigger]);
 
   async function copyText(key: string, value: string) {
     try {
@@ -84,6 +143,73 @@ export function ConnectSetup() {
     } finally {
       setBusyClient(null);
     }
+  }
+
+  async function handleSaveSecret(name: string, rawValue?: string) {
+    const value = (rawValue ?? secretDrafts[name] ?? "").trim();
+    if (!value) return;
+    setBusySecret(name);
+    setSecretNotice(null);
+    try {
+      const saved = await saveSecret(name, value);
+      setSecrets((prev) => {
+        const exists = prev.some((s) => s.name === saved.name);
+        if (exists) {
+          return prev.map((s) => (s.name === saved.name ? { ...s, ...saved, isSet: true } : s));
+        }
+        return [...prev, { ...saved, isSet: true }];
+      });
+      setSecretDrafts((prev) => ({ ...prev, [name]: "" }));
+      setSecretNotice({
+        tone: "info",
+        text: `Saved ${saved.name} locally${saved.preview ? ` (${saved.preview})` : ""}.`,
+      });
+    } catch (err: unknown) {
+      setSecretNotice({
+        tone: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusySecret(null);
+    }
+  }
+
+  async function handleDeleteSecret(name: string) {
+    setBusySecret(name);
+    setSecretNotice(null);
+    try {
+      await deleteSecret(name);
+      const isDefault = DEFAULT_SECRETS.some((d) => d.name === name);
+      setSecrets((prev) =>
+        isDefault
+          ? prev.map((s) =>
+              s.name === name
+                ? { ...s, isSet: false, preview: undefined, updatedAt: undefined }
+                : s,
+            )
+          : prev.filter((s) => s.name !== name),
+      );
+      setSecretDrafts((prev) => ({ ...prev, [name]: "" }));
+      setSecretNotice({ tone: "info", text: `Cleared ${name} from local secrets vault.` });
+    } catch (err: unknown) {
+      setSecretNotice({
+        tone: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusySecret(null);
+    }
+  }
+
+  async function handleAddCustomSecret(e: React.FormEvent) {
+    e.preventDefault();
+    const key = customKeyName.trim().toUpperCase();
+    const val = customKeyValue.trim();
+    if (!key || !val) return;
+    await handleSaveSecret(key, val);
+    setCustomKeyName("");
+    setCustomKeyValue("");
+    setAddingCustom(false);
   }
 
   const snippets: Record<SnippetClient, { label: string; cli?: string; config: string }> = {
@@ -198,6 +324,139 @@ export function ConnectSetup() {
           </div>
         </section>
       )}
+
+      {/* Local Secrets Vault */}
+      <section className="card">
+        <div className="card-header">
+          <div>
+            <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <KeyIcon size={15} />
+              <span>Local Secrets Vault</span>
+            </h2>
+            <p className="card-sub">
+              Manage API tokens injected automatically into remote Colab GPU recipes.
+            </p>
+          </div>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => setAddingCustom((prev) => !prev)}
+            >
+              {addingCustom ? "Cancel" : "+ Custom Key"}
+            </button>
+            <button type="button" className="btn btn-xs" onClick={() => void loadSecrets()}>
+              <RefreshIcon size={13} />
+              <span>Refresh</span>
+            </button>
+          </div>
+        </div>
+
+        {secretNotice && (
+          <div className={`banner ${secretNotice.tone}`} style={{ marginBottom: 12 }}>
+            {secretNotice.text}
+          </div>
+        )}
+
+        {addingCustom && (
+          <form
+            className="secret-custom-form"
+            onSubmit={(e) => void handleAddCustomSecret(e)}
+            style={{ marginBottom: 12 }}
+          >
+            <input
+              type="text"
+              className="input input-compact"
+              placeholder="ENV_VAR_NAME (e.g. OPENAI_API_KEY)"
+              value={customKeyName}
+              onChange={(e) => setCustomKeyName(e.target.value)}
+              aria-label="Custom secret name"
+              required
+            />
+            <input
+              type="password"
+              className="input"
+              placeholder="Paste secret value…"
+              value={customKeyValue}
+              onChange={(e) => setCustomKeyValue(e.target.value)}
+              aria-label="Custom secret value"
+              required
+            />
+            <button
+              type="submit"
+              className="btn btn-primary btn-sm"
+              disabled={!customKeyName.trim() || !customKeyValue.trim() || busySecret !== null}
+            >
+              Add Secret
+            </button>
+          </form>
+        )}
+
+        <div className="secrets-list">
+          {secrets.map((secret) => {
+            const draft = secretDrafts[secret.name] ?? "";
+            const busy = busySecret === secret.name;
+            return (
+              <div className="secret-row" key={secret.name}>
+                <div className="secret-row-head">
+                  <div>
+                    <div className="secret-name-line">
+                      <code>{secret.name}</code>
+                      <span className={`badge ${secret.isSet ? "ok" : ""}`}>
+                        {secret.isSet
+                          ? `Configured${secret.preview ? ` • ${secret.preview}` : ""}`
+                          : "Not set"}
+                      </span>
+                    </div>
+                    {secret.description && <div className="card-sub">{secret.description}</div>}
+                  </div>
+                </div>
+                <div className="secret-controls">
+                  <input
+                    id={`secret-${secret.name}`}
+                    type="password"
+                    className="input"
+                    value={draft}
+                    onChange={(e) =>
+                      setSecretDrafts((prev) => ({ ...prev, [secret.name]: e.target.value }))
+                    }
+                    placeholder={
+                      secret.isSet ? "Enter new value to rotate…" : `Paste ${secret.name} value…`
+                    }
+                    aria-label={`${secret.name} value`}
+                    autoComplete="off"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={busy || !draft.trim()}
+                    onClick={() => void handleSaveSecret(secret.name)}
+                  >
+                    {busy ? "Saving…" : "Save"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy || !secret.isSet}
+                    onClick={() => void handleDeleteSecret(secret.name)}
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="vault-note">
+          <ShieldIcon size={14} style={{ flexShrink: 0 }} />
+          <span>
+            Secrets are stored locally at <code>~/.config/colab-forge/secrets.json</code> (
+            <code>0600</code>), auto-injected into Colab recipes, and never returned in plaintext or
+            written to job logs.
+          </span>
+        </div>
+      </section>
 
       <div className="grid-equal">
         {/* Endpoints & Manual Snippets */}

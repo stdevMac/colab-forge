@@ -2,6 +2,7 @@ import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { EmbedServeParamsSchema, embedServeRecipe } from "../recipes/embed-serve.js";
 import {
   DEFAULT_FLUX_MODEL,
   DEFAULT_SDXL_TURBO_MODEL,
@@ -10,6 +11,7 @@ import {
   resolveImageModel,
 } from "../recipes/image-flux.js";
 import { LlmServeParamsSchema, llmServeRecipe } from "../recipes/llm-serve.js";
+import { MusicGenParamsSchema, musicGenRecipe } from "../recipes/music-gen.js";
 import {
   REMOTE_HF_TRANSFER_EXPORT,
   REMOTE_LAST_HIT_FILE,
@@ -22,6 +24,8 @@ import {
   trainSftLoraRecipe,
   validateJsonlDataset,
 } from "../recipes/train-sft-lora.js";
+import { VideoGenParamsSchema, videoGenRecipe } from "../recipes/video-gen.js";
+import { VisionVlmParamsSchema, visionVlmRecipe } from "../recipes/vision-vlm.js";
 import { VoiceTtsParamsSchema, voiceTtsRecipe } from "../recipes/voice-tts.js";
 import { WhisperSttParamsSchema, whisperSttRecipe } from "../recipes/whisper-stt.js";
 import { CostGuard } from "../src/core/cost-guard.js";
@@ -85,21 +89,25 @@ describe("remote-watchdog", () => {
 });
 
 describe("built-in recipes", () => {
-  it("loads all 6 built-in recipes via createDefaultRecipeRegistry", async () => {
+  it("loads all 10 built-in recipes via createDefaultRecipeRegistry", async () => {
     const emptyDir = await createTempDir();
     const registry = await createDefaultRecipeRegistry({ userRecipesDir: emptyDir });
 
-    expect(BUILTIN_RECIPES).toHaveLength(6);
+    expect(BUILTIN_RECIPES).toHaveLength(10);
     expect(
       registry
         .list()
         .map((r) => r.spec.id)
         .sort(),
     ).toEqual([
+      "embed-serve",
       "image-flux",
       "llm-serve",
+      "music-gen",
       "train-script",
       "train-sft-lora",
+      "video-gen",
+      "vision-vlm",
       "voice-tts",
       "whisper-stt",
     ]);
@@ -112,9 +120,13 @@ describe("built-in recipes", () => {
     expect(registry.findByCapability("tts").map((r) => r.spec.id)).toEqual(["voice-tts"]);
     expect(registry.findByCapability("stt").map((r) => r.spec.id)).toEqual(["whisper-stt"]);
     expect(registry.findByCapability("llm").map((r) => r.spec.id)).toEqual(["llm-serve"]);
+    expect(registry.findByCapability("music").map((r) => r.spec.id)).toEqual(["music-gen"]);
+    expect(registry.findByCapability("video").map((r) => r.spec.id)).toEqual(["video-gen"]);
+    expect(registry.findByCapability("vision").map((r) => r.spec.id)).toEqual(["vision-vlm"]);
+    expect(registry.findByCapability("embeddings").map((r) => r.spec.id)).toEqual(["embed-serve"]);
 
     const serialized = registry.listSerialized();
-    expect(serialized).toHaveLength(6);
+    expect(serialized).toHaveLength(10);
     for (const item of serialized) {
       expect(item.remotePort).not.toBe(8080);
       expect(item.paramsJsonSchema).toBeTypeOf("object");
@@ -123,7 +135,7 @@ describe("built-in recipes", () => {
     expect(() => registry.require("does-not-exist")).toThrow(/Unknown recipe/);
   });
 
-  it("validates default params and generates compliant scripts for all 6 recipes", () => {
+  it("validates default params and generates compliant scripts for all 10 recipes", () => {
     const cases = [
       {
         recipe: trainSftLoraRecipe,
@@ -136,6 +148,30 @@ describe("built-in recipes", () => {
         params: TrainScriptParamsSchema.parse({ entrypoint: "examples/tiny_train.py" }),
         ctx: makeContext({ gpu: "T4", vramGb: 15.4, idleTimeoutSec: 0 }),
         isService: false,
+      },
+      {
+        recipe: musicGenRecipe,
+        params: MusicGenParamsSchema.parse({}),
+        ctx: makeContext({ gpu: "T4", vramGb: 15.4, remotePort: 8094 }),
+        isService: true,
+      },
+      {
+        recipe: videoGenRecipe,
+        params: VideoGenParamsSchema.parse({}),
+        ctx: makeContext({ gpu: "L4", vramGb: 23, remotePort: 8095 }),
+        isService: true,
+      },
+      {
+        recipe: visionVlmRecipe,
+        params: VisionVlmParamsSchema.parse({}),
+        ctx: makeContext({ gpu: "L4", vramGb: 23, remotePort: 8096 }),
+        isService: true,
+      },
+      {
+        recipe: embedServeRecipe,
+        params: EmbedServeParamsSchema.parse({}),
+        ctx: makeContext({ gpu: "T4", vramGb: 15.4, remotePort: 8097 }),
+        isService: true,
       },
       {
         recipe: imageFluxRecipe,
@@ -178,12 +214,15 @@ describe("built-in recipes", () => {
       expect(run).not.toContain("port=8080");
 
       if (isService) {
-        expect(recipe.spec.remotePort).toBe(8090);
+        expect(recipe.spec.remotePort).toBeGreaterThanOrEqual(8090);
+        expect(recipe.spec.remotePort).not.toBe(8080);
         expect(recipe.spec.healthPath).toBe("/health");
         expect(recipe.spec.defaultIdleTimeoutSec).toBe(600);
-        expect(bootstrap).toContain("uv pip install --system");
+        if (recipe.spec.packages.length > 0) {
+          expect(bootstrap).toContain("uv pip install --system");
+        }
         expect(run).toContain("127.0.0.1");
-        expect(run).toContain("8090");
+        expect(run).toContain(String(ctx.remotePort));
         expect(run).toContain("nohup ");
         expect(run).toContain("/tmp/colab_forge_worker.log");
         expect(run).toContain(REMOTE_LAST_HIT_FILE);
@@ -627,7 +666,7 @@ describe("custom user YAML recipes", () => {
     await writeFile(path.join(dir, "README.txt"), "ignore me", "utf8");
 
     const registry = await createDefaultRecipeRegistry({ userRecipesDir: dir });
-    expect(registry.list().length).toBe(8);
+    expect(registry.list().length).toBe(12);
 
     const customAsr = registry.require("custom-asr");
     expect(customAsr.spec.capability).toBe("stt");
@@ -659,7 +698,7 @@ describe("custom user YAML recipes", () => {
     await copyFile(exampleYaml, path.join(dir, "custom-recipe.yaml"));
 
     const registry = await createDefaultRecipeRegistry({ userRecipesDir: dir });
-    expect(registry.list()).toHaveLength(7);
+    expect(registry.list()).toHaveLength(11);
 
     const custom = registry.require("custom-embeddings");
     expect(custom.spec.kind).toBe("service");
@@ -703,7 +742,7 @@ describe("custom user YAML recipes", () => {
     const registry = await createDefaultRecipeRegistry({
       userRecipesDir: path.join(os.tmpdir(), "colab-forge-nonexistent-dir-999999"),
     });
-    expect(registry.list()).toHaveLength(6);
+    expect(registry.list()).toHaveLength(10);
   });
 });
 
