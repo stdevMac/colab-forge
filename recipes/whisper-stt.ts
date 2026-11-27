@@ -82,48 +82,28 @@ def _resolve_hf_whisper_model(model_name: str) -> str:
     return "openai/whisper-small"
 
 
-def _load_backend():
+def _has_cuda12_cublas() -> bool:
+    import ctypes
+
+    for lib_name in ("libcublas.so.12", "libcublasLt.so.12"):
+        try:
+            ctypes.CDLL(lib_name)
+        except OSError:
+            return False
+    return True
+
+
+def _load_transformers_backend(reason: Optional[str] = None):
     global _engine, _backend, _loaded_model, _fallback_reason
-    if _engine is not None:
-        return _engine
-
-    has_cuda = torch.cuda.is_available()
-    device = "cuda" if has_cuda else "cpu"
-
-    # Primary backend: faster-whisper
-    try:
-        from faster_whisper import WhisperModel
-
-        candidates = [COMPUTE_TYPE] if has_cuda else ["int8", "float32"]
-        if has_cuda and "int8" not in candidates:
-            candidates.append("int8")
-
-        last_err: Optional[Exception] = None
-        for ctype in candidates:
-            try:
-                _engine = WhisperModel(REQUESTED_MODEL, device=device, compute_type=ctype)
-                _backend = "faster-whisper"
-                _loaded_model = REQUESTED_MODEL
-                _fallback_reason = None
-                return _engine
-            except Exception as err:
-                last_err = err
-                print(
-                    f"[colab-forge] faster-whisper init failed with compute_type={ctype}: {err}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-        if last_err is not None:
-            raise last_err
-    except Exception as fw_err:
-        _fallback_reason = f"faster-whisper unavailable: {fw_err}"
+    if reason:
+        _fallback_reason = reason
         print(
-            f"[colab-forge] {_fallback_reason}; falling back to transformers ASR pipeline",
+            f"[colab-forge] {reason}; falling back to transformers ASR pipeline",
             file=sys.stderr,
             flush=True,
         )
 
-    # Automatic fallback: pre-installed torch + transformers ASR pipeline
+    has_cuda = torch.cuda.is_available()
     from transformers import pipeline as hf_pipeline
 
     hf_model = _resolve_hf_whisper_model(REQUESTED_MODEL)
@@ -154,8 +134,80 @@ def _load_backend():
     return _engine
 
 
-def _read_audio_waveform(file_path: str) -> tuple[Any, int, float]:
-    """Decode audio file to mono 16kHz float32 numpy array + sample rate + duration."""
+def _load_backend():
+    global _engine, _backend, _loaded_model, _fallback_reason
+    if _engine is not None:
+        return _engine
+
+    has_cuda = torch.cuda.is_available()
+    device = "cuda" if has_cuda else "cpu"
+
+    # Primary backend: faster-whisper (requires libcublas.so.12 on CUDA)
+    if has_cuda and not _has_cuda12_cublas():
+        return _load_transformers_backend(
+            "CUDA 12 libcublas.so.12 not available (CUDA 13+ runtime detected)"
+        )
+
+    try:
+        from faster_whisper import WhisperModel
+
+        candidates = [COMPUTE_TYPE] if has_cuda else ["int8", "float32"]
+        if has_cuda and "int8" not in candidates:
+            candidates.append("int8")
+
+        last_err: Optional[Exception] = None
+        for ctype in candidates:
+            try:
+                _engine = WhisperModel(REQUESTED_MODEL, device=device, compute_type=ctype)
+                _backend = "faster-whisper"
+                _loaded_model = REQUESTED_MODEL
+                _fallback_reason = None
+                return _engine
+            except Exception as err:
+                last_err = err
+                print(
+                    f"[colab-forge] faster-whisper init failed with compute_type={ctype}: {err}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        if last_err is not None:
+            raise last_err
+    except Exception as fw_err:
+        return _load_transformers_backend(f"faster-whisper unavailable: {fw_err}")
+
+    return _load_transformers_backend("faster-whisper did not initialize")
+
+
+def _resample_audio(arr, sr: int, target_sr: int = 16000):
+    import numpy as np
+
+    if sr == target_sr or len(arr) == 0:
+        return arr.astype(np.float32, copy=False), int(sr)
+    try:
+        import torchaudio
+
+        t = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).unsqueeze(0)
+        resampled = torchaudio.functional.resample(t, int(sr), int(target_sr)).squeeze(0).numpy()
+        return resampled.astype(np.float32, copy=False), int(target_sr)
+    except Exception:
+        pass
+    try:
+        from math import gcd
+        from scipy.signal import resample_poly
+
+        g = gcd(int(sr), int(target_sr))
+        resampled = resample_poly(arr, int(target_sr) // g, int(sr) // g)
+        return resampled.astype(np.float32, copy=False), int(target_sr)
+    except Exception:
+        new_len = max(1, int(round(len(arr) * float(target_sr) / float(sr))))
+        x_old = np.linspace(0.0, 1.0, num=len(arr), endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=new_len, endpoint=False)
+        resampled = np.interp(x_new, x_old, arr)
+        return resampled.astype(np.float32, copy=False), int(target_sr)
+
+
+def _read_audio_waveform(file_path: str, target_sr: int = 16000) -> tuple[Any, int, float]:
+    """Decode audio file to mono target_sr float32 numpy array + sample rate + duration."""
     import numpy as np
 
     converted_path: Optional[str] = None
@@ -181,7 +233,7 @@ def _read_audio_waveform(file_path: str) -> tuple[Any, int, float]:
                         "-i",
                         file_path,
                         "-ar",
-                        "16000",
+                        str(target_sr),
                         "-ac",
                         "1",
                         converted_path,
@@ -197,6 +249,7 @@ def _read_audio_waveform(file_path: str) -> tuple[Any, int, float]:
         arr = np.asarray(data, dtype=np.float32)
         if arr.ndim > 1:
             arr = arr.mean(axis=1)
+        arr, sr = _resample_audio(arr, int(sr), target_sr=target_sr)
         duration = round(float(len(arr)) / float(sr), 3) if sr > 0 else 0.0
         return arr, int(sr), duration
     finally:
@@ -213,6 +266,7 @@ def _transcribe_file(
     prompt: Optional[str] = None,
 ) -> dict[str, Any]:
     engine = _load_backend()
+    waveform, sr, duration = _read_audio_waveform(file_path, target_sr=16000)
 
     if _backend == "faster-whisper":
         kwargs: dict[str, Any] = {}
@@ -220,18 +274,23 @@ def _transcribe_file(
             kwargs["language"] = language
         if prompt:
             kwargs["initial_prompt"] = prompt
-        segments, info = engine.transcribe(file_path, **kwargs)
-        text = " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()).strip()
-        detected_lang = getattr(info, "language", None) or language or "en"
-        duration = round(float(getattr(info, "duration", 0.0) or 0.0), 3)
-        return {
-            "text": text,
-            "language": detected_lang,
-            "duration": duration,
-        }
+        try:
+            # Pass pre-decoded 16kHz float32 waveform to bypass PyAV open(metadata_errors=...) bugs.
+            segments, info = engine.transcribe(waveform, **kwargs)
+            text = " ".join(
+                seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()
+            ).strip()
+            detected_lang = getattr(info, "language", None) or language or "en"
+            fw_duration = round(float(getattr(info, "duration", 0.0) or 0.0), 3)
+            return {
+                "text": text,
+                "language": detected_lang,
+                "duration": fw_duration or duration,
+            }
+        except Exception as fw_rt_err:
+            engine = _load_transformers_backend(f"faster-whisper runtime error: {fw_rt_err}")
 
     # transformers ASR fallback
-    waveform, sr, duration = _read_audio_waveform(file_path)
     generate_kwargs: dict[str, Any] = {}
     if language:
         generate_kwargs["language"] = language

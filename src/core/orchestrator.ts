@@ -16,6 +16,7 @@ import type { StateStore } from "./state-store.js";
 import {
   type AccountUsage,
   type AuthStatus,
+  DEFAULT_COST_POLICY,
   DEFAULT_DAEMON_PORT,
   DEFAULT_REMOTE_PORT,
   type DaemonStatus,
@@ -68,8 +69,8 @@ interface ManagedSession {
 }
 
 const DEFAULT_WATCHDOG_INTERVAL_MS = 15_000;
-const DEFAULT_HEALTH_POLL_INTERVAL_MS = 250;
-const DEFAULT_HEALTH_TIMEOUT_MS = 120_000;
+const DEFAULT_HEALTH_POLL_INTERVAL_MS = 500;
+const DEFAULT_HEALTH_TIMEOUT_MS = 300_000;
 const MAX_IN_MEMORY_LOGS = 2000;
 const TERMINAL_JOB_STATES = new Set<JobState>(["completed", "failed", "cancelled"]);
 
@@ -146,7 +147,12 @@ export class Orchestrator {
     this.stateStore = opts.stateStore;
     this.runsDir = opts.runsDir ?? path.resolve(process.cwd(), "runs");
     this.outputsDir = opts.outputsDir ?? path.resolve(process.cwd(), "outputs");
-    this.watchdogIntervalMs = opts.watchdogIntervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS;
+    const policyIdleSec = opts.costGuard.getPolicy().defaultServiceIdleSec;
+    const adaptiveWatchdogMs =
+      policyIdleSec > 0 && policyIdleSec < 60
+        ? Math.min(DEFAULT_WATCHDOG_INTERVAL_MS, Math.max(2_000, policyIdleSec * 200))
+        : DEFAULT_WATCHDOG_INTERVAL_MS;
+    this.watchdogIntervalMs = opts.watchdogIntervalMs ?? adaptiveWatchdogMs;
     this.healthPollIntervalMs = opts.healthPollIntervalMs ?? DEFAULT_HEALTH_POLL_INTERVAL_MS;
     this.healthTimeoutMs = opts.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
     this.logger = opts.logger ?? pino({ enabled: false });
@@ -566,9 +572,11 @@ export class Orchestrator {
     const policy = this.costGuard.getPolicy();
     const idleTimeoutSec =
       opts.idleTimeoutSec ??
-      (recipe.spec.defaultIdleTimeoutSec > 0
-        ? recipe.spec.defaultIdleTimeoutSec
-        : policy.defaultServiceIdleSec);
+      (policy.defaultServiceIdleSec !== DEFAULT_COST_POLICY.defaultServiceIdleSec
+        ? policy.defaultServiceIdleSec
+        : recipe.spec.defaultIdleTimeoutSec > 0
+          ? recipe.spec.defaultIdleTimeoutSec
+          : policy.defaultServiceIdleSec);
     const remotePort = recipe.spec.remotePort ?? DEFAULT_REMOTE_PORT;
     const healthPath = recipe.spec.healthPath ?? "/health";
 
@@ -651,7 +659,7 @@ export class Orchestrator {
 
       const normalizedHealthPath = healthPath.startsWith("/") ? healthPath : `/${healthPath}`;
       const healthUrl = `${tunnel.url.replace(/\/$/, "")}${normalizedHealthPath}`;
-      await this.waitForHealth(healthUrl);
+      await this.waitForHealth(healthUrl, sessionName);
 
       record.status = "ready";
       record.stage = "ready";
@@ -679,9 +687,10 @@ export class Orchestrator {
     }
   }
 
-  private async waitForHealth(healthUrl: string): Promise<void> {
+  private async waitForHealth(healthUrl: string, sessionName?: string): Promise<void> {
     const deadline = Date.now() + this.healthTimeoutMs;
     let lastError = "service did not respond";
+    let nextLivenessCheckMs = Date.now() + 10_000;
 
     while (Date.now() < deadline) {
       try {
@@ -696,13 +705,63 @@ export class Orchestrator {
       } catch (err) {
         lastError = errorMessage(err);
       }
+
+      if (sessionName && Date.now() >= nextLivenessCheckMs) {
+        nextLivenessCheckMs = Date.now() + 10_000;
+        try {
+          const check = await this.provider.runRemoteScript(
+            sessionName,
+            [
+              'if [ -f /tmp/colab_forge_worker.pid ] && ! kill -0 "$(cat /tmp/colab_forge_worker.pid)" 2>/dev/null; then',
+              '  echo "COLAB_FORGE_WORKER_DEAD"',
+              "  tail -n 40 /tmp/colab_forge_worker.log 2>/dev/null || true",
+              "fi",
+            ].join("\n"),
+            { timeoutMs: 10_000 },
+          );
+          if (check.stdout.includes("COLAB_FORGE_WORKER_DEAD")) {
+            const logTail = check.stdout.replace("COLAB_FORGE_WORKER_DEAD", "").trim();
+            throw new ProviderError(
+              `Remote worker exited before becoming healthy${logTail ? `:\n${logTail}` : ""}`,
+              { code: "UNKNOWN", retryable: false },
+            );
+          }
+        } catch (checkErr) {
+          if (
+            checkErr instanceof ProviderError &&
+            checkErr.message.includes("Remote worker exited")
+          ) {
+            throw checkErr;
+          }
+        }
+      }
+
       await sleep(this.healthPollIntervalMs);
     }
 
-    throw new ProviderError(`Service health check timed out at ${healthUrl}: ${lastError}`, {
-      code: "TIMEOUT",
-      retryable: true,
-    });
+    let remoteTail = "";
+    if (sessionName) {
+      try {
+        const logRes = await this.provider.runRemoteScript(
+          sessionName,
+          "tail -n 30 /tmp/colab_forge_worker.log 2>/dev/null || true",
+          { timeoutMs: 10_000 },
+        );
+        if (logRes.stdout.trim()) {
+          remoteTail = `\nRemote worker log:\n${logRes.stdout.trim()}`;
+        }
+      } catch {
+        // Ignore diagnostics failure on timeout.
+      }
+    }
+
+    throw new ProviderError(
+      `Service health check timed out at ${healthUrl}: ${lastError}${remoteTail}`,
+      {
+        code: "TIMEOUT",
+        retryable: true,
+      },
+    );
   }
 
   private async executeJob(

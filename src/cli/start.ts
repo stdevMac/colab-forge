@@ -8,9 +8,10 @@ const START_HELP = `Usage: colab-forge start [options]
 Starts the local loopback-only colab-forge daemon (Web Studio, MCP server, OpenAI gateway).
 
 Options:
-  --port <port>   Loopback port to listen on (default: ${DEFAULT_DAEMON_PORT})
-  --open          Open the Web Studio in your default browser
-  -h, --help      Show this help
+  --port <port>           Loopback port to listen on (default: ${DEFAULT_DAEMON_PORT})
+  --idle-timeout <sec>    Override default service idle auto-stop timeout in seconds
+  --open                  Open the Web Studio in your default browser
+  -h, --help              Show this help
 `;
 
 function openBrowser(url: string): void {
@@ -30,6 +31,7 @@ export async function runStartCommand(argv: string[]): Promise<number> {
     args: argv,
     options: {
       port: { type: "string" },
+      "idle-timeout": { type: "string" },
       open: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -48,15 +50,35 @@ export async function runStartCommand(argv: string[]): Promise<number> {
     return 2;
   }
 
+  let defaultServiceIdleSec: number | undefined;
+  if (values["idle-timeout"] !== undefined) {
+    const parsedIdle = Number.parseInt(values["idle-timeout"], 10);
+    if (
+      !Number.isInteger(parsedIdle) ||
+      parsedIdle < 0 ||
+      String(parsedIdle) !== values["idle-timeout"].trim()
+    ) {
+      console.error(
+        `Invalid --idle-timeout value: "${values["idle-timeout"]}" (expected non-negative integer seconds)`,
+      );
+      return 2;
+    }
+    defaultServiceIdleSec = parsedIdle;
+  }
+
   const started = await startServer({
     host: DEFAULT_DAEMON_HOST,
     port,
+    ...(defaultServiceIdleSec !== undefined ? { defaultServiceIdleSec } : {}),
   });
 
   console.log("colab-forge daemon running (loopback-only)\n");
   console.log(`  Web Studio:      ${started.url}`);
   console.log(`  MCP Endpoint:    ${started.url}/mcp`);
   console.log(`  OpenAI Base URL: ${started.url}/v1`);
+  if (defaultServiceIdleSec !== undefined) {
+    console.log(`  Idle Timeout:    ${defaultServiceIdleSec}s`);
+  }
   console.log("\nPress Ctrl+C to stop daemon and shut down managed Colab GPUs.");
 
   if (values.open) {

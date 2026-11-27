@@ -111,7 +111,7 @@ def _load_model():
 
     hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip() or None
     has_cuda = torch.cuda.is_available()
-    use_bf16 = has_cuda and torch.cuda.is_bf16_supported()
+    use_bf16 = has_cuda and torch.cuda.get_device_capability(0)[0] >= 8 and torch.cuda.is_bf16_supported()
     dtype = torch.bfloat16 if use_bf16 else (torch.float16 if has_cuda else torch.float32)
 
     tok_kwargs: dict[str, Any] = {"trust_remote_code": True}
@@ -377,8 +377,12 @@ export const llmServeRecipe = defineRecipe({
     return [
       buildColabPreamble(env),
       coreSnippet,
-      "if ! python3 -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(\"vllm\") else 1)' 2>/dev/null; then",
-      "  uv pip install --system --quiet 'vllm' || echo '[colab-forge] WARNING: vllm install failed; will fall back to transformers FastAPI OpenAI server' >&2",
+      "if python3 -c 'import sys; sys.exit(0 if sys.version_info < (3, 13) else 1)' 2>/dev/null; then",
+      "  if ! python3 -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(\"vllm\") else 1)' 2>/dev/null; then",
+      "    uv pip install --system --quiet 'vllm' || echo '[colab-forge] WARNING: vllm install failed; will fall back to transformers FastAPI OpenAI server' >&2",
+      "  fi",
+      "else",
+      "  echo '[colab-forge] Python 3.13+ detected; skipping vllm install to preserve PyTorch/CUDA and using transformers OpenAI server' >&2",
       "fi",
     ]
       .filter(Boolean)
@@ -432,12 +436,14 @@ export const llmServeRecipe = defineRecipe({
       'if python3 -c "import vllm" >/dev/null 2>&1; then',
       `  nohup ${vllmCmd} > ${REMOTE_WORKER_LOG_FILE} 2>&1 < /dev/null &`,
       "  WORKER_PID=$!",
+      '  echo "$WORKER_PID" > /tmp/colab_forge_worker.pid',
       '  nohup python3 -u /tmp/colab_forge_vllm_watchdog.py "$WORKER_PID" > /tmp/colab_forge_watchdog.log 2>&1 < /dev/null &',
       `  echo "colab-forge llm-serve worker started (backend=vllm, pid=$WORKER_PID, bind=127.0.0.1:${port})"`,
       "else",
       "  echo '[colab-forge] vllm unavailable; starting built-in FastAPI + transformers fallback server' >&2",
       `  nohup python3 -u /tmp/colab_forge_llm_fallback.py > ${REMOTE_WORKER_LOG_FILE} 2>&1 < /dev/null &`,
       "  WORKER_PID=$!",
+      '  echo "$WORKER_PID" > /tmp/colab_forge_worker.pid',
       `  echo "colab-forge llm-serve worker started (backend=transformers, pid=$WORKER_PID, bind=127.0.0.1:${port})"`,
       "fi",
     ].join("\n");

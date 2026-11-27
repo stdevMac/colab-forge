@@ -103,18 +103,32 @@ def _from_pretrained_compat(model_name: str, dtype, token: Optional[str]):
     except Exception:
         kwargs["torch_dtype"] = dtype
 
-    try:
-        return AutoPipelineForText2Image.from_pretrained(model_name, **kwargs)
-    except TypeError:
-        kwargs.pop("dtype", None)
-        kwargs["torch_dtype"] = dtype
-        return AutoPipelineForText2Image.from_pretrained(model_name, **kwargs)
+    def _try_load(extra: dict[str, Any]):
+        call_kwargs = {**kwargs, **extra}
+        try:
+            return AutoPipelineForText2Image.from_pretrained(model_name, **call_kwargs)
+        except TypeError:
+            call_kwargs.pop("dtype", None)
+            call_kwargs["torch_dtype"] = dtype
+            return AutoPipelineForText2Image.from_pretrained(model_name, **call_kwargs)
+
+    if dtype == torch.float16:
+        try:
+            return _try_load({"variant": "fp16"})
+        except Exception as fp16_err:
+            print(
+                f"[colab-forge] fp16 variant unavailable for {model_name} ({fp16_err}); loading default weights",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    return _try_load({})
 
 
 def _load_single_pipeline(model_name: str, vram_gb: float, token: Optional[str]):
     has_cuda = torch.cuda.is_available()
     is_flux = "flux" in model_name.lower()
-    use_bf16 = has_cuda and torch.cuda.is_bf16_supported()
+    use_bf16 = has_cuda and torch.cuda.get_device_capability(0)[0] >= 8 and torch.cuda.is_bf16_supported()
     dtype = torch.bfloat16 if (is_flux and use_bf16) else (torch.float16 if has_cuda else torch.float32)
 
     pipe = _from_pretrained_compat(model_name, dtype=dtype, token=token)
@@ -343,7 +357,9 @@ export const imageFluxRecipe = defineRecipe({
       workerPy,
       "__COLAB_FORGE_IMAGE_EOF__",
       `nohup python3 -u /tmp/colab_forge_image_worker.py > ${REMOTE_WORKER_LOG_FILE} 2>&1 < /dev/null &`,
-      `echo "colab-forge image-flux worker started (pid=$!, bind=127.0.0.1:${port})"`,
+      "WORKER_PID=$!",
+      'echo "$WORKER_PID" > /tmp/colab_forge_worker.pid',
+      `echo "colab-forge image-flux worker started (pid=$WORKER_PID, bind=127.0.0.1:${port})"`,
     ].join("\n");
   },
 });

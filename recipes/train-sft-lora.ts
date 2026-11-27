@@ -307,7 +307,7 @@ os.makedirs(checkpoints_dir, exist_ok=True)
 
 started_at = time.time()
 has_cuda = torch.cuda.is_available()
-use_bf16 = has_cuda and torch.cuda.is_bf16_supported()
+use_bf16 = has_cuda and torch.cuda.get_device_capability(0)[0] >= 8 and torch.cuda.is_bf16_supported()
 compute_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if has_cuda else torch.float32)
 hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
 
@@ -381,7 +381,13 @@ if CFG["use_4bit"] and has_cuda:
         )
         quant_kwargs = dict(base_model_kwargs)
         quant_kwargs["quantization_config"] = bnb_config
-        model = AutoModelForCausalLM.from_pretrained(CFG["model"], **quant_kwargs)
+        _apply_dtype_kwarg(quant_kwargs, AutoModelForCausalLM.from_pretrained, compute_dtype)
+        try:
+            model = AutoModelForCausalLM.from_pretrained(CFG["model"], **quant_kwargs)
+        except TypeError:
+            quant_kwargs.pop("dtype", None)
+            quant_kwargs["torch_dtype"] = compute_dtype
+            model = AutoModelForCausalLM.from_pretrained(CFG["model"], **quant_kwargs)
         active_4bit = True
     except Exception as bnb_err:
         fallback_reason = f"4-bit QLoRA unavailable ({bnb_err}); falling back to {compute_dtype} LoRA"
@@ -404,6 +410,26 @@ if model is None:
         model = AutoModelForCausalLM.from_pretrained(CFG["model"], **dense_kwargs)
 
 model.config.use_cache = False
+
+if active_4bit:
+    try:
+        from peft import prepare_model_for_kbit_training
+
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=False)
+    except Exception as prep_err:
+        print(
+            f"[colab-forge] WARNING: prepare_model_for_kbit_training skipped ({prep_err})",
+            file=sys.stderr,
+            flush=True,
+        )
+
+if has_cuda and not use_bf16:
+    for param in model.parameters():
+        if param.dtype == torch.bfloat16:
+            param.data = param.data.to(torch.float32 if param.requires_grad else torch.float16)
+    for buf in model.buffers():
+        if buf.dtype == torch.bfloat16:
+            buf.data = buf.data.to(torch.float16)
 
 if CFG["is_local_dataset"]:
     dataset = load_dataset(CFG["local_dataset_format"], data_files=CFG["dataset"], split="train")
@@ -538,6 +564,13 @@ if "max_seq_length" in trainer_sig and "max_length" not in sft_sig and "max_seq_
     trainer_kwargs["max_seq_length"] = CFG["max_seq_len"]
 
 trainer = SFTTrainer(**trainer_kwargs)
+
+if has_cuda and not use_bf16:
+    for param in trainer.model.parameters():
+        if param.requires_grad and param.dtype != torch.float32:
+            param.data = param.data.to(torch.float32)
+        elif not param.requires_grad and param.dtype == torch.bfloat16:
+            param.data = param.data.to(torch.float16)
 
 resume_arg = CFG["resume_from_checkpoint"]
 if resume_arg is True:

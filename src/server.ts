@@ -30,6 +30,8 @@ export interface CreateServerOptions {
   runsDir?: string;
   outputsDir?: string;
   stateDir?: string;
+  defaultServiceIdleSec?: number;
+  watchdogIntervalMs?: number;
   version?: string;
   logger?: Logger;
 }
@@ -89,7 +91,13 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
     const registry = opts.registry ?? (await createDefaultRecipeRegistry());
     const stateStore = new StateStore({ stateDir: opts.stateDir });
     await stateStore.init();
-    const costGuard = new CostGuard(provider, stateStore.getPolicy());
+    const policy = {
+      ...stateStore.getPolicy(),
+      ...(opts.defaultServiceIdleSec !== undefined
+        ? { defaultServiceIdleSec: opts.defaultServiceIdleSec }
+        : {}),
+    };
+    const costGuard = new CostGuard(provider, policy);
     orchestrator = new Orchestrator({
       provider,
       registry,
@@ -97,6 +105,7 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
       stateStore,
       runsDir: opts.runsDir,
       outputsDir: opts.outputsDir,
+      watchdogIntervalMs: opts.watchdogIntervalMs,
       logger,
     });
   }
@@ -165,6 +174,8 @@ export async function startServer(opts: CreateServerOptions = {}): Promise<Start
   const created = await createApp(opts);
   const { app, orchestrator, mcpHandler, host } = created;
   const server = http.createServer(app);
+  // Allow long-running cold-start GPU service boots and model downloads over HTTP.
+  server.requestTimeout = 0;
 
   await new Promise<void>((resolve, reject) => {
     const onError = (err: Error) => {

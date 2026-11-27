@@ -265,7 +265,20 @@ describe("CostGuard, StateStore & Orchestrator", () => {
       const job = await orchestrator.submitJob("train-script", {
         entrypoint: "examples/tiny_train.py",
       });
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1000);
+        const unsub = orchestrator.subscribeJobEvents(job.jobId, (evt) => {
+          const state =
+            evt.type === "state" && evt.data && typeof evt.data === "object"
+              ? (evt.data as { state?: string }).state
+              : undefined;
+          if (evt.type === "metric" || state === "running") {
+            clearTimeout(timer);
+            unsub();
+            resolve();
+          }
+        });
+      });
 
       const cancelled = await orchestrator.cancelJob(job.jobId);
       expect(cancelled?.state).toBe("cancelled");
