@@ -2506,12 +2506,14 @@ table.data-table {
 
 .cmd-backdrop {
   align-items: flex-start;
+  justify-content: center;
   padding-top: min(12vh, 96px);
 }
 
 .cmd-dialog {
+  position: relative;
   width: min(560px, 94vw);
-  margin: 0;
+  margin: 0 auto;
   padding: 0;
   border-radius: var(--r-xl);
   border: 1px solid var(--border-strong);
