@@ -1,0 +1,17 @@
+{
+  "name": "colab-forge-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:payload": "node scripts/build-payload.mjs",
+    "icons": "node scripts/make-icons.mjs",
+    "tauri": "tauri",
+    "build": "node scripts/build-payload.mjs && node scripts/bundle.mjs",
+    "dev": "node scripts/build-payload.mjs && tauri dev",
+    "check": "cargo check --manifest-path src-tauri/Cargo.toml && cargo test --manifest-path src-tauri/Cargo.toml"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.6"
+  }
+}

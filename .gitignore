@@ -13,6 +13,13 @@ web/dist/
 coverage/
 *.tsbuildinfo
 
+# Tauri desktop app build & cache artifacts
+app/payload/
+app/.cache/
+app/node_modules/
+app/src-tauri/target/
+app/src-tauri/binaries/
+
 # Runtime outputs & state
 runs/
 outputs/

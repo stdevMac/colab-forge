@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal fallback capability scoped strictly to the local splash window (never the Web Studio webview).",
+  "windows": ["splash"],
+  "permissions": ["core:default"]
+}

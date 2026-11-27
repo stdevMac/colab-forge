@@ -27,7 +27,14 @@
       "runs",
       "outputs",
       ".vite",
-      ".claude"
+      ".claude",
+      "app/payload",
+      "app/.cache",
+      "app/node_modules",
+      "app/src-tauri/target",
+      "app/src-tauri/binaries",
+      "app/src-tauri/gen",
+      "app/package-lock.json"
     ]
   },
   "overrides": [

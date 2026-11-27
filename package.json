@@ -59,7 +59,10 @@
     "check": "pnpm typecheck && pnpm lint && pnpm test",
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
     "prepack": "pnpm clean && pnpm build && pnpm check:pack",
-    "check:pack": "node scripts/check-pack.mjs"
+    "check:pack": "node scripts/check-pack.mjs",
+    "app:payload": "node app/scripts/build-payload.mjs",
+    "app:build": "npm --prefix app run build",
+    "app:check": "cargo check --manifest-path app/src-tauri/Cargo.toml && cargo test --manifest-path app/src-tauri/Cargo.toml"
   },
   "dependencies": {
     "@modelcontextprotocol/express": "2.0.2",

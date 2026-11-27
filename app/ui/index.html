@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Colab Forge</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #0b1120;
+        color: #f8fafc;
+      }
+      main {
+        max-width: 420px;
+        padding: 2rem;
+        text-align: center;
+        border: 1px solid #1e293b;
+        border-radius: 16px;
+        background: #111827;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 52px;
+        height: 52px;
+        margin-bottom: 1rem;
+        border-radius: 14px;
+        background: linear-gradient(135deg, #f59e0b, #ea580c);
+        color: #0b1120;
+        font-weight: 800;
+        font-size: 1.25rem;
+        letter-spacing: -0.04em;
+      }
+      h1 {
+        margin: 0 0 0.5rem;
+        font-size: 1.25rem;
+        font-weight: 650;
+      }
+      p {
+        margin: 0 0 1.25rem;
+        color: #94a3b8;
+        font-size: 0.92rem;
+        line-height: 1.5;
+      }
+      .status {
+        font-size: 0.85rem;
+        color: #fbbf24;
+      }
+      a {
+        color: #38bdf8;
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="badge" aria-hidden="true">CF</div>
+      <h1>Starting Colab Forge</h1>
+      <p>
+        Booting the local loopback daemon for Web Studio, MCP, and the OpenAI GPU gateway.
+      </p>
+      <p class="status" id="status">Waiting for local daemon…</p>
+      <p>
+        <a id="studio-link" href="http://127.0.0.1:7860/">Open http://127.0.0.1:7860/</a>
+      </p>
+    </main>
+    <script>
+      const params = new URLSearchParams(window.location.search);
+      const rawPort = Number.parseInt(params.get("port") || "7860", 10);
+      const port = Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 7860;
+      const target = `http://127.0.0.1:${port}/`;
+      const link = document.getElementById("studio-link");
+      const status = document.getElementById("status");
+      link.href = target;
+      link.textContent = `Open ${target}`;
+
+      async function poll() {
+        try {
+          const res = await fetch(`${target}api/health`, { cache: "no-store" });
+          if (res.ok) {
+            status.textContent = "Daemon ready — opening Web Studio…";
+            window.location.replace(target);
+            return;
+          }
+        } catch {
+          // Daemon still booting
+        }
+        window.setTimeout(poll, 750);
+      }
+
+      poll();
+    </script>
+  </body>
+</html>
