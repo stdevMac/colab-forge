@@ -1,3 +1,4 @@
+import { parseArgs } from "node:util";
 import { ColabCliProvider } from "../providers/colab-cli.js";
 
 const DOCTOR_HELP = `Usage: colab-forge doctor [--json]
@@ -16,12 +17,30 @@ function parseNodeMajor(version: string): number {
 }
 
 export async function runDoctorCommand(argv: string[]): Promise<number> {
-  if (argv.includes("-h") || argv.includes("--help")) {
+  let values: { json: boolean; help: boolean };
+  try {
+    const parsed = parseArgs({
+      args: argv,
+      options: {
+        json: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+      strict: true,
+      allowPositionals: false,
+    });
+    values = parsed.values;
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`Invalid arguments: ${msg}`);
+    return 2;
+  }
+
+  if (values.help) {
     console.log(DOCTOR_HELP);
     return 0;
   }
 
-  const jsonOutput = argv.includes("--json");
+  const jsonOutput = values.json;
   const nodeVersion = process.version;
   const nodeOk = parseNodeMajor(nodeVersion) >= 22;
 

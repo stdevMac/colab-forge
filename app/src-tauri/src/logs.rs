@@ -1,72 +1,42 @@
 //! Size-rotated log files under `~/.config/colab-forge/logs/` with an in-memory
-//! ring buffer and automatic secret redaction.
+//! ring buffer, non-blocking buffered background writer, and automatic secret redaction.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const KEEP: u32 = 3;
-const DEFAULT_RING_CAPACITY: usize = 500;
+const DEFAULT_RING_CAPACITY: usize = 200;
+const MAX_RING_LINE: usize = 4 * 1024;
 const MASK: &str = "[redacted]";
 const MAX_LINE: usize = 64 * 1024;
 const CUT: &str = " [line cut]";
+const CHANNEL_CAPACITY: usize = 1024;
+const MIN_SECRET_LEN: usize = 6;
 
-struct State {
-    file: Option<File>,
-    size: u64,
-    ring: VecDeque<String>,
+enum LogMsg {
+    Line(String),
+    Flush(mpsc::SyncSender<()>),
 }
 
-pub struct RotatingLog {
+struct WriterState {
     path: PathBuf,
     max_bytes: u64,
-    ring_capacity: usize,
-    state: Mutex<State>,
-    secrets: Arc<Mutex<Vec<String>>>,
+    writer: Option<BufWriter<File>>,
+    size: u64,
 }
 
-impl RotatingLog {
-    pub fn new(path: PathBuf, secrets: Arc<Mutex<Vec<String>>>) -> Arc<Self> {
-        Self::with_limits(path, DEFAULT_MAX_BYTES, DEFAULT_RING_CAPACITY, secrets)
-    }
-
-    pub fn with_limits(
-        path: PathBuf,
-        max_bytes: u64,
-        ring_capacity: usize,
-        secrets: Arc<Mutex<Vec<String>>>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            path,
-            max_bytes: max_bytes.max(128),
-            ring_capacity: ring_capacity.max(1),
-            state: Mutex::new(State {
-                file: None,
-                size: 0,
-                ring: VecDeque::with_capacity(ring_capacity.min(1024)),
-            }),
-            secrets,
-        })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Return up to the last `limit` formatted lines held in the in-memory ring buffer.
-    #[allow(dead_code)]
-    pub fn recent_lines(&self, limit: usize) -> Vec<String> {
-        let st = self.state.lock().unwrap();
-        let skip = st.ring.len().saturating_sub(limit);
-        st.ring.iter().skip(skip).cloned().collect()
-    }
-
-    fn open(&self, st: &mut State) {
-        if st.file.is_some() {
+impl WriterState {
+    fn open(&mut self) {
+        if self.writer.is_some() {
             return;
         }
         if is_symlink(&self.path) {
@@ -112,14 +82,21 @@ impl RotatingLog {
                 return;
             }
         }
-        st.size = meta.len();
-        st.file = Some(file);
+        self.size = meta.len();
+        self.writer = Some(BufWriter::new(file));
     }
 
-    fn rotate(&self, st: &mut State) {
-        st.file = None;
+    fn flush(&mut self) {
+        if let Some(w) = self.writer.as_mut() {
+            let _ = w.flush();
+        }
+    }
+
+    fn rotate(&mut self) {
+        self.flush();
+        self.writer = None;
         if is_symlink(&self.path) || self.path.parent().is_some_and(is_symlink) {
-            st.size = 0;
+            self.size = 0;
             return;
         }
         for i in (1..KEEP).rev() {
@@ -133,15 +110,134 @@ impl RotatingLog {
         if !is_symlink(&first) {
             let _ = fs::rename(&self.path, first);
         }
-        st.size = 0;
+        self.size = 0;
     }
 
-    /// Append one redacted, timestamped line to both the ring buffer and rotating file.
+    fn write_line(&mut self, out: &str) {
+        self.open();
+        if self.size + out.len() as u64 > self.max_bytes {
+            self.rotate();
+            self.open();
+        }
+        if let Some(w) = self.writer.as_mut() {
+            if w.write_all(out.as_bytes()).is_ok() {
+                self.size += out.len() as u64;
+            }
+        }
+    }
+}
+
+pub struct RotatingLog {
+    path: PathBuf,
+    ring_capacity: usize,
+    ring: Mutex<VecDeque<String>>,
+    tx: Mutex<Option<SyncSender<LogMsg>>>,
+    writer_handle: Mutex<Option<JoinHandle<()>>>,
+    dropped: AtomicU64,
+    secrets: Arc<Mutex<Vec<String>>>,
+}
+
+impl RotatingLog {
+    pub fn new(path: PathBuf, secrets: Arc<Mutex<Vec<String>>>) -> Arc<Self> {
+        Self::with_limits(path, DEFAULT_MAX_BYTES, DEFAULT_RING_CAPACITY, secrets)
+    }
+
+    pub fn with_limits(
+        path: PathBuf,
+        max_bytes: u64,
+        ring_capacity: usize,
+        secrets: Arc<Mutex<Vec<String>>>,
+    ) -> Arc<Self> {
+        let max_bytes = max_bytes.max(128);
+        let ring_capacity = ring_capacity.max(1);
+        let (tx, rx) = mpsc::sync_channel::<LogMsg>(CHANNEL_CAPACITY);
+        let writer_path = path.clone();
+
+        let handle = std::thread::Builder::new()
+            .name("log-writer".into())
+            .spawn(move || {
+                let mut st = WriterState {
+                    path: writer_path,
+                    max_bytes,
+                    writer: None,
+                    size: 0,
+                };
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        LogMsg::Line(out) => {
+                            st.write_line(&out);
+                            // Drain any burst already queued before flushing once.
+                            loop {
+                                match rx.try_recv() {
+                                    Ok(LogMsg::Line(next)) => st.write_line(&next),
+                                    Ok(LogMsg::Flush(ack)) => {
+                                        st.flush();
+                                        let _ = ack.send(());
+                                    }
+                                    Err(TryRecvError::Empty) => {
+                                        st.flush();
+                                        break;
+                                    }
+                                    Err(TryRecvError::Disconnected) => {
+                                        st.flush();
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        LogMsg::Flush(ack) => {
+                            st.flush();
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+                st.flush();
+            })
+            .ok();
+
+        Arc::new(Self {
+            path,
+            ring_capacity,
+            ring: Mutex::new(VecDeque::with_capacity(ring_capacity.min(256))),
+            tx: Mutex::new(Some(tx)),
+            writer_handle: Mutex::new(handle),
+            dropped: AtomicU64::new(0),
+            secrets,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Return up to the last `limit` formatted lines held in the in-memory ring buffer.
+    pub fn recent_lines(&self, limit: usize) -> Vec<String> {
+        let ring = self.ring.lock().unwrap();
+        let skip = ring.len().saturating_sub(limit);
+        ring.iter().skip(skip).cloned().collect()
+    }
+
+    /// Replace the active literal secrets list used for log redaction.
+    pub fn replace_secrets(&self, values: Vec<String>) {
+        *self.secrets.lock().unwrap() = values;
+    }
+
+    /// Wait for the background writer thread to flush all previously queued lines to disk.
+    pub fn flush(&self) {
+        let sender = self.tx.lock().unwrap().clone();
+        if let Some(tx) = sender {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.send(LogMsg::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
+    }
+
+    /// Append one redacted, timestamped line to both the ring buffer and background
+    /// file writer without blocking the caller on disk I/O.
     pub fn line(&self, tag: &str, text: &str) {
-        let mut clean = redact(
-            text.trim_end_matches(['\r', '\n']),
-            &self.secrets.lock().unwrap(),
-        );
+        let secrets_snapshot = self.secrets.lock().unwrap().clone();
+        let mut clean = redact(text.trim_end_matches(['\r', '\n']), &secrets_snapshot);
         if clean.len() > MAX_LINE {
             let keep = cut(&clean, MAX_LINE).len();
             clean.truncate(keep);
@@ -149,20 +245,24 @@ impl RotatingLog {
         }
         let formatted = format!("{} [{tag}] {clean}", timestamp());
         let out = format!("{formatted}\n");
-        let mut st = self.state.lock().unwrap();
-        if st.ring.len() >= self.ring_capacity {
-            st.ring.pop_front();
-        }
-        st.ring.push_back(formatted);
 
-        self.open(&mut st);
-        if st.size + out.len() as u64 > self.max_bytes {
-            self.rotate(&mut st);
-            self.open(&mut st);
+        {
+            let ring_entry = if formatted.len() > MAX_RING_LINE {
+                format!("{}{CUT}", cut(&formatted, MAX_RING_LINE))
+            } else {
+                formatted
+            };
+            let mut ring = self.ring.lock().unwrap();
+            if ring.len() >= self.ring_capacity {
+                ring.pop_front();
+            }
+            ring.push_back(ring_entry);
         }
-        if let Some(file) = st.file.as_mut() {
-            if file.write_all(out.as_bytes()).is_ok() {
-                st.size += out.len() as u64;
+
+        let tx_guard = self.tx.lock().unwrap();
+        if let Some(tx) = tx_guard.as_ref() {
+            if let Err(TrySendError::Full(_)) = tx.try_send(LogMsg::Line(out)) {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -186,6 +286,19 @@ impl RotatingLog {
                     }
                 }
             });
+    }
+}
+
+impl Drop for RotatingLog {
+    fn drop(&mut self) {
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.take();
+        }
+        if let Ok(mut handle) = self.writer_handle.lock() {
+            if let Some(h) = handle.take() {
+                let _ = h.join();
+            }
+        }
     }
 }
 
@@ -282,189 +395,157 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
+/// Redact literal secret values (`>= 6` chars) and common token/password/API-key/header
+/// shapes in a single allocation-minimized pass.
 pub fn redact(line: &str, secrets: &[String]) -> String {
-    let mut s = line.to_string();
-    for sec in secrets {
-        if sec.len() >= 8 {
-            s = s.replace(sec.as_str(), MASK);
-        }
-    }
-    for key in [
-        "hugging_face_hub_token",
-        "hf_token",
-        "wandb_api_key",
-        "token",
-        "api-key",
-        "api_key",
-        "apikey",
-        "access-key",
-        "access_key",
-    ] {
-        s = mask_after(&s, key, Sep::Assign);
-    }
-    s = mask_after(&s, "bearer", Sep::Space);
-    s = mask_after(&s, "basic", Sep::BasicAuth);
-    s = mask_authorization(&s);
-    s = mask_hf_tokens(&s);
-    mask_sk_tokens(&s)
-}
+    let mut cow: Cow<'_, str> = Cow::Borrowed(line);
 
-#[derive(Clone, Copy)]
-enum Sep {
-    Assign,
-    Space,
-    BasicAuth,
-}
-
-fn separator(tail: &str, sep: Sep) -> Option<usize> {
-    let b = tail.as_bytes();
-    let mut i = 0;
-    let blanks = |i: &mut usize| {
-        while *i < b.len() && matches!(b[*i], b' ' | b'\t') {
-            *i += 1;
-        }
-    };
-    match sep {
-        Sep::Assign => {
-            if i < b.len() && matches!(b[i], b'"' | b'\'') {
-                i += 1;
-            }
-            blanks(&mut i);
-            match b.get(i) {
-                Some(b'=') => {
-                    i += 1;
-                    blanks(&mut i);
+    if !secrets.is_empty() {
+        let mut matched: Vec<&str> = secrets
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| s.len() >= MIN_SECRET_LEN && cow.contains(*s))
+            .collect();
+        if !matched.is_empty() {
+            matched.sort_unstable_by(|a, b| b.len().cmp(&a.len()));
+            let mut owned = cow.into_owned();
+            for sec in matched {
+                if owned.contains(sec) {
+                    owned = owned.replace(sec, MASK);
                 }
-                Some(b':') => {
-                    i += 1;
-                    blanks(&mut i);
-                }
-                _ => return None,
             }
-        }
-        Sep::Space | Sep::BasicAuth => {
-            blanks(&mut i);
-            if i == 0 {
-                return None;
-            }
+            cow = Cow::Owned(owned);
         }
     }
-    if i < b.len() && matches!(b[i], b'"' | b'\'') {
-        i += 1;
-    }
-    Some(i)
-}
 
-fn after_authorization(before: &str) -> bool {
-    let t = before.trim_end_matches([' ', '\t', '"', '\'']);
-    let Some(t) = t.strip_suffix([':', '=']) else {
-        return false;
-    };
-    t.trim_end_matches([' ', '\t', '"', '\''])
-        .to_ascii_lowercase()
-        .ends_with("authorization")
+    match redact_patterns(cow.as_ref()) {
+        Cow::Borrowed(_) => cow.into_owned(),
+        Cow::Owned(redacted) => redacted,
+    }
 }
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn mask_authorization(s: &str) -> String {
-    const KEY: &str = "authorization";
-    let lower = s.to_ascii_lowercase();
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut at = 0;
-
-    while let Some(rel) = lower[at..].find(KEY) {
-        let key_start = at + rel;
-        let after_key = key_start + KEY.len();
-        if key_start > 0 && (is_ident_byte(bytes[key_start - 1]) || bytes[key_start - 1] == b'-') {
-            out.push_str(&s[at..after_key]);
-            at = after_key;
-            continue;
-        }
-
-        let mut i = after_key;
-        if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
-            i += 1;
-        }
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-            i += 1;
-        }
-        if bytes.get(i) != Some(&b':') {
-            out.push_str(&s[at..after_key]);
-            at = after_key;
-            continue;
-        }
-        i += 1;
-        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-            i += 1;
-        }
-        let quote = if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
-            let q = bytes[i];
-            i += 1;
-            Some(q)
-        } else {
-            None
-        };
-
-        out.push_str(&s[at..i]);
-        let tail = &s[i..];
-        let end = match quote {
-            Some(q) => tail.find(q as char).unwrap_or(tail.len()),
-            None => tail
-                .find(|c: char| matches!(c, ',' | ';' | '}' | ')' | '"' | '\'' | '\r' | '\n'))
-                .unwrap_or(tail.len()),
-        };
-        let val = &tail[..end];
-        let val_lower = val.to_ascii_lowercase();
-        let already_masked = val.is_empty()
-            || val == MASK
-            || val_lower.starts_with(&format!("bearer {MASK}"))
-            || val_lower.starts_with(&format!("basic {MASK}"));
-        if already_masked {
-            out.push_str(val);
-        } else {
-            out.push_str(MASK);
-        }
-        at = i + end;
-    }
-
-    out.push_str(&s[at..]);
-    out
+fn eq_ascii_ci(a: &[u8], lower_lit: &[u8]) -> bool {
+    a.len() == lower_lit.len()
+        && a.iter()
+            .zip(lower_lit.iter())
+            .all(|(&x, &y)| x.to_ascii_lowercase() == y)
 }
 
-fn mask_hf_tokens(s: &str) -> String {
+fn starts_with_ascii_ci(haystack: &[u8], lower_prefix: &[u8]) -> bool {
+    haystack.len() >= lower_prefix.len() && eq_ascii_ci(&haystack[..lower_prefix.len()], lower_prefix)
+}
+
+/// Returns true if `raw_key` (e.g. `HF_TOKEN`, `--password`, `MY_SECRET`, `api-key`, `hfToken`)
+/// names a secret/token/password/key assignment.
+fn is_sensitive_key(raw_key: &[u8]) -> bool {
+    let mut start = 0;
+    while start < raw_key.len() && raw_key[start] == b'-' {
+        start += 1;
+    }
+    let key = &raw_key[start..];
+    if key.is_empty() {
+        return false;
+    }
+
+    const SUFFIXES: &[&[u8]] = &[
+        b"token",
+        b"secret",
+        b"password",
+        b"passwd",
+        b"apikey",
+        b"api_key",
+        b"api-key",
+        b"accesskey",
+        b"access_key",
+        b"access-key",
+        b"authkey",
+        b"auth_key",
+        b"auth-key",
+        b"privatekey",
+        b"private_key",
+        b"private-key",
+    ];
+
+    for suffix in SUFFIXES {
+        if key.len() < suffix.len() {
+            continue;
+        }
+        let tail_start = key.len() - suffix.len();
+        if !eq_ascii_ci(&key[tail_start..], suffix) {
+            continue;
+        }
+        if tail_start == 0 {
+            return true;
+        }
+        let prev = key[tail_start - 1];
+        if prev == b'_' || prev == b'-' || key[tail_start].is_ascii_uppercase() {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_token_end(tail: &str) -> usize {
+    tail.find(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '&' | ',' | ';' | '}' | ')')
+    })
+    .unwrap_or(tail.len())
+}
+
+fn redact_patterns(s: &str) -> Cow<'_, str> {
     let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
+    // Fast-path: lines without any trigger byte skip scanning completely.
+    if !bytes
+        .iter()
+        .any(|&b| matches!(b, b'=' | b':' | b'_' | b'-' | b'b' | b'B'))
+    {
+        return Cow::Borrowed(s);
+    }
+
+    let mut out: Option<String> = None;
+    let mut copied_up_to = 0usize;
+    let mut i = 0usize;
+
+    let emit_mask = |out: &mut Option<String>,
+                     copied_up_to: &mut usize,
+                     s: &str,
+                     val_start: usize,
+                     val_end: usize| {
+        let buf = out.get_or_insert_with(|| String::with_capacity(s.len()));
+        buf.push_str(&s[*copied_up_to..val_start]);
+        buf.push_str(MASK);
+        *copied_up_to = val_end;
+    };
+
     while i < bytes.len() {
-        if bytes[i..].starts_with(b"hf_") && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+        let b = bytes[i];
+
+        // 1. Standalone Hugging Face token: hf_[A-Za-z0-9]{12,}
+        if b == b'h'
+            && bytes[i..].starts_with(b"hf_")
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        {
             let body_start = i + 3;
             let mut end = body_start;
             while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
                 end += 1;
             }
             if end - body_start >= 12 {
-                out.push_str(MASK);
+                emit_mask(&mut out, &mut copied_up_to, s, i, end);
                 i = end;
                 continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
 
-fn mask_sk_tokens(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"sk-") && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+        // 2. OpenAI-style key: sk-(?:proj-)?[A-Za-z0-9_-]{16,}
+        if b == b's'
+            && bytes[i..].starts_with(b"sk-")
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        {
             let after_sk = i + 3;
             let body_start = if bytes[after_sk..].starts_with(b"proj-") {
                 after_sk + 5
@@ -478,50 +559,195 @@ fn mask_sk_tokens(s: &str) -> String {
                 end += 1;
             }
             if end - body_start >= 16 || end - after_sk >= 16 {
-                out.push_str(MASK);
+                emit_mask(&mut out, &mut copied_up_to, s, i, end);
                 i = end;
                 continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
 
-fn mask_after(s: &str, key: &str, sep: Sep) -> String {
-    let lower = s.to_ascii_lowercase();
-    let mut out = String::with_capacity(s.len());
-    let mut at = 0;
-    while let Some(i) = lower[at..].find(key) {
-        let after_key = at + i + key.len();
-        let gap = match sep {
-            Sep::BasicAuth if !after_authorization(&s[..at + i]) => None,
-            _ => separator(&s[after_key..], sep),
-        };
-        let Some(gap) = gap else {
-            out.push_str(&s[at..after_key]);
-            at = after_key;
-            continue;
-        };
-        let start = after_key + gap;
-        out.push_str(&s[at..start]);
-        let tail = &s[start..];
-        let end = tail
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '&' | ',' | ';' | '}' | ')')
-            })
-            .unwrap_or(tail.len());
-        if end > 0 && !tail[..end].starts_with(MASK) {
-            out.push_str(MASK);
-        } else {
-            out.push_str(&tail[..end]);
+        // 3. Standalone `Bearer <token>`
+        if matches!(b, b'b' | b'B')
+            && starts_with_ascii_ci(&bytes[i..], b"bearer")
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        {
+            let after_word = i + 6;
+            let mut j = after_word;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j > after_word {
+                if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    j += 1;
+                }
+                let tail = &s[j..];
+                let end = find_token_end(tail);
+                if end > 0 && !tail[..end].starts_with(MASK) {
+                    emit_mask(&mut out, &mut copied_up_to, s, j, j + end);
+                    i = j + end;
+                    continue;
+                }
+            }
         }
-        at = start + end;
+
+        // 4. Space-separated CLI flags: `--token <val>`, `--password <val>`, `--secret <val>`, etc.
+        if b == b'-'
+            && bytes[i..].starts_with(b"--")
+            && (i == 0 || (!is_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'-'))
+        {
+            let mut flag_end = i + 2;
+            while flag_end < bytes.len()
+                && (is_ident_byte(bytes[flag_end]) || bytes[flag_end] == b'-')
+            {
+                flag_end += 1;
+            }
+            if flag_end > i + 2 && is_sensitive_key(&bytes[i..flag_end]) {
+                let mut j = flag_end;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j > flag_end && j < bytes.len() && bytes[j] != b'-' {
+                    let quote = if matches!(bytes[j], b'"' | b'\'') {
+                        let q = bytes[j];
+                        j += 1;
+                        Some(q)
+                    } else {
+                        None
+                    };
+                    let tail = &s[j..];
+                    let end = match quote {
+                        Some(q) => tail
+                            .find(|c: char| c == q as char || matches!(c, '\r' | '\n'))
+                            .unwrap_or_else(|| find_token_end(tail)),
+                        None => find_token_end(tail),
+                    };
+                    if end > 0 && !tail[..end].starts_with(MASK) {
+                        emit_mask(&mut out, &mut copied_up_to, s, j, j + end);
+                        i = j + end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 5. Assignments (`=`, `:`) and `Authorization:` headers
+        if b == b'=' || b == b':' {
+            let mut key_end = i;
+            while key_end > 0 && matches!(bytes[key_end - 1], b' ' | b'\t') {
+                key_end -= 1;
+            }
+            if key_end > 0 && matches!(bytes[key_end - 1], b'"' | b'\'') {
+                key_end -= 1;
+            }
+            let mut key_start = key_end;
+            while key_start > 0
+                && (is_ident_byte(bytes[key_start - 1]) || bytes[key_start - 1] == b'-')
+            {
+                key_start -= 1;
+            }
+            let key = &bytes[key_start..key_end];
+
+            // 5a. `Authorization:` header (preserving `Bearer ` / `Basic ` scheme label)
+            if b == b':' && eq_ascii_ci(key, b"authorization") {
+                let mut j = i + 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                let quote = if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    let q = bytes[j];
+                    j += 1;
+                    Some(q)
+                } else {
+                    None
+                };
+                let tail = &s[j..];
+                let end = match quote {
+                    Some(q) => tail.find(q as char).unwrap_or(tail.len()),
+                    None => tail
+                        .find(|c: char| {
+                            matches!(c, ',' | ';' | '}' | ')' | '"' | '\'' | '\r' | '\n')
+                        })
+                        .unwrap_or(tail.len()),
+                };
+                let val = &tail[..end];
+                let val_bytes = val.as_bytes();
+                let scheme_len = if starts_with_ascii_ci(val_bytes, b"bearer") {
+                    Some(6)
+                } else if starts_with_ascii_ci(val_bytes, b"basic") {
+                    Some(5)
+                } else {
+                    None
+                };
+
+                if let Some(slen) = scheme_len {
+                    let mut tok_off = slen;
+                    while tok_off < val_bytes.len()
+                        && matches!(val_bytes[tok_off], b' ' | b'\t')
+                    {
+                        tok_off += 1;
+                    }
+                    if tok_off > slen {
+                        let tok_tail = &val[tok_off..];
+                        let tok_end = find_token_end(tok_tail);
+                        if tok_end > 0 && !tok_tail[..tok_end].starts_with(MASK) {
+                            emit_mask(
+                                &mut out,
+                                &mut copied_up_to,
+                                s,
+                                j + tok_off,
+                                j + tok_off + tok_end,
+                            );
+                        }
+                        i = j + end;
+                        continue;
+                    }
+                }
+
+                if !val.is_empty() && val != MASK {
+                    emit_mask(&mut out, &mut copied_up_to, s, j, j + end);
+                }
+                i = j + end;
+                continue;
+            }
+
+            // 5b. Generic sensitive key assignment: `*_TOKEN=`, `*_SECRET=`, `*_API_KEY=`,
+            // `password=`, `secret=`, `--token=`, `--password=`, JSON `"api_key": "..."`, etc.
+            if is_sensitive_key(key) {
+                let mut j = i + 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                let quote = if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    let q = bytes[j];
+                    j += 1;
+                    Some(q)
+                } else {
+                    None
+                };
+                let tail = &s[j..];
+                let end = match quote {
+                    Some(q) => tail
+                        .find(|c: char| c == q as char || matches!(c, '\r' | '\n'))
+                        .unwrap_or_else(|| find_token_end(tail)),
+                    None => find_token_end(tail),
+                };
+                if end > 0 && !tail[..end].starts_with(MASK) {
+                    emit_mask(&mut out, &mut copied_up_to, s, j, j + end);
+                    i = j + end;
+                    continue;
+                }
+            }
+        }
+
+        i += 1;
     }
-    out.push_str(&s[at..]);
-    out
+
+    match out {
+        None => Cow::Borrowed(s),
+        Some(mut buf) => {
+            buf.push_str(&s[copied_up_to..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -536,7 +762,10 @@ mod tests {
     }
 
     #[test]
-    fn ring_buffer_keeps_only_most_recent_lines() {
+    fn ring_buffer_keeps_only_most_recent_lines_and_caps_line_length() {
+        assert_eq!(DEFAULT_RING_CAPACITY, 200);
+        assert_eq!(MAX_RING_LINE, 4 * 1024);
+
         let dir = temp_dir("ring");
         let log = RotatingLog::with_limits(
             dir.join("daemon.log"),
@@ -556,6 +785,14 @@ mod tests {
         let last_two = log.recent_lines(2);
         assert_eq!(last_two.len(), 2);
         assert!(last_two[0].ends_with("[daemon] line 4"));
+
+        // Oversized line is capped in ring buffer to <= MAX_RING_LINE + CUT.len()
+        log.line("daemon", &"a".repeat(12_000));
+        let capped = log.recent_lines(1);
+        assert!(capped[0].len() <= MAX_RING_LINE + CUT.len());
+        assert!(capped[0].ends_with(CUT));
+
+        log.flush();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -572,23 +809,25 @@ mod tests {
         for i in 0..8 {
             log.line("daemon", &format!("event-{i}-{}", "x".repeat(40)));
         }
+        log.flush();
         assert!(path.exists(), "active log file should exist");
         assert!(numbered(&path, 1).exists(), "daemon.log.1 should exist");
         assert!(numbered(&path, 2).exists(), "daemon.log.2 should exist");
+        drop(log);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn redacts_tokens_and_keys() {
-        let secrets = vec!["supersecretvalue".to_string()];
+        let secrets = vec!["supersecretvalue".to_string(), "sec6ch".to_string(), "short".to_string()];
         assert_eq!(
             redact("Authorization: Bearer abc123", &secrets),
             "Authorization: Bearer [redacted]"
         );
         assert_eq!(redact("HF_TOKEN=hf_123456", &[]), "HF_TOKEN=[redacted]");
         assert_eq!(
-            redact("leaked supersecretvalue here", &secrets),
-            "leaked [redacted] here"
+            redact("leaked supersecretvalue and sec6ch but short stays", &secrets),
+            "leaked [redacted] and [redacted] but short stays"
         );
         assert_eq!(format_utc(0, 0), "1970-01-01T00:00:00.000Z");
     }
@@ -643,7 +882,7 @@ mod tests {
             r#"{"Authorization": "[redacted]", "ok": true}"#
         );
 
-        // Env var assignments
+        // Env var assignments (specific + generic *_TOKEN, *_SECRET, *_API_KEY, password, secret)
         assert_eq!(
             redact("HF_TOKEN=hf_1234567890abcdef", &[]),
             "HF_TOKEN=[redacted]"
@@ -663,6 +902,26 @@ mod tests {
             ),
             "WANDB_API_KEY=[redacted]"
         );
+        assert_eq!(
+            redact("MY_CUSTOM_TOKEN=tok123 MY_APP_SECRET=sec456 OPENAI_API_KEY=key789", &[]),
+            "MY_CUSTOM_TOKEN=[redacted] MY_APP_SECRET=[redacted] OPENAI_API_KEY=[redacted]"
+        );
+        assert_eq!(
+            redact("password=hunter2 secret=topsecret passwd=\"my pass\"", &[]),
+            "password=[redacted] secret=[redacted] passwd=\"[redacted]\""
+        );
+
+        // CLI flags (--token=, --password=, space-separated --token)
+        assert_eq!(
+            redact("cmd --token=abc123 --password=hunter2 --hf-token secret99", &[]),
+            "cmd --token=[redacted] --password=[redacted] --hf-token [redacted]"
+        );
+
+        // Normal lines untouched (no false positives on URLs, counts, etc.)
+        assert_eq!(
+            redact("GET http://127.0.0.1:7860/api/health 200 max_tokens=512", &[]),
+            "GET http://127.0.0.1:7860/api/health 200 max_tokens=512"
+        );
     }
 
     #[cfg(unix)]
@@ -674,7 +933,9 @@ mod tests {
         std::os::unix::fs::symlink(&victim, dir.join("daemon.log")).unwrap();
         let log = RotatingLog::new(dir.join("daemon.log"), Arc::new(Mutex::new(Vec::new())));
         log.line("daemon", "hello");
+        log.flush();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        drop(log);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -691,7 +952,9 @@ mod tests {
             Arc::new(Mutex::new(Vec::new())),
         );
         log.line("daemon", "should not write through symlink dir");
+        log.flush();
         assert!(!target_dir.join("daemon.log").exists());
+        drop(log);
         let _ = fs::remove_dir_all(&dir);
     }
 }

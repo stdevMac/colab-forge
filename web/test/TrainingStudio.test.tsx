@@ -6,10 +6,13 @@ import {
   cleanup,
   click,
   flushMicrotasks,
+  inspectForgeSelect,
   jsonResponse,
   mockClipboard,
   render,
   setInputValue,
+  setSelectValue,
+  submitForm,
 } from "./render-helper";
 
 afterEach(async () => {
@@ -162,5 +165,166 @@ describe("TrainingStudio", () => {
     expect(onRefresh).toHaveBeenCalled();
 
     vi.unstubAllGlobals();
+  });
+
+  it("deduplicates SSE replayed logs and fetchJob logs on completion even with timestamp skew", async () => {
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const stepLine1 = JSON.stringify({ event: "step", step: 1, max_steps: 2, loss: 2.1 });
+    const stepLine2 = JSON.stringify({ event: "step", step: 2, max_steps: 2, loss: 1.4 });
+    const baseJob = makeJob({
+      jobId: "job-dedupe",
+      state: "running",
+      logs: [
+        { timestamp: "2026-11-27T10:00:01.000Z", stream: "stdout", line: stepLine1 },
+        { timestamp: "2026-11-27T10:00:02.000Z", stream: "stdout", line: stepLine2 },
+      ],
+    });
+
+    let fetchCount = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/artifacts")) {
+        return jsonResponse({
+          jobId: "job-dedupe",
+          artifactsDir: "/tmp/job-dedupe/artifacts",
+          isLoraAdapter: false,
+          files: [],
+        });
+      }
+      fetchCount++;
+      return jsonResponse({
+        job:
+          fetchCount === 1
+            ? baseJob
+            : {
+                ...baseJob,
+                state: "completed",
+                logs: [
+                  ...baseJob.logs!,
+                  {
+                    timestamp: "2026-11-27T10:00:03.000Z",
+                    stream: "stdout",
+                    line: JSON.stringify({ event: "completed" }),
+                  },
+                ],
+              },
+      });
+    });
+
+    let esInstance: { onmessage: ((e: MessageEvent) => void) | null; close: () => void } | null =
+      null;
+    class FakeEventSource {
+      onmessage: ((e: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      close = vi.fn();
+      constructor() {
+        esInstance = this;
+      }
+    }
+    vi.stubGlobal("EventSource", FakeEventSource);
+
+    const { container } = await render(<TrainingStudio jobs={[baseJob]} onRefresh={onRefresh} />);
+    await flushMicrotasks();
+
+    // Replay the exact same step lines over SSE with slightly skewed timestamps (simulating orchestrator skew)
+    await (async () => {
+      const { act } = await import("react");
+      await act(async () => {
+        esInstance?.onmessage?.(
+          new MessageEvent("message", {
+            data: JSON.stringify({
+              type: "state",
+              jobId: "job-dedupe",
+              timestamp: "2026-11-27T10:00:01.050Z",
+              data: { state: "running" },
+            }),
+          }),
+        );
+        esInstance?.onmessage?.(
+          new MessageEvent("message", {
+            data: JSON.stringify({
+              type: "log",
+              jobId: "job-dedupe",
+              timestamp: "2026-11-27T10:00:01.015Z",
+              data: { stream: "stdout", line: stepLine1 },
+            }),
+          }),
+        );
+        esInstance?.onmessage?.(
+          new MessageEvent("message", {
+            data: JSON.stringify({
+              type: "log",
+              jobId: "job-dedupe",
+              timestamp: "2026-11-27T10:00:02.020Z",
+              data: { stream: "stdout", line: stepLine2 },
+            }),
+          }),
+        );
+        esInstance?.onmessage?.(
+          new MessageEvent("message", {
+            data: JSON.stringify({
+              type: "done",
+              jobId: "job-dedupe",
+              timestamp: "2026-11-27T10:00:03.050Z",
+              data: { state: "completed" },
+            }),
+          }),
+        );
+      });
+    })();
+    await flushMicrotasks();
+
+    // Initial replay state must NOT trigger extra fetchJob storms (1 initial + 1 on done = 2)
+    expect(fetchCount).toBe(2);
+
+    const logLines = Array.from(container.querySelectorAll(".log-line")).map(
+      (el) => el.textContent ?? "",
+    );
+    expect(logLines.filter((l) => l.includes("Step 1/2")).length).toBe(1);
+    expect(logLines.filter((l) => l.includes("Step 2/2")).length).toBe(1);
+    expect(logLines.filter((l) => l.includes("Training completed")).length).toBe(1);
+
+    vi.unstubAllGlobals();
+  });
+
+  it("selects verified LoRA base models via ForgeSelect and forwards rsLoRA + NEFTune knobs", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({
+        job: makeJob({ jobId: "job-rslora-1", state: "queued" }),
+      }),
+    );
+
+    const { container } = await render(<TrainingStudio jobs={[]} onRefresh={async () => {}} />);
+
+    const modelSelect = container.querySelector<HTMLButtonElement>("#lora-model-select")!;
+    expect(modelSelect).not.toBeNull();
+    const { values, groups } = await inspectForgeSelect(modelSelect);
+    expect(groups).toEqual(["Live-Verified LoRA Bases", "Custom / Untested"]);
+    expect(values).toEqual([
+      "Qwen/Qwen2.5-3B-Instruct",
+      "Qwen/Qwen3-1.7B",
+      "Qwen/Qwen2.5-0.5B-Instruct",
+      "__custom__",
+    ]);
+
+    await setSelectValue(modelSelect, "Qwen/Qwen3-1.7B");
+    const rsloraCheckbox = container.querySelector<HTMLInputElement>("#lora-rslora")!;
+    const neftuneInput = container.querySelector<HTMLInputElement>("#lora-neftune")!;
+    await click(rsloraCheckbox);
+    await setInputValue(neftuneInput, "5");
+
+    await submitForm(modelSelect.closest("form")!);
+    await flushMicrotasks();
+
+    const submitCall = fetchSpy.mock.calls.find(([u]) => String(u) === "/api/jobs");
+    expect(submitCall).toBeDefined();
+    expect(JSON.parse(String(submitCall?.[1]?.body))).toMatchObject({
+      recipeId: "train-sft-lora",
+      params: {
+        model: "Qwen/Qwen3-1.7B",
+        useRslora: true,
+        neftuneNoiseAlpha: 5,
+      },
+    });
   });
 });

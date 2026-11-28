@@ -1,23 +1,39 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type DoctorResponse, fetchDoctor } from "../api";
+import { XIcon } from "./Icons";
+import { useToast } from "./Toast";
 
 interface OnboardingBannerProps {
   onReady?: () => void | Promise<void>;
+  onAuthStateChange?: (ready: boolean) => void;
 }
 
 const INSTALL_CMD = "uv tool install google-colab-cli";
 const LOGIN_CMD = "colab usage";
 
-export function OnboardingBanner({ onReady }: OnboardingBannerProps) {
+export function OnboardingBanner({ onReady, onAuthStateChange }: OnboardingBannerProps) {
+  const { pushToast } = useToast();
   const [doctor, setDoctor] = useState<DoctorResponse | null>(null);
   const [checking, setChecking] = useState(true);
   const [checkError, setCheckError] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [wasIncomplete, setWasIncomplete] = useState(false);
+
   const wasIncompleteRef = useRef(false);
   const onReadyRef = useRef(onReady);
   onReadyRef.current = onReady;
+  const onAuthStateChangeRef = useRef(onAuthStateChange);
+  onAuthStateChangeRef.current = onAuthStateChange;
+  const copyTimerRef = useRef<number | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const runCheck = useCallback(async () => {
     setChecking(true);
@@ -26,6 +42,7 @@ export function OnboardingBanner({ onReady }: OnboardingBannerProps) {
       const res = await fetchDoctor();
       setDoctor(res);
       const ready = res.auth.colabInstalled && res.auth.authenticated;
+      onAuthStateChangeRef.current?.(ready);
       if (!ready) {
         wasIncompleteRef.current = true;
         setWasIncomplete(true);
@@ -45,20 +62,30 @@ export function OnboardingBanner({ onReady }: OnboardingBannerProps) {
 
   useEffect(() => {
     if (!modalOpen) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    const frame = window.requestAnimationFrame(() => {
+      closeBtnRef.current?.focus();
+    });
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
         setModalOpen(false);
       }
     }
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("keydown", onKeyDown);
+      previousFocusRef.current?.focus?.();
+    };
   }, [modalOpen]);
 
   async function copyCommand(key: string, command: string) {
     try {
       await navigator.clipboard.writeText(command);
       setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey(null), 1600);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1600);
+      pushToast(`Copied "${command}"`, "ok", 2200);
     } catch {
       // Clipboard API unavailable in non-secure contexts
     }
@@ -160,7 +187,7 @@ export function OnboardingBanner({ onReady }: OnboardingBannerProps) {
             aria-labelledby="onboarding-modal-title"
           >
             <div className="card-header" style={{ marginBottom: 0 }}>
-              <div>
+              <div className="card-header-text">
                 <h2 id="onboarding-modal-title" className="card-title">
                   Google Colab Quick Setup
                 </h2>
@@ -170,12 +197,13 @@ export function OnboardingBanner({ onReady }: OnboardingBannerProps) {
                 </p>
               </div>
               <button
+                ref={closeBtnRef}
                 type="button"
-                className="btn btn-sm"
+                className="icon-btn"
                 onClick={() => setModalOpen(false)}
                 aria-label="Close setup guide"
               >
-                Close
+                <XIcon size={16} />
               </button>
             </div>
 

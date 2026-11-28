@@ -24,6 +24,7 @@ pub enum Status {
 pub struct Snapshot {
     pub status: Status,
     pub port: u16,
+    pub port_fallback: bool,
     pub pid: Option<u32>,
     pub restarts: u32,
 }
@@ -101,6 +102,7 @@ impl Supervisor {
         Snapshot {
             status: g.status.clone(),
             port: g.port,
+            port_fallback: self.cfg.port != 0 && g.port != self.cfg.port,
             pid: g.child.as_ref().map(Child::id),
             restarts: g.restarts,
         }
@@ -191,18 +193,32 @@ impl Supervisor {
     }
 
     fn choose_port(&self) -> std::io::Result<u16> {
-        let saved = self.inner.lock().unwrap().port;
+        let saved = self.cfg.port;
         if saved != 0 {
-            for _ in 0..12 {
+            for attempt in 0..4 {
+                if self.inner.lock().unwrap().stopping {
+                    return Err(std::io::Error::other("stopping"));
+                }
                 if port_free(saved) {
                     return Ok(saved);
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                if attempt < 3 && self.nap(Duration::from_millis(150)) {
+                    if self.inner.lock().unwrap().stopping {
+                        return Err(std::io::Error::other("stopping"));
+                    }
+                }
             }
         }
+        if self.inner.lock().unwrap().stopping {
+            return Err(std::io::Error::other("stopping"));
+        }
         let fresh = free_port()?;
-        self.log(&format!("port {saved} unavailable, switching to {fresh}"));
-        (self.on_port)(saved, fresh);
+        if saved != 0 {
+            self.log(&format!(
+                "port {saved} unavailable, using session-only fallback port {fresh}"
+            ));
+            (self.on_port)(saved, fresh);
+        }
         Ok(fresh)
     }
 
@@ -294,7 +310,14 @@ impl Supervisor {
             let reason: String;
 
             loop {
-                let woke = self.nap(Duration::from_millis(250));
+                let poll_wait = if healthy_since.is_none() {
+                    Duration::from_millis(250)
+                } else {
+                    HEALTH_EVERY
+                        .saturating_sub(last_check.elapsed())
+                        .clamp(Duration::from_millis(100), Duration::from_secs(2))
+                };
+                let woke = self.nap(poll_wait);
                 let port;
                 {
                     let mut g = self.inner.lock().unwrap();
@@ -505,41 +528,46 @@ const PASS_ENV: &[&str] = &[
     "LOCALAPPDATA",
 ];
 
-/// PATH for the daemon and `colab-forge doctor`: ensures Homebrew, `~/.local/bin`
-/// (where `uv tool install google-colab-cli` / `pipx` install `colab`), and system
-/// directories are always searchable even when launched from Finder or LaunchAgent.
+/// PATH for the daemon and `colab-forge doctor`: puts system directories
+/// (`/usr/bin:/bin:/usr/sbin:/sbin`) ahead of user-writable directories
+/// (`~/.local/bin`, `~/.cargo/bin`) to prevent PATH hijacking of `ssh`, `tar`,
+/// `ssh-keygen`, and `caffeinate`, while still finding `colab` installed via
+/// `uv tool` / `pipx` / Homebrew when launched from Finder or LaunchAgent.
 pub fn daemon_path() -> String {
     #[cfg(unix)]
     {
         let mut dirs: Vec<String> = Vec::new();
-        if let Some(home) = dirs::home_dir() {
-            for rel in [".local/bin", ".cargo/bin"] {
-                dirs.push(home.join(rel).to_string_lossy().into_owned());
-            }
-        }
         #[cfg(target_os = "macos")]
         for d in [
-            "/opt/homebrew/bin",
-            "/opt/homebrew/sbin",
-            "/usr/local/bin",
             "/usr/bin",
             "/bin",
             "/usr/sbin",
             "/sbin",
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
         ] {
             dirs.push(d.to_string());
         }
         #[cfg(not(target_os = "macos"))]
         for d in [
-            "/usr/local/bin",
             "/usr/bin",
             "/bin",
-            "/usr/local/sbin",
             "/usr/sbin",
             "/sbin",
+            "/usr/local/bin",
+            "/usr/local/sbin",
             "/snap/bin",
         ] {
             dirs.push(d.to_string());
+        }
+        if let Some(home) = dirs::home_dir() {
+            for rel in [".local/bin", ".cargo/bin"] {
+                let entry = home.join(rel).to_string_lossy().into_owned();
+                if !dirs.iter().any(|d| d == &entry) {
+                    dirs.push(entry);
+                }
+            }
         }
         if let Ok(existing) = std::env::var("PATH") {
             for entry in existing.split(':') {
@@ -634,12 +662,86 @@ mod tests {
         let path = daemon_path();
         #[cfg(unix)]
         {
-            assert!(path.split(':').any(|d| d == "/usr/bin"), "{path}");
+            let parts: Vec<&str> = path.split(':').collect();
+            let usr_bin = parts.iter().position(|d| *d == "/usr/bin").expect("/usr/bin");
+            let bin = parts.iter().position(|d| *d == "/bin").expect("/bin");
+            let sbin = parts.iter().position(|d| *d == "/sbin").expect("/sbin");
+            let local_bin = parts
+                .iter()
+                .position(|d| d.ends_with("/.local/bin"))
+                .expect("~/.local/bin");
+            let cargo_bin = parts
+                .iter()
+                .position(|d| d.ends_with("/.cargo/bin"))
+                .expect("~/.cargo/bin");
             assert!(
-                path.split(':').any(|d| d.ends_with("/.local/bin")),
-                "{path}"
+                usr_bin < local_bin && bin < local_bin && sbin < local_bin,
+                "system bins must precede ~/.local/bin: {path}"
+            );
+            assert!(
+                usr_bin < cargo_bin && bin < cargo_bin && sbin < cargo_bin,
+                "system bins must precede ~/.cargo/bin: {path}"
             );
         }
+    }
+
+    #[test]
+    fn choose_port_falls_back_session_only_and_aborts_on_stop() {
+        let tmp = std::env::temp_dir().join(format!(
+            "colab-forge-sup-port-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let secrets = Arc::new(Mutex::new(Vec::new()));
+        let daemon_log = RotatingLog::new(tmp.join("daemon.log"), Arc::clone(&secrets));
+        let app_log = RotatingLog::new(tmp.join("app.log"), secrets);
+
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+        let fallback_events = Arc::new(Mutex::new(Vec::<(u16, u16)>::new()));
+        let events_cb = Arc::clone(&fallback_events);
+
+        let sup = Supervisor::new(
+            Config {
+                node: PathBuf::from("/usr/bin/true"),
+                daemon_dir: tmp.clone(),
+                port: busy_port,
+                extra_env: vec![],
+                daemon_log,
+                app_log,
+            },
+            |_| {},
+            move |old, new| {
+                events_cb.lock().unwrap().push((old, new));
+            },
+        );
+
+        let started = Instant::now();
+        let chosen = sup.choose_port().expect("fallback port");
+        assert_ne!(chosen, busy_port);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "choose_port took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(*fallback_events.lock().unwrap(), vec![(busy_port, chosen)]);
+
+        // Releasing the occupied port allows subsequent restart to reclaim preferred port
+        drop(occupied);
+        let reclaimed = sup.choose_port().expect("reclaim preferred port");
+        assert_eq!(reclaimed, busy_port);
+
+        // Aborts early when stopping
+        let occupied2 = TcpListener::bind(("127.0.0.1", busy_port)).unwrap();
+        {
+            sup.inner.lock().unwrap().stopping = true;
+        }
+        let abort_start = Instant::now();
+        assert!(sup.choose_port().is_err());
+        assert!(abort_start.elapsed() < Duration::from_millis(100));
+        drop(occupied2);
+
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[cfg(unix)]

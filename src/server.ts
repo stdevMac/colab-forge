@@ -1,6 +1,9 @@
-import { existsSync, realpathSync } from "node:fs";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { accessSync, existsSync, constants as fsConstants, realpathSync } from "node:fs";
+import { lstat, realpath } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { localhostHostValidation, localhostOriginValidation } from "@modelcontextprotocol/express";
@@ -16,12 +19,20 @@ import { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT } from "./core/types.js";
 import { createApiRouter } from "./http/api.js";
 import { mountMcp } from "./http/mcp.js";
 import { createOpenAiProxyRouter } from "./http/openai-proxy.js";
+import { getAppVersion } from "./http/version.js";
 import type { ComputeProvider } from "./providers/base.js";
 import { ColabCliProvider } from "./providers/colab-cli.js";
+import { MockComputeProvider } from "./providers/mock.js";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const TAURI_WEBVIEW_ORIGINS = new Set([
+  "tauri://localhost",
+  "http://tauri.localhost",
+  "https://tauri.localhost",
+]);
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const LOOPBACK_HOST_HEADER_RE = /^(127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?$/i;
+const DEFAULT_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
 const SPA_CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
   "script-src 'self'",
@@ -36,6 +47,8 @@ const SPA_CONTENT_SECURITY_POLICY = [
   "form-action 'self'",
 ].join("; ");
 
+const initializedOrchestrators = new WeakSet<Orchestrator>();
+
 export interface CreateServerOptions {
   orchestrator?: Orchestrator;
   provider?: ComputeProvider;
@@ -46,6 +59,7 @@ export interface CreateServerOptions {
   runsDir?: string;
   outputsDir?: string;
   stateDir?: string;
+  authToken?: string;
   defaultServiceIdleSec?: number;
   watchdogIntervalMs?: number;
   version?: string;
@@ -83,6 +97,106 @@ export function assertLoopbackHost(host: string): void {
   }
 }
 
+export function resolveAppDataDir(
+  opts: { home?: string; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv } = {},
+): string {
+  const home = opts.home ?? os.homedir();
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  if (platform === "darwin") {
+    return path.join(home, "Library", "Application Support", "colab-forge");
+  }
+  if (platform === "win32") {
+    return path.join(env.LOCALAPPDATA ?? path.join(home, "AppData", "Local"), "colab-forge");
+  }
+  return path.join(env.XDG_DATA_HOME ?? path.join(home, ".local", "share"), "colab-forge");
+}
+
+function isWritableWorkingDir(dir: string): boolean {
+  if (!dir || dir === "/" || dir === path.parse(dir).root) {
+    return false;
+  }
+  try {
+    accessSync(dir, fsConstants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveDefaultDataDir(envValue: string | undefined, subdir: "runs" | "outputs"): string {
+  const trimmed = envValue?.trim();
+  if (trimmed) {
+    return path.resolve(trimmed);
+  }
+  const cwd = process.cwd();
+  if (!isWritableWorkingDir(cwd)) {
+    return path.join(resolveAppDataDir(), subdir);
+  }
+  return path.resolve(cwd, subdir);
+}
+
+const SESSION_COOKIE_NAME = "cf_session";
+
+function constantTimeTokenMatch(provided: string, expected: string): boolean {
+  const providedDigest = createHash("sha256").update(provided, "utf8").digest();
+  const expectedDigest = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(providedDigest, expectedDigest);
+}
+
+function verifyBearerToken(headerValue: string | undefined, expectedToken: string): boolean {
+  if (!headerValue) return false;
+  const match = /^Bearer\s+(\S+)$/i.exec(headerValue.trim());
+  if (!match?.[1]) return false;
+  return constantTimeTokenMatch(match[1], expectedToken);
+}
+
+function parseCookieValue(cookieHeader: string | undefined, name: string): string | undefined {
+  if (!cookieHeader) return undefined;
+  const parts = cookieHeader.split(";");
+  for (const part of parts) {
+    const trimmed = part.trim();
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    if (key === name) {
+      return trimmed.slice(eqIdx + 1).trim();
+    }
+  }
+  return undefined;
+}
+
+function verifySessionCookie(cookieHeader: string | undefined, expectedCookie: string): boolean {
+  if (!expectedCookie) return false;
+  const raw = parseCookieValue(cookieHeader, SESSION_COOKIE_NAME);
+  if (!raw) return false;
+  return constantTimeTokenMatch(raw, expectedCookie);
+}
+
+function isTauriHealthOriginRequest(req: Request): string | null {
+  if (req.method.toUpperCase() !== "GET" || req.path.toLowerCase() !== "/api/health") {
+    return null;
+  }
+  const rawOrigin =
+    typeof req.headers.origin === "string" ? req.headers.origin.trim().toLowerCase() : "";
+  return TAURI_WEBVIEW_ORIGINS.has(rawOrigin) ? rawOrigin : null;
+}
+
+function isLongRunningRoute(method: string, lowerPath: string): boolean {
+  if (method === "GET") {
+    if (lowerPath === "/api/events") return true;
+    if (/^\/api\/jobs\/[^/]+\/(?:events|logs)$/.test(lowerPath)) return true;
+    return false;
+  }
+  if (method === "POST") {
+    if (lowerPath.startsWith("/v1/")) return true;
+    if (lowerPath.startsWith("/api/generate/")) return true;
+    if (/^\/api\/sessions\/[^/]+\/start$/.test(lowerPath)) return true;
+    if (lowerPath === "/mcp" || lowerPath.startsWith("/mcp/")) return true;
+  }
+  return false;
+}
+
 function resolveRepoRoot(): string {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const parent = path.resolve(currentDir, "..");
@@ -98,14 +212,36 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
   assertLoopbackHost(host);
 
   const port = opts.port ?? DEFAULT_DAEMON_PORT;
-  const version = opts.version ?? "0.1.0";
+  const version = opts.version ?? getAppVersion();
   const logger = opts.logger ?? pino({ enabled: false });
+  const authToken = (opts.authToken ?? process.env.COLAB_FORGE_AUTH_TOKEN ?? "").trim();
+  const sessionCookieSalt = randomBytes(32);
+  const expectedSessionCookie =
+    authToken.length > 0
+      ? createHmac("sha256", sessionCookieSalt).update(authToken, "utf8").digest("hex")
+      : "";
+  const isRequestAuthenticated = (req: Request): boolean => {
+    if (authToken.length === 0) return true;
+    const authHeader =
+      typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+    const cookieHeader = typeof req.headers.cookie === "string" ? req.headers.cookie : undefined;
+    return (
+      verifyBearerToken(authHeader, authToken) ||
+      verifySessionCookie(cookieHeader, expectedSessionCookie)
+    );
+  };
 
   let orchestrator = opts.orchestrator;
   if (!orchestrator) {
-    const provider = opts.provider ?? new ColabCliProvider();
+    const useMockProvider = process.env.COLAB_FORGE_PROVIDER?.trim().toLowerCase() === "mock";
+    const provider =
+      opts.provider ?? (useMockProvider ? new MockComputeProvider() : new ColabCliProvider());
     const registry = opts.registry ?? (await createDefaultRecipeRegistry());
-    const stateStore = new StateStore({ stateDir: opts.stateDir });
+    const stateDir = opts.stateDir ?? (process.env.COLAB_FORGE_STATE_DIR?.trim() || undefined);
+    const runsDir = opts.runsDir ?? resolveDefaultDataDir(process.env.COLAB_FORGE_RUNS_DIR, "runs");
+    const outputsDir =
+      opts.outputsDir ?? resolveDefaultDataDir(process.env.COLAB_FORGE_OUTPUTS_DIR, "outputs");
+    const stateStore = new StateStore({ stateDir });
     await stateStore.init();
     const policy = {
       ...stateStore.getPolicy(),
@@ -119,11 +255,16 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
       registry,
       costGuard,
       stateStore,
-      runsDir: opts.runsDir,
-      outputsDir: opts.outputsDir,
+      runsDir,
+      outputsDir,
       watchdogIntervalMs: opts.watchdogIntervalMs,
       logger,
     });
+  }
+
+  if (!initializedOrchestrators.has(orchestrator)) {
+    await orchestrator.init();
+    initializedOrchestrators.add(orchestrator);
   }
 
   const app = express();
@@ -138,19 +279,31 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
   });
 
   // DNS rebinding protection on all routes (loopback host & origin allowlist)
+  // Allow read-only GET /api/health from Tauri webview origins for splash screen readiness probes.
   app.use(localhostHostValidation());
-  app.use(localhostOriginValidation());
-
-  // Exact-port loopback Host + Origin + Sec-Fetch-Site + Content-Type CSRF guard on mutating routes
+  const originValidator = localhostOriginValidation();
   app.use((req: Request, res: Response, next: NextFunction) => {
-    const method = req.method.toUpperCase();
-    if (!MUTATING_METHODS.has(method)) {
+    const tauriHealthOrigin = isTauriHealthOriginRequest(req);
+    if (tauriHealthOrigin) {
+      res.setHeader("Access-Control-Allow-Origin", tauriHealthOrigin);
+      res.setHeader("Vary", "Origin");
       next();
       return;
     }
+    originValidator(req, res, next);
+  });
+
+  // Exact-port loopback Host + Origin + Sec-Fetch-Site + Content-Type CSRF guard on ALL routes
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const method = req.method.toUpperCase();
+    const tauriHealthOrigin = isTauriHealthOriginRequest(req);
 
     const secFetchSite = req.headers["sec-fetch-site"];
-    if (typeof secFetchSite === "string" && secFetchSite.trim().toLowerCase() === "cross-site") {
+    if (
+      !tauriHealthOrigin &&
+      typeof secFetchSite === "string" &&
+      secFetchSite.trim().toLowerCase() === "cross-site"
+    ) {
       res.status(403).json({ error: "Cross-site requests are forbidden." });
       return;
     }
@@ -179,7 +332,7 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
     }
 
     const rawOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
-    if (rawOrigin) {
+    if (rawOrigin && !tauriHealthOrigin) {
       let originUrl: URL;
       try {
         originUrl = new URL(rawOrigin);
@@ -215,28 +368,92 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
       }
 
       // Block simple-request CSRF on mutating JSON routes when a browser Origin is present
-      const lowerPath = req.path.toLowerCase();
-      const isMultipartRoute = lowerPath === "/v1/audio/transcriptions";
-      const isJsonRoute = lowerPath === "/api" || lowerPath.startsWith("/api/");
-      const rawContentType =
-        typeof req.headers["content-type"] === "string"
-          ? req.headers["content-type"].trim().toLowerCase()
-          : "";
-      if (isJsonRoute && !isMultipartRoute) {
-        const isEmptyDelete =
-          method === "DELETE" &&
-          rawContentType.length === 0 &&
-          (!req.headers["content-length"] || req.headers["content-length"] === "0") &&
-          !req.headers["transfer-encoding"];
-        if (!isEmptyDelete && !rawContentType.startsWith("application/json")) {
-          res.status(415).json({
-            error: "Unsupported Media Type: expected Content-Type: application/json.",
-          });
-          return;
+      if (MUTATING_METHODS.has(method)) {
+        const lowerPath = req.path.toLowerCase();
+        const isMultipartRoute =
+          lowerPath === "/v1/audio/transcriptions" || lowerPath === "/api/generate/vision";
+        const isJsonRoute =
+          lowerPath === "/api" ||
+          lowerPath.startsWith("/api/") ||
+          lowerPath === "/v1" ||
+          lowerPath.startsWith("/v1/") ||
+          lowerPath === "/mcp" ||
+          lowerPath.startsWith("/mcp/");
+        const rawContentType =
+          typeof req.headers["content-type"] === "string"
+            ? req.headers["content-type"].trim().toLowerCase()
+            : "";
+        if (isJsonRoute && !isMultipartRoute) {
+          const isEmptyDelete =
+            method === "DELETE" &&
+            rawContentType.length === 0 &&
+            (!req.headers["content-length"] || req.headers["content-length"] === "0") &&
+            !req.headers["transfer-encoding"];
+          if (!isEmptyDelete && !rawContentType.startsWith("application/json")) {
+            res.status(415).json({
+              error: "Unsupported Media Type: expected Content-Type: application/json.",
+            });
+            return;
+          }
         }
       }
     }
 
+    next();
+  });
+
+  // Optional Bearer token / HttpOnly session cookie authentication
+  if (authToken.length > 0) {
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      const method = req.method.toUpperCase();
+      const lowerPath = req.path.toLowerCase();
+      const isHealth = (method === "GET" || method === "HEAD") && lowerPath === "/api/health";
+      const isAuthStatus =
+        (method === "GET" || method === "HEAD") && lowerPath === "/api/auth/status";
+      const isAuthLogin = method === "POST" && lowerPath === "/api/auth/session";
+      const isAuthLogout = method === "POST" && lowerPath === "/api/auth/logout";
+      const isApi = lowerPath === "/api" || lowerPath.startsWith("/api/");
+      const isV1 = lowerPath === "/v1" || lowerPath.startsWith("/v1/");
+      const isMcp = lowerPath === "/mcp" || lowerPath.startsWith("/mcp/");
+      const isOutputs = lowerPath === "/outputs" || lowerPath.startsWith("/outputs/");
+
+      if (
+        isHealth ||
+        isAuthStatus ||
+        isAuthLogin ||
+        isAuthLogout ||
+        (!isApi && !isV1 && !isMcp && !isOutputs)
+      ) {
+        next();
+        return;
+      }
+
+      if (!isRequestAuthenticated(req)) {
+        res.setHeader("WWW-Authenticate", 'Bearer realm="colab-forge"');
+        if (isV1) {
+          res.status(401).json({
+            error: {
+              message: "Unauthorized: valid Bearer token required.",
+              type: "authentication_error",
+              code: "UNAUTHORIZED",
+            },
+          });
+          return;
+        }
+        res.status(401).json({ error: "Unauthorized: valid Bearer token required." });
+        return;
+      }
+
+      next();
+    });
+  }
+
+  // Bypass per-request inactivity timeouts only for SSE and long-running GPU cold-start routes
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (isLongRunningRoute(req.method.toUpperCase(), req.path.toLowerCase())) {
+      req.setTimeout(0);
+      res.setTimeout(0);
+    }
     next();
   });
 
@@ -247,15 +464,34 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
   app.use(express.json({ limit: "10mb" }));
 
   // Mount management & SSE API (/api/*)
-  app.use("/api", createApiRouter(orchestrator, { version, port }));
+  app.use(
+    "/api",
+    createApiRouter(orchestrator, {
+      version,
+      port,
+      auth: {
+        authRequired: authToken.length > 0,
+        cookieName: SESSION_COOKIE_NAME,
+        sessionCookieValue: expectedSessionCookie,
+        verifyToken: (candidate: string) =>
+          authToken.length === 0 || constantTimeTokenMatch(candidate, authToken),
+        isAuthenticated: isRequestAuthenticated,
+      },
+    }),
+  );
 
   // Mount OpenAI-compatible gateway (/v1/*)
   app.use("/v1", createOpenAiProxyRouter(orchestrator));
 
-  // Harden & serve locally archived GenAI outputs at /outputs
+  // Harden & serve locally archived GenAI outputs at /outputs (symlink-safe & realpath-contained)
   app.use(
     "/outputs",
-    (req: Request, res: Response, next: NextFunction) => {
+    async (req: Request, res: Response, next: NextFunction) => {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.status(405).json({ error: "Method not allowed" });
+        return;
+      }
+
       let decodedPath: string;
       try {
         decodedPath = decodeURIComponent(req.path);
@@ -263,10 +499,63 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
         res.status(404).json({ error: "Not found" });
         return;
       }
-      if (!isSafeOutputExtension(decodedPath)) {
+      if (decodedPath.includes("\0") || !isSafeOutputExtension(decodedPath)) {
         res.status(404).json({ error: "Not found" });
         return;
       }
+
+      const segments = decodedPath.replace(/^\/+/, "").split("/").filter(Boolean);
+      if (
+        segments.length === 0 ||
+        segments.some(
+          (seg) => seg === "." || seg === ".." || seg.startsWith(".") || seg.includes("\\"),
+        )
+      ) {
+        res.status(404).json({ error: "Not found" });
+        return;
+      }
+
+      let outputsRoot: string;
+      try {
+        outputsRoot = await realpath(orchestrator.getOutputsDir());
+      } catch {
+        res.status(404).json({ error: "Not found" });
+        return;
+      }
+
+      let current = outputsRoot;
+      for (let i = 0; i < segments.length; i++) {
+        current = path.join(current, segments[i]!);
+        try {
+          const st = await lstat(current);
+          if (st.isSymbolicLink()) {
+            res.status(404).json({ error: "Not found" });
+            return;
+          }
+          if (i === segments.length - 1 ? !st.isFile() : !st.isDirectory()) {
+            res.status(404).json({ error: "Not found" });
+            return;
+          }
+        } catch {
+          res.status(404).json({ error: "Not found" });
+          return;
+        }
+      }
+
+      try {
+        const realTarget = await realpath(current);
+        const rootPrefix = outputsRoot.endsWith(path.sep)
+          ? outputsRoot
+          : `${outputsRoot}${path.sep}`;
+        if (!realTarget.startsWith(rootPrefix)) {
+          res.status(404).json({ error: "Not found" });
+          return;
+        }
+      } catch {
+        res.status(404).json({ error: "Not found" });
+        return;
+      }
+
       res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
       res.setHeader("X-Content-Type-Options", "nosniff");
       next();
@@ -277,10 +566,26 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
     }),
   );
 
-  // Serve compiled React Web Studio SPA
+  // Serve compiled React Web Studio SPA (with startup-cached existence checks & immutable /assets/*)
   const webDistDir = opts.webDistDir ?? path.join(resolveRepoRoot(), "web", "dist");
+  const webAssetsDir = path.join(webDistDir, "assets");
   const indexHtmlPath = path.join(webDistDir, "index.html");
-  if (existsSync(webDistDir)) {
+  const hasWebDist = existsSync(webDistDir);
+  const hasWebAssets = hasWebDist && existsSync(webAssetsDir);
+  const hasIndexHtml = hasWebDist && existsSync(indexHtmlPath);
+
+  if (hasWebAssets) {
+    app.use(
+      "/assets",
+      express.static(webAssetsDir, {
+        maxAge: "1y",
+        immutable: true,
+        index: false,
+      }),
+    );
+  }
+
+  if (hasWebDist) {
     app.use(
       express.static(webDistDir, {
         setHeaders: (res, filePath) => {
@@ -310,7 +615,7 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
       next();
       return;
     }
-    if (existsSync(indexHtmlPath)) {
+    if (hasIndexHtml) {
       res.setHeader("Content-Security-Policy", SPA_CONTENT_SECURITY_POLICY);
       res.sendFile(indexHtmlPath);
       return;
@@ -352,12 +657,18 @@ export async function createApp(opts: CreateServerOptions = {}): Promise<Created
 }
 
 export async function startServer(opts: CreateServerOptions = {}): Promise<StartedServer> {
-  const created = await createApp(opts);
+  const created = await createApp({
+    ...opts,
+    runsDir: opts.runsDir ?? (process.env.COLAB_FORGE_RUNS_DIR?.trim() || undefined),
+    outputsDir: opts.outputsDir ?? (process.env.COLAB_FORGE_OUTPUTS_DIR?.trim() || undefined),
+    stateDir: opts.stateDir ?? (process.env.COLAB_FORGE_STATE_DIR?.trim() || undefined),
+    authToken: opts.authToken ?? (process.env.COLAB_FORGE_AUTH_TOKEN?.trim() || undefined),
+  });
   const { app, orchestrator, mcpHandler, host } = created;
   const server = http.createServer(app);
-  // Allow long-running cold-start GPU service boots and model downloads over HTTP,
-  // while keeping header & keep-alive timeouts cleanly bounded.
-  server.requestTimeout = 0;
+  // Keep a finite server-wide requestTimeout (5m) to guard against stalled requests,
+  // while SSE & long-boot routes opt out per-request in middleware above.
+  server.requestTimeout = DEFAULT_REQUEST_TIMEOUT_MS;
   server.keepAliveTimeout = 60_000;
   server.headersTimeout = 65_000;
 
@@ -423,9 +734,26 @@ if (isEntryPoint()) {
     transport: process.stdout.isTTY ? { target: "pino-pretty" } : undefined,
   });
 
-  startServer({ host, port, logger })
+  startServer({
+    host,
+    port,
+    logger,
+    runsDir: process.env.COLAB_FORGE_RUNS_DIR?.trim() || undefined,
+    outputsDir: process.env.COLAB_FORGE_OUTPUTS_DIR?.trim() || undefined,
+    stateDir: process.env.COLAB_FORGE_STATE_DIR?.trim() || undefined,
+    authToken: process.env.COLAB_FORGE_AUTH_TOKEN?.trim() || undefined,
+  })
     .then((started) => {
-      logger.info({ url: started.url, mcp: `${started.url}/mcp` }, "colab-forge daemon listening");
+      logger.info(
+        {
+          url: started.url,
+          mcp: `${started.url}/mcp`,
+          provider:
+            process.env.COLAB_FORGE_PROVIDER?.trim().toLowerCase() === "mock" ? "mock" : "colab",
+          authEnabled: Boolean(process.env.COLAB_FORGE_AUTH_TOKEN?.trim()),
+        },
+        "colab-forge daemon listening",
+      );
 
       const onSignal = () => {
         logger.info("shutting down colab-forge daemon");

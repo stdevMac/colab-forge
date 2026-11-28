@@ -1,8 +1,10 @@
+import { useEffect, useRef, useState } from "react";
 import type { DaemonStatus } from "../api";
 import {
   FlameIcon,
   ForgeMark,
   LayersIcon,
+  LockIcon,
   MoonIcon,
   OverviewIcon,
   PlugIcon,
@@ -16,6 +18,9 @@ import type { StudioTab } from "./TopBar";
 interface SidebarProps {
   status: DaemonStatus | null;
   statusError: string | null;
+  authConfigured?: boolean;
+  canLockStudio?: boolean;
+  onLockStudio?: () => void;
   activeTab: StudioTab;
   onTabChange: (tab: StudioTab) => void;
   theme: "light" | "dark";
@@ -29,6 +34,9 @@ interface SidebarProps {
 export function Sidebar({
   status,
   statusError,
+  authConfigured = true,
+  canLockStudio = false,
+  onLockStudio,
   activeTab,
   onTabChange,
   theme,
@@ -38,15 +46,53 @@ export function Sidebar({
   isDesktopOverlay,
   onOpenCommandPalette,
 }: SidebarProps) {
+  const [confirmStopAll, setConfirmStopAll] = useState(false);
+  const confirmTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+    };
+  }, []);
+
   const activeSessions = (status?.sessions ?? []).filter(
     (s) => s.status !== "stopped" && s.status !== "error",
   );
   const activeJobs = (status?.jobs ?? []).filter(
     (j) => j.state !== "completed" && j.state !== "failed" && j.state !== "cancelled",
   );
+  const hasUsage = Boolean(status?.usage) && !status?.usageError && authConfigured;
   const balanceCu = status?.usage?.balanceCu ?? 0;
   const burnRate = status?.usage?.burnRateCuHr ?? 0;
   const isBurning = burnRate > 0 || activeSessions.length > 0;
+
+  useEffect(() => {
+    if (activeSessions.length === 0 && confirmStopAll) {
+      setConfirmStopAll(false);
+      if (confirmTimerRef.current !== null) {
+        window.clearTimeout(confirmTimerRef.current);
+        confirmTimerRef.current = null;
+      }
+    }
+  }, [activeSessions.length, confirmStopAll]);
+
+  function handleStopAllClick() {
+    if (activeSessions.length > 0 && !confirmStopAll) {
+      setConfirmStopAll(true);
+      if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = window.setTimeout(() => {
+        confirmTimerRef.current = null;
+        setConfirmStopAll(false);
+      }, 3000);
+      return;
+    }
+    if (confirmTimerRef.current !== null) {
+      window.clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+    setConfirmStopAll(false);
+    void onStopAll();
+  }
 
   const navItems: Array<{
     id: StudioTab;
@@ -96,22 +142,51 @@ export function Sidebar({
     <aside className={`sidebar ${isDesktopOverlay ? "desktop-overlay" : ""}`}>
       {isDesktopOverlay && <div className="traffic-light-spacer" data-tauri-drag-region />}
 
-      <div className="sidebar-brand" data-tauri-drag-region>
-        <ForgeMark size={30} />
-        <div className="sidebar-brand-text">
-          <div className="sidebar-brand-title">Colab Forge</div>
-          <div className="sidebar-brand-sub">
-            {statusError ? (
-              <span className="status-inline danger">Daemon offline</span>
-            ) : status ? (
-              <span className="status-inline">
-                <span className={`live-dot ${isBurning ? "burning" : "idle"}`} />v{status.version} ·
-                :{status.port}
-              </span>
-            ) : (
-              "Connecting…"
-            )}
+      <div className="sidebar-top-bar">
+        <div className="sidebar-brand" data-tauri-drag-region>
+          <ForgeMark size={30} />
+          <div className="sidebar-brand-text">
+            <div className="sidebar-brand-title">Colab Forge</div>
+            <div className="sidebar-brand-sub">
+              {statusError ? (
+                <span className="status-inline danger">Daemon offline</span>
+              ) : status ? (
+                <span className="status-inline">
+                  <span className={`live-dot ${isBurning ? "burning" : "idle"}`} />v{status.version}
+                  {" · "}:{status.port}
+                </span>
+              ) : (
+                "Connecting…"
+              )}
+            </div>
           </div>
+        </div>
+
+        {/* Compact mobile/tablet utility cluster (hidden on desktop) */}
+        <div className="sidebar-compact-utils">
+          <span className="compact-cu-pill">
+            {statusError || !hasUsage ? "—" : `${balanceCu.toFixed(1)} CU`}
+          </span>
+          {onOpenCommandPalette && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onOpenCommandPalette}
+              aria-label="Open Command Palette"
+              title="Quick Jump (⌘K)"
+            >
+              <SearchIcon size={14} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onToggleTheme}
+            title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+            aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+          >
+            {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+          </button>
         </div>
       </div>
 
@@ -159,50 +234,74 @@ export function Sidebar({
               <span className={`live-dot ${isBurning ? "burning" : "idle"}`} />
               {isBurning ? "GPU Active" : "Compute Credits"}
             </span>
-            <span className="cost-dock-rate">{burnRate.toFixed(2)} CU/hr</span>
+            <span className="cost-dock-rate">
+              {hasUsage ? `${burnRate.toFixed(2)} CU/hr` : "—"}
+            </span>
           </div>
 
           <div className="cost-dock-balance">
-            {statusError ? "—" : balanceCu.toFixed(2)}
-            <span className="cost-dock-unit">CU</span>
+            {statusError || !hasUsage ? "—" : balanceCu.toFixed(2)}
+            {hasUsage && !statusError && <span className="cost-dock-unit">CU</span>}
           </div>
 
           <div className="cost-dock-sub">
             {activeSessions.length > 0
               ? `${activeSessions.length} active GPU${activeSessions.length === 1 ? "" : "s"} · auto-stops on idle`
-              : `≈ ${Math.round(balanceCu / 2.33)} hrs on L4 · zero idle spend`}
+              : hasUsage
+                ? `≈ ${Math.round(balanceCu / 2.33)} hrs on L4 · zero idle spend`
+                : "Connect Colab to view balance"}
           </div>
 
           <button
             type="button"
-            className={`btn btn-sm cost-dock-stop ${activeSessions.length > 0 ? "btn-danger pulse-danger" : "btn-ghost-danger"}`}
+            className={`btn btn-sm cost-dock-stop ${
+              confirmStopAll
+                ? "btn-danger"
+                : activeSessions.length > 0
+                  ? "btn-danger pulse-danger"
+                  : "btn-ghost-danger"
+            }`}
             disabled={stoppingAll}
-            onClick={() => {
-              void onStopAll();
-            }}
+            onClick={handleStopAllClick}
           >
             <PowerIcon size={14} />
             <span>
               {stoppingAll
                 ? "Stopping…"
-                : activeSessions.length > 0
-                  ? `Stop All GPUs (${activeSessions.length})`
-                  : "Stop All GPUs"}
+                : confirmStopAll
+                  ? `Confirm Stop All? (${activeSessions.length})`
+                  : activeSessions.length > 0
+                    ? `Stop All GPUs (${activeSessions.length})`
+                    : "Stop All GPUs"}
             </span>
           </button>
         </div>
 
         <div className="sidebar-bottom-row">
           <span className="sidebar-loopback">127.0.0.1 loopback</span>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onToggleTheme}
-            title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-            aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-          >
-            {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {canLockStudio && onLockStudio && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={onLockStudio}
+                title="Lock Studio and clear browser auth session"
+                aria-label="Lock Studio"
+              >
+                <LockIcon size={12} />
+                <span>Lock Studio</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onToggleTheme}
+              title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+              aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+            >
+              {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+            </button>
+          </div>
         </div>
       </div>
     </aside>

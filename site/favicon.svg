@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none">
+  <defs>
+    <linearGradient id="cf-ember" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f59e0b" />
+      <stop offset="52%" stop-color="#d97706" />
+      <stop offset="100%" stop-color="#c2410c" />
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="9" fill="url(#cf-ember)" />
+  <path
+    d="M17.5 6.5L9.5 17.2H15.8L14.5 25.5L22.5 14.8H16.2L17.5 6.5Z"
+    fill="#ffffff"
+    stroke="#ffffff"
+    stroke-width="0.6"
+    stroke-linejoin="round"
+  />
+</svg>

@@ -2,13 +2,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   analyzeImage,
   cancelJob,
+  createEmbeddings,
   fetchDoctor,
+  fetchOutputs,
   fetchStatus,
   fileToBase64,
+  generateImage,
   generateMusic,
+  generateSpeech,
   generateVideo,
+  isSafeOutputUrl,
   preflightDataset,
+  readKeepaliveOrJson,
   streamChatCompletion,
+  subscribeUnauthorized,
   transcribeAudio,
 } from "../src/api";
 import { jsonResponse } from "./render-helper";
@@ -268,5 +275,193 @@ describe("api helpers", () => {
     });
     expect(fallbackTokens).toEqual(["Fallback JSON reply"]);
     expect(fallback).toBe("Fallback JSON reply");
+  });
+
+  it("createEmbeddings posts to /v1/embeddings and transcribeAudio sends multipart FormData for File", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonResponse({
+          object: "list",
+          model: "BAAI/bge-small-en-v1.5",
+          data: [{ object: "embedding", index: 0, embedding: [0.5, 0.5] }],
+          usage: { prompt_tokens: 4, total_tokens: 4 },
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ text: "Multipart audio works" }));
+
+    const emb = await createEmbeddings({
+      input: ["hello world"],
+      model: "BAAI/bge-small-en-v1.5",
+    });
+    expect(emb.data[0]?.embedding).toEqual([0.5, 0.5]);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe("/v1/embeddings");
+
+    const file = new File(["WAVBYTES"], "voice.wav", { type: "audio/wav" });
+    const stt = await transcribeAudio({ file, language: "en" });
+    expect(stt.text).toBe("Multipart audio works");
+    expect(fetchSpy.mock.calls[1]?.[1]?.body).toBeInstanceOf(FormData);
+
+    // URL safety helper
+    expect(isSafeOutputUrl("/outputs/images/a.png")).toBe(true);
+    expect(isSafeOutputUrl("/outputs/../etc/passwd")).toBe(false);
+    expect(isSafeOutputUrl("javascript:alert(1)")).toBe(false);
+    expect(isSafeOutputUrl("https://evil.example/x.png")).toBe(false);
+    expect(isSafeOutputUrl("data:image/png;base64,abc", { allowDataImage: true })).toBe(true);
+  });
+
+  it("fetchOutputs and preflightDataset trigger unauthorized listeners on HTTP 401", async () => {
+    const onUnauthorized = vi.fn();
+    const unsubscribe = subscribeUnauthorized(onUnauthorized);
+    try {
+      vi.spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(jsonResponse({ error: "Unauthorized" }, 401))
+        .mockResolvedValueOnce(jsonResponse({ error: "Session expired" }, 401));
+
+      const outputs = await fetchOutputs(10);
+      expect(outputs).toEqual([]);
+      expect(onUnauthorized).toHaveBeenCalledTimes(1);
+
+      const preflight = await preflightDataset("./data.jsonl");
+      expect(preflight.ok).toBe(false);
+      expect(preflight.error).toContain("Session expired");
+      expect(onUnauthorized).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("readKeepaliveOrJson parses chunked NDJSON keepalive streams, errors, 401s, and JSON fallback", async () => {
+    const encoder = new TextEncoder();
+    const ndjsonStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"type":"keepalive"}\n{"type":"keep'));
+        controller.enqueue(
+          encoder.encode('alive"}\n{"type":"result","data":{"ok":true,"value":42}}\n'),
+        );
+        controller.close();
+      },
+    });
+    const ndjsonRes = new Response(ndjsonStream, {
+      status: 200,
+      headers: { "Content-Type": "application/x-ndjson; charset=utf-8" },
+    });
+    expect(await readKeepaliveOrJson<{ ok: boolean; value: number }>(ndjsonRes)).toEqual({
+      ok: true,
+      value: 42,
+    });
+
+    // Standard JSON fallback
+    const plainRes = jsonResponse({ ok: true, value: 7 });
+    expect(await readKeepaliveOrJson<{ ok: boolean; value: number }>(plainRes)).toEqual({
+      ok: true,
+      value: 7,
+    });
+
+    // NDJSON error frame with 401 triggers unauthorized listeners
+    const onUnauthorized = vi.fn();
+    const unsubscribe = subscribeUnauthorized(onUnauthorized);
+    try {
+      const errRes = new Response(
+        '{"type":"keepalive"}\n{"type":"error","error":"Session expired","status":401}\n',
+        { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
+      );
+      await expect(readKeepaliveOrJson(errRes)).rejects.toThrow("Session expired");
+      expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("generateImage & generateSpeech send keepalive header and decode NDJSON responses", async () => {
+    const createObjectUrlSpy = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:http://127.0.0.1/speech-wav");
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          '{"type":"keepalive"}\n{"type":"result","data":{"created":123,"data":[{"url":"/outputs/images/a.png"}]}}\n',
+          { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          `{"type":"keepalive"}\n{"type":"result","data":{"url":"/outputs/audio/a.wav","localPath":"./outputs/audio/a.wav","contentType":"audio/wav","audioBase64":"${btoa("RIFFWAVE")}"}}\n`,
+          { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
+        ),
+      );
+
+    const img = await generateImage({ prompt: "forged steel" });
+    expect(img.data[0]?.url).toBe("/outputs/images/a.png");
+    expect(
+      (fetchSpy.mock.calls[0]?.[1]?.headers as Record<string, string>)["X-Colab-Forge-Keepalive"],
+    ).toBe("ndjson");
+
+    const speech = await generateSpeech({ input: "hello", voice: "af_heart", speed: 1 });
+    expect(speech).toEqual({
+      blobUrl: "blob:http://127.0.0.1/speech-wav",
+      localPath: "./outputs/audio/a.wav",
+      url: "/outputs/audio/a.wav",
+    });
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+    const createdBlob = createObjectUrlSpy.mock.calls[0]?.[0];
+    expect(createdBlob).toBeInstanceOf(Blob);
+    expect((createdBlob as Blob).type).toBe("audio/wav");
+  });
+
+  it("streamChatCompletion ignores SSE : keepalive comments and throws on SSE error frames", async () => {
+    const encoder = new TextEncoder();
+    const okStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(": keepalive\n\n"));
+        controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Ready"}}]}\n\n'));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    });
+    const errStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(": keepalive\n\n"));
+        controller.enqueue(
+          encoder.encode(
+            'data: {"error":{"message":"Upstream vLLM boot failed","type":"api_error"}}\n\n',
+          ),
+        );
+        controller.close();
+      },
+    });
+
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(okStream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(errStream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+      );
+
+    const tokens: string[] = [];
+    const text = await streamChatCompletion({
+      model: "Qwen/Qwen2.5-7B-Instruct",
+      messages: [{ role: "user", content: "hi" }],
+      onToken: (t) => tokens.push(t),
+    });
+    expect(text).toBe("Ready");
+    expect(tokens).toEqual(["Ready"]);
+
+    await expect(
+      streamChatCompletion({
+        model: "Qwen/Qwen2.5-7B-Instruct",
+        messages: [{ role: "user", content: "hi" }],
+        onToken: () => undefined,
+      }),
+    ).rejects.toThrow("Upstream vLLM boot failed");
   });
 });

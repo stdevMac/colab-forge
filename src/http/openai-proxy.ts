@@ -1,20 +1,32 @@
+import { createWriteStream } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import express, { type NextFunction, type Request, type Response, type Router } from "express";
 import { ulid } from "ulid";
+import { z } from "zod";
 import { CostGuardError } from "../core/cost-guard.js";
 import type { Orchestrator } from "../core/orchestrator.js";
 import { assertSafeLocalPath, sanitizeFilename } from "../core/path-safety.js";
 import { redactSensitiveText } from "../core/secrets-store.js";
-import type { GpuTier, SessionRecord } from "../core/types.js";
+import { type Capability, type GpuTier, GpuTierSchema, type SessionRecord } from "../core/types.js";
 import { ProviderError } from "../providers/base.js";
+import {
+  type FormattedKeepaliveError,
+  KEEPALIVE_INTERVAL_MS,
+  runWithKeepalive,
+} from "./keepalive.js";
 
 const GENERIC_MODEL_ALIASES = new Set([
   "llm-serve",
   "default",
   "image-flux",
   "flux",
+  "dall-e-2",
+  "dall-e-3",
   "voice-tts",
   "kokoro",
   "tts-1",
@@ -26,12 +38,303 @@ const GENERIC_MODEL_ALIASES = new Set([
   "vision-vlm",
   "embed-serve",
   "text-embedding-3-small",
+  "text-embedding-3-large",
+  "text-embedding-ada-002",
+  "gpt-4",
+  "gpt-4o",
+  "gpt-4o-mini",
+  "gpt-4-turbo",
+  "gpt-3.5-turbo",
 ]);
 
+const STANDARD_OPENAI_MODEL_ALIASES: ReadonlyArray<{
+  id: string;
+  capability: Capability;
+  description: string;
+}> = [
+  {
+    id: "whisper-1",
+    capability: "stt",
+    description: "OpenAI Whisper STT alias routed to the whisper-stt recipe.",
+  },
+  {
+    id: "tts-1",
+    capability: "tts",
+    description: "OpenAI TTS alias routed to the voice-tts recipe.",
+  },
+  {
+    id: "text-embedding-3-small",
+    capability: "embeddings",
+    description: "OpenAI Embeddings alias routed to the embed-serve recipe.",
+  },
+];
+
+const SAFE_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
+
+const IMAGE_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
+const TTS_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
+const STT_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
+const CHAT_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
 const MUSIC_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
 const VIDEO_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 const VISION_REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
 const EMBEDDINGS_REQUEST_TIMEOUT_MS = 2 * 60 * 1000;
+
+export function isValidModelId(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 200) return false;
+  if (trimmed.startsWith("-")) return false;
+  if (trimmed.includes("..")) return false;
+  if (/\s/.test(trimmed)) return false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return SAFE_MODEL_ID_RE.test(trimmed);
+}
+
+const SafeModelIdSchema = z
+  .string()
+  .trim()
+  .min(1, "model cannot be empty")
+  .max(200, "model exceeds maximum length")
+  .refine(isValidModelId, {
+    message:
+      'Invalid model identifier: must start with an alphanumeric character and contain only letters, digits, ".", "_", "-", "/", or ":" (no leading "-", whitespace, control chars, or shell metacharacters).',
+  });
+
+const SafeRecipeIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(100)
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/, "Invalid recipeId format");
+
+const ImagesGenerationsBodySchema = z.object({
+  prompt: z.string().trim().min(1, "Missing required field: prompt"),
+  model: SafeModelIdSchema.optional(),
+  size: z.string().trim().min(1).max(32).optional(),
+  steps: z.number().int().positive().max(100).optional(),
+  num_inference_steps: z.number().int().positive().max(100).optional(),
+  seed: z.number().int().optional(),
+  n: z.number().int().min(1).max(4).optional(),
+  response_format: z.enum(["b64_json", "url"]).optional(),
+  gpu: GpuTierSchema.optional(),
+  gpuPreferences: z.array(GpuTierSchema).optional(),
+  recipeId: SafeRecipeIdSchema.optional(),
+});
+
+const AudioSpeechBodySchema = z.object({
+  input: z.string().trim().min(1, "Missing required field: input"),
+  model: SafeModelIdSchema.optional(),
+  voice: z.string().trim().min(1).max(128).optional(),
+  speed: z.number().positive().max(4).optional(),
+  response_format: z.enum(["wav", "mp3", "flac", "opus", "pcm"]).optional(),
+  gpu: GpuTierSchema.optional(),
+  gpuPreferences: z.array(GpuTierSchema).optional(),
+  recipeId: SafeRecipeIdSchema.optional(),
+});
+
+const AudioTranscriptionsBodySchema = z.object({
+  audio_base64: z.string().trim().min(1).optional(),
+  audioBase64: z.string().trim().min(1).optional(),
+  filePath: z.string().trim().min(1).optional(),
+  audioPath: z.string().trim().min(1).optional(),
+  filename: z.string().trim().min(1).max(255).optional(),
+  model: SafeModelIdSchema.optional(),
+  language: z.string().trim().min(1).max(32).optional(),
+  prompt: z.string().max(4000).optional(),
+  response_format: z.enum(["json", "text", "verbose_json", "srt", "vtt"]).optional(),
+  gpu: GpuTierSchema.optional(),
+  gpuPreferences: z.array(GpuTierSchema).optional(),
+  recipeId: SafeRecipeIdSchema.optional(),
+});
+
+const ChatMessageSchema = z.looseObject({
+  role: z.string().trim().min(1),
+  content: z.union([z.string(), z.array(z.unknown()), z.null()]).optional(),
+});
+
+const SafeLoraNameSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/,
+    "Invalid loraName format (must start with alphanumeric and contain 1..64 alphanumeric/._- chars)",
+  )
+  .refine((v) => !v.includes(".."), 'Invalid loraName: cannot contain ".."');
+
+const ReasoningEffortSchema = z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+const LlmBackendSchema = z.enum(["auto", "vllm", "tensorfold", "transformers"]);
+
+const ChatCompletionsBodySchema = z.looseObject({
+  messages: z.array(ChatMessageSchema).min(1, "Missing required field: messages"),
+  model: SafeModelIdSchema.optional(),
+  temperature: z.number().min(0).max(2).optional(),
+  top_p: z.number().min(0).max(1).optional(),
+  max_tokens: z.number().int().positive().max(131072).optional(),
+  max_completion_tokens: z.number().int().positive().max(131072).optional(),
+  stream: z.boolean().optional(),
+  reasoning_effort: ReasoningEffortSchema.optional(),
+  backend: LlmBackendSchema.optional(),
+  gpu: GpuTierSchema.optional(),
+  gpuPreferences: z.array(GpuTierSchema).optional(),
+  recipeId: SafeRecipeIdSchema.optional(),
+  loraPath: z.string().trim().min(1).optional(),
+  loraName: SafeLoraNameSchema.optional(),
+});
+
+const EmbeddingDimensionsSchema = z.number().int().min(16).max(8192);
+
+const EmbeddingsBodySchema = z.object({
+  input: z.union([
+    z.string().trim().min(1, "Missing required field: input"),
+    z.array(z.string()).min(1, "Missing required field: input"),
+  ]),
+  model: SafeModelIdSchema.optional(),
+  encoding_format: z.enum(["float", "base64"]).optional(),
+  dimensions: EmbeddingDimensionsSchema.optional(),
+  gpu: GpuTierSchema.optional(),
+  gpuPreferences: z.array(GpuTierSchema).optional(),
+  recipeId: SafeRecipeIdSchema.optional(),
+});
+
+function createStatusError(message: string, statusCode: number, code: string): Error {
+  const err = new Error(message) as Error & { statusCode?: number; code?: string };
+  err.statusCode = statusCode;
+  err.code = code;
+  return err;
+}
+
+function validateModelOption(model?: string): string | undefined {
+  if (model === undefined) return undefined;
+  const trimmed = model.trim();
+  if (!isValidModelId(trimmed)) {
+    throw createStatusError(
+      `Invalid model identifier "${trimmed}": must start with an alphanumeric character and contain no whitespace, control characters, or shell metacharacters.`,
+      400,
+      "invalid_request_error",
+    );
+  }
+  return trimmed;
+}
+
+function validateGpuOptions(gpu?: GpuTier, gpuPreferences?: GpuTier[]): GpuTier[] | undefined {
+  if (gpuPreferences !== undefined) {
+    const parsed = z.array(GpuTierSchema).safeParse(gpuPreferences);
+    if (!parsed.success) {
+      throw createStatusError(
+        `Invalid gpuPreferences: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+        400,
+        "invalid_request_error",
+      );
+    }
+    if (parsed.data.length > 0) {
+      return parsed.data;
+    }
+  }
+  if (gpu !== undefined) {
+    const parsed = GpuTierSchema.safeParse(gpu);
+    if (!parsed.success) {
+      throw createStatusError(`Invalid gpu tier: "${String(gpu)}"`, 400, "invalid_request_error");
+    }
+    return [parsed.data];
+  }
+  return undefined;
+}
+
+function resolveAllowedRecipeId(
+  orchestrator: Orchestrator,
+  requestedRecipeId: string | undefined,
+  defaultRecipeId: string,
+  expectedCapability: Capability,
+): string {
+  if (!requestedRecipeId) {
+    return defaultRecipeId;
+  }
+  const trimmed = requestedRecipeId.trim();
+  if (trimmed === defaultRecipeId) {
+    return defaultRecipeId;
+  }
+  const matched = orchestrator.listRecipes().find((r) => r.id === trimmed);
+  if (!matched || matched.kind !== "service" || matched.capability !== expectedCapability) {
+    throw createStatusError(
+      `Recipe "${trimmed}" is not permitted for capability "${expectedCapability}".`,
+      400,
+      "INVALID_RECIPE_ID",
+    );
+  }
+  return trimmed;
+}
+
+function createUpstreamError(
+  workerLabel: string,
+  upstream: globalThis.Response,
+  errText: string,
+  extraSecrets: string[],
+): Error {
+  const safeErr = redactSensitiveText(
+    errText || upstream.statusText || "Upstream error",
+    extraSecrets,
+  );
+  const status = upstream.status;
+  let statusCode = 502;
+  if (status === 400 || status === 422 || status === 503 || status === 504) {
+    statusCode = status;
+  } else if (status >= 400 && status < 500) {
+    statusCode = status;
+  }
+  const code = status === 503 ? "GPU_OOM" : status === 504 ? "UPSTREAM_TIMEOUT" : "UPSTREAM_ERROR";
+  return createStatusError(
+    `Upstream ${workerLabel} worker failed (${status}): ${safeErr}`,
+    statusCode,
+    code,
+  );
+}
+
+function isTimeoutOrAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const name = "name" in err ? String((err as { name?: unknown }).name) : "";
+  return name === "TimeoutError" || name === "AbortError";
+}
+
+async function waitForDrain(res: Response): Promise<boolean> {
+  if (res.writableEnded || res.destroyed) return false;
+  return new Promise<boolean>((resolve) => {
+    const onDrain = () => {
+      cleanup();
+      resolve(true);
+    };
+    const onClose = () => {
+      cleanup();
+      resolve(false);
+    };
+    const cleanup = () => {
+      res.off("drain", onDrain);
+      res.off("close", onClose);
+      res.off("error", onClose);
+    };
+    res.once("drain", onDrain);
+    res.once("close", onClose);
+    res.once("error", onClose);
+  });
+}
+
+async function writeUpstreamBodyToFile(
+  upstream: globalThis.Response,
+  localPath: string,
+): Promise<void> {
+  if (upstream.body) {
+    await pipeline(
+      Readable.fromWeb(upstream.body as unknown as NodeReadableStream),
+      createWriteStream(localPath),
+    );
+    return;
+  }
+  const bytes = Buffer.from(await upstream.arrayBuffer());
+  await writeFile(localPath, bytes);
+}
 
 function extractServiceModelParams(model?: string): Record<string, unknown> | undefined {
   const trimmed = typeof model === "string" ? model.trim() : "";
@@ -39,16 +342,6 @@ function extractServiceModelParams(model?: string): Record<string, unknown> | un
     return undefined;
   }
   return { model: trimmed };
-}
-
-function resolveGpuPreferences(gpu?: GpuTier, gpuPreferences?: GpuTier[]): GpuTier[] | undefined {
-  if (gpuPreferences && gpuPreferences.length > 0) {
-    return gpuPreferences;
-  }
-  if (gpu) {
-    return [gpu];
-  }
-  return undefined;
 }
 
 function parsePositiveNumberHeader(raw: string | null, fallback: number): number {
@@ -87,6 +380,7 @@ export interface GenerateImageParams {
   seed?: number;
   n?: number;
   response_format?: string;
+  gpu?: GpuTier;
   gpuPreferences?: GpuTier[];
   recipeId?: string;
   [key: string]: unknown;
@@ -98,19 +392,28 @@ export interface GenerateSpeechParams {
   voice?: string;
   speed?: number;
   response_format?: string;
+  gpu?: GpuTier;
   gpuPreferences?: GpuTier[];
   recipeId?: string;
   [key: string]: unknown;
 }
 
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+export type LlmBackend = z.infer<typeof LlmBackendSchema>;
+
 export interface ChatCompletionParams {
-  messages: Array<{ role: string; content: string; [key: string]: unknown }>;
+  messages: Array<{ role: string; content?: string | unknown[] | null; [key: string]: unknown }>;
   model?: string;
   temperature?: number;
   max_tokens?: number;
   stream?: boolean;
+  reasoning_effort?: ReasoningEffort;
+  backend?: LlmBackend;
+  gpu?: GpuTier;
   gpuPreferences?: GpuTier[];
   recipeId?: string;
+  loraPath?: string;
+  loraName?: string;
   [key: string]: unknown;
 }
 
@@ -124,6 +427,7 @@ export interface TranscribeAudioParams {
   language?: string;
   prompt?: string;
   response_format?: string;
+  gpu?: GpuTier;
   gpuPreferences?: GpuTier[];
   recipeId?: string;
   [key: string]: unknown;
@@ -152,7 +456,7 @@ export interface GenerateMusicParams {
 }
 
 export interface GenerateMusicResult {
-  wavBuffer: Buffer;
+  wavBuffer?: Buffer;
   localPath: string;
   url: string;
   filename: string;
@@ -182,7 +486,7 @@ export interface GenerateVideoParams {
 }
 
 export interface GenerateVideoResult {
-  mp4Buffer: Buffer;
+  mp4Buffer?: Buffer;
   localPath: string;
   url: string;
   filename: string;
@@ -198,6 +502,8 @@ export interface VisionAnalysisParams {
   image_base64?: string;
   imagePath?: string;
   image_path?: string;
+  mimeType?: string;
+  mime_type?: string;
   prompt?: string;
   max_tokens?: number;
   maxTokens?: number;
@@ -221,6 +527,7 @@ export interface EmbeddingsParams {
   input: string | string[];
   model?: string;
   encoding_format?: string;
+  dimensions?: number;
   gpu?: GpuTier;
   gpuPreferences?: GpuTier[];
   recipeId?: string;
@@ -249,27 +556,52 @@ export type RunEmbeddingsResult = EmbeddingsResponse & {
   session: SessionRecord;
 };
 
-function sendOpenAiError(res: Response, err: unknown): void {
+function formatOpenAiErrorDetails(
+  err: unknown,
+  orchestrator: Orchestrator,
+): FormattedKeepaliveError & { type: string } {
+  const extraSecrets = orchestrator.secretsStore.getLoadedValues();
+
+  if (err instanceof z.ZodError) {
+    const summary = err.issues
+      .map((issue) =>
+        issue.path.length > 0 ? `${issue.path.join(".")}: ${issue.message}` : issue.message,
+      )
+      .join("; ");
+    return {
+      status: 400,
+      type: "invalid_request_error",
+      code: "invalid_request_error",
+      error: redactSensitiveText(summary || "Invalid request parameters", extraSecrets),
+    };
+  }
   if (err instanceof CostGuardError) {
-    res.status(402).json({
-      error: {
-        message: redactSensitiveText(err.message),
-        type: "cost_guard_error",
-        code: err.code,
-      },
-    });
-    return;
+    return {
+      status: 402,
+      type: "cost_guard_error",
+      code: err.code,
+      error: redactSensitiveText(err.message, extraSecrets),
+    };
   }
   if (err instanceof ProviderError) {
     const status = err.httpStatus ?? (err.retryable ? 503 : 502);
-    res.status(status).json({
-      error: {
-        message: redactSensitiveText(err.message),
-        type: status === 409 ? "conflict_error" : "provider_error",
-        code: err.code,
-      },
-    });
-    return;
+    return {
+      status,
+      type: status === 409 ? "conflict_error" : "provider_error",
+      code: err.code,
+      error: redactSensitiveText(err.message, extraSecrets),
+    };
+  }
+  if (isTimeoutOrAbortError(err)) {
+    return {
+      status: 504,
+      type: "server_error",
+      code: "UPSTREAM_TIMEOUT",
+      error: redactSensitiveText(
+        err instanceof Error ? err.message : "Upstream worker timed out",
+        extraSecrets,
+      ),
+    };
   }
   if (
     err &&
@@ -283,21 +615,24 @@ function sendOpenAiError(res: Response, err: unknown): void {
         ? (err as { code: string }).code
         : statusCode === 409
           ? "session_busy"
-          : "invalid_request_error";
-    const message = redactSensitiveText(err instanceof Error ? err.message : String(err));
-    res.status(statusCode).json({
-      error: {
-        message,
-        type:
-          statusCode === 409
-            ? "conflict_error"
-            : statusCode >= 400 && statusCode < 500
-              ? "invalid_request_error"
-              : "server_error",
-        code,
-      },
-    });
-    return;
+          : statusCode === 503
+            ? "GPU_OOM"
+            : "invalid_request_error";
+    const message = redactSensitiveText(
+      err instanceof Error ? err.message : String(err),
+      extraSecrets,
+    );
+    return {
+      status: statusCode,
+      type:
+        statusCode === 409
+          ? "conflict_error"
+          : statusCode >= 400 && statusCode < 500
+            ? "invalid_request_error"
+            : "server_error",
+      code,
+      error: message,
+    };
   }
   const errCode =
     err &&
@@ -306,27 +641,38 @@ function sendOpenAiError(res: Response, err: unknown): void {
     typeof (err as { code?: unknown }).code === "string"
       ? (err as { code: string }).code
       : undefined;
-  const message = redactSensitiveText(err instanceof Error ? err.message : String(err));
+  const message = redactSensitiveText(
+    err instanceof Error ? err.message : String(err),
+    extraSecrets,
+  );
   if (
     errCode === "SESSION_BUSY" ||
     errCode === "SERVICE_BUSY" ||
     errCode === "MODEL_SWITCH_CONFLICT" ||
     /busy.*(?:another|different)\s+model|in-flight.*model|cannot switch model while/i.test(message)
   ) {
-    res.status(409).json({
-      error: {
-        message,
-        type: "conflict_error",
-        code: errCode ?? "session_busy",
-      },
-    });
-    return;
+    return {
+      status: 409,
+      type: "conflict_error",
+      code: errCode ?? "session_busy",
+      error: message,
+    };
   }
-  res.status(500).json({
+  return {
+    status: 500,
+    type: "server_error",
+    code: "internal_error",
+    error: message,
+  };
+}
+
+function sendOpenAiError(res: Response, err: unknown, orchestrator: Orchestrator): void {
+  const details = formatOpenAiErrorDetails(err, orchestrator);
+  res.status(details.status).json({
     error: {
-      message,
-      type: "server_error",
-      code: "internal_error",
+      message: details.error,
+      type: details.type,
+      code: details.code,
     },
   });
 }
@@ -358,17 +704,22 @@ export async function generateImageViaOrchestrator(
   payload: ImageGenerationResponse;
   archivedFiles: Array<{ localPath: string; url: string }>;
 }> {
-  const { gpuPreferences, recipeId, ...restBody } = body;
+  const validatedModel = validateModelOption(body.model);
+  const resolvedGpuPreferences = validateGpuOptions(body.gpu, body.gpuPreferences);
+  const targetRecipeId = resolveAllowedRecipeId(orchestrator, body.recipeId, "image-flux", "image");
+
+  const { gpu: _gpu, gpuPreferences: _gpuPrefs, recipeId: _recipeId, ...restBody } = body;
   const clampedSteps = clampSteps(restBody.num_inference_steps ?? restBody.steps);
   const upstreamBody: Record<string, unknown> = {
     ...restBody,
+    ...(validatedModel !== undefined ? { model: validatedModel } : {}),
     ...(clampedSteps !== undefined
       ? { steps: clampedSteps, num_inference_steps: clampedSteps }
       : {}),
   };
-  const serviceParams = extractServiceModelParams(body.model);
-  const session = await orchestrator.ensureService(recipeId ?? "image-flux", {
-    gpuPreferences,
+  const serviceParams = extractServiceModelParams(validatedModel);
+  const session = await orchestrator.ensureService(targetRecipeId, {
+    gpuPreferences: resolvedGpuPreferences,
     ...(serviceParams ? { params: serviceParams } : {}),
   });
 
@@ -382,12 +733,16 @@ export async function generateImageViaOrchestrator(
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(upstreamBody),
+      signal: AbortSignal.timeout(IMAGE_REQUEST_TIMEOUT_MS),
     });
 
     if (!upstream.ok) {
       const errText = await upstream.text().catch(() => "");
-      throw new Error(
-        `Upstream image worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      throw createUpstreamError(
+        "image",
+        upstream,
+        errText,
+        orchestrator.secretsStore.getLoadedValues(),
       );
     }
 
@@ -407,6 +762,12 @@ export async function generateImageViaOrchestrator(
           item.local_path = localPath;
           item.url = publicUrl;
           archivedFiles.push({ localPath, url: publicUrl });
+        } else {
+          // Never trust unvalidated external URLs or arbitrary local paths from upstream workers.
+          item.local_path = undefined;
+          if (typeof item.url !== "string" || !item.url.startsWith("/outputs/")) {
+            item.url = undefined;
+          }
         }
       }
     }
@@ -427,10 +788,14 @@ export async function generateSpeechViaOrchestrator(
   localPath: string;
   url: string;
 }> {
-  const { gpuPreferences, recipeId, ...upstreamBody } = body;
-  const serviceParams = extractServiceModelParams(body.model);
-  const session = await orchestrator.ensureService(recipeId ?? "voice-tts", {
-    gpuPreferences,
+  const validatedModel = validateModelOption(body.model);
+  const resolvedGpuPreferences = validateGpuOptions(body.gpu, body.gpuPreferences);
+  const targetRecipeId = resolveAllowedRecipeId(orchestrator, body.recipeId, "voice-tts", "tts");
+
+  const { gpu: _gpu, gpuPreferences: _gpuPrefs, recipeId: _recipeId, ...upstreamBody } = body;
+  const serviceParams = extractServiceModelParams(validatedModel);
+  const session = await orchestrator.ensureService(targetRecipeId, {
+    gpuPreferences: resolvedGpuPreferences,
     ...(serviceParams ? { params: serviceParams } : {}),
   });
 
@@ -443,13 +808,20 @@ export async function generateSpeechViaOrchestrator(
     const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/audio/speech`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(upstreamBody),
+      body: JSON.stringify({
+        ...upstreamBody,
+        ...(validatedModel !== undefined ? { model: validatedModel } : {}),
+      }),
+      signal: AbortSignal.timeout(TTS_REQUEST_TIMEOUT_MS),
     });
 
     if (!upstream.ok) {
       const errText = await upstream.text().catch(() => "");
-      throw new Error(
-        `Upstream TTS worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      throw createUpstreamError(
+        "TTS",
+        upstream,
+        errText,
+        orchestrator.secretsStore.getLoadedValues(),
       );
     }
 
@@ -477,11 +849,34 @@ export async function chatCompletionViaOrchestrator(
   session: SessionRecord;
   payload: Record<string, unknown>;
 }> {
-  const { gpuPreferences, recipeId, ...upstreamBody } = body;
-  const serviceParams = extractServiceModelParams(body.model);
-  const session = await orchestrator.ensureService(recipeId ?? "llm-serve", {
-    gpuPreferences,
-    ...(serviceParams ? { params: serviceParams } : {}),
+  const validatedModel = validateModelOption(body.model);
+  const resolvedGpuPreferences = validateGpuOptions(body.gpu, body.gpuPreferences);
+  const targetRecipeId = resolveAllowedRecipeId(orchestrator, body.recipeId, "llm-serve", "llm");
+
+  const {
+    gpu: _gpu,
+    gpuPreferences: _gpuPrefs,
+    recipeId: _recipeId,
+    backend,
+    loraPath,
+    loraName,
+    ...upstreamBody
+  } = body;
+  const validatedBackend = backend !== undefined ? LlmBackendSchema.parse(backend) : undefined;
+  if (upstreamBody.reasoning_effort !== undefined) {
+    ReasoningEffortSchema.parse(upstreamBody.reasoning_effort);
+  }
+  const validatedLoraName = loraName ? SafeLoraNameSchema.parse(loraName) : undefined;
+  const effectiveLoraName = loraPath ? (validatedLoraName ?? "lora-adapter") : undefined;
+  const baseServiceParams = extractServiceModelParams(validatedModel);
+  const serviceParams: Record<string, unknown> = {
+    ...(baseServiceParams ?? {}),
+    ...(validatedBackend ? { backend: validatedBackend } : {}),
+    ...(loraPath ? { loraPath: loraPath.trim(), loraName: effectiveLoraName } : {}),
+  };
+  const session = await orchestrator.ensureService(targetRecipeId, {
+    gpuPreferences: resolvedGpuPreferences,
+    ...(Object.keys(serviceParams).length > 0 ? { params: serviceParams } : {}),
   });
 
   if (!session.endpoint) {
@@ -490,16 +885,25 @@ export async function chatCompletionViaOrchestrator(
 
   orchestrator.beginServiceRequest(session.name);
   try {
+    const upstreamModel = effectiveLoraName ?? validatedModel;
     const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ...upstreamBody, stream: false }),
+      body: JSON.stringify({
+        ...upstreamBody,
+        ...(upstreamModel !== undefined ? { model: upstreamModel } : {}),
+        stream: false,
+      }),
+      signal: AbortSignal.timeout(CHAT_REQUEST_TIMEOUT_MS),
     });
 
     if (!upstream.ok) {
       const errText = await upstream.text().catch(() => "");
-      throw new Error(
-        `Upstream LLM worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      throw createUpstreamError(
+        "LLM",
+        upstream,
+        errText,
+        orchestrator.secretsStore.getLoadedValues(),
       );
     }
 
@@ -520,6 +924,10 @@ export async function transcribeAudioViaOrchestrator(
   url: string;
   isPlainText: boolean;
 }> {
+  const validatedModel = validateModelOption(body.model);
+  const resolvedGpuPreferences = validateGpuOptions(body.gpu, body.gpuPreferences);
+  const targetRecipeId = resolveAllowedRecipeId(orchestrator, body.recipeId, "whisper-stt", "stt");
+
   let audioBase64 = body.audio_base64 ?? body.audioBase64;
   let filename = body.filename;
 
@@ -537,29 +945,27 @@ export async function transcribeAudioViaOrchestrator(
         filename = path.basename(safePath.resolvedPath);
       }
     } catch (err) {
-      const e = new Error(
+      throw createStatusError(
         `Unable to read audio file "${localSourcePath}": ${err instanceof Error ? err.message : String(err)}`,
-      ) as Error & { statusCode?: number; code?: string };
-      e.statusCode = 400;
-      e.code = "INVALID_AUDIO_FILE";
-      throw e;
+        400,
+        "INVALID_AUDIO_FILE",
+      );
     }
   }
 
   if (!audioBase64 || audioBase64.trim().length === 0) {
-    const e = new Error(
+    throw createStatusError(
       "Missing required audio input: provide multipart 'file', JSON 'audio_base64', or JSON 'filePath'.",
-    ) as Error & { statusCode?: number; code?: string };
-    e.statusCode = 400;
-    e.code = "MISSING_AUDIO";
-    throw e;
+      400,
+      "MISSING_AUDIO",
+    );
   }
 
   const resolvedFilename =
     filename && filename.trim().length > 0 ? sanitizeFilename(filename.trim()) : "audio.wav";
-  const serviceParams = extractServiceModelParams(body.model);
-  const session = await orchestrator.ensureService(body.recipeId ?? "whisper-stt", {
-    gpuPreferences: body.gpuPreferences,
+  const serviceParams = extractServiceModelParams(validatedModel);
+  const session = await orchestrator.ensureService(targetRecipeId, {
+    gpuPreferences: resolvedGpuPreferences,
     ...(serviceParams ? { params: serviceParams } : {}),
   });
 
@@ -570,7 +976,7 @@ export async function transcribeAudioViaOrchestrator(
   const upstreamPayload: Record<string, unknown> = {
     audio_base64: audioBase64,
     filename: resolvedFilename,
-    ...(body.model ? { model: body.model } : {}),
+    ...(validatedModel ? { model: validatedModel } : {}),
     ...(body.language ? { language: body.language } : {}),
     ...(body.prompt ? { prompt: body.prompt } : {}),
     ...(body.response_format ? { response_format: body.response_format } : {}),
@@ -582,12 +988,16 @@ export async function transcribeAudioViaOrchestrator(
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(upstreamPayload),
+      signal: AbortSignal.timeout(STT_REQUEST_TIMEOUT_MS),
     });
 
     if (!upstream.ok) {
       const errText = await upstream.text().catch(() => "");
-      throw new Error(
-        `Upstream STT worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      throw createUpstreamError(
+        "STT",
+        upstream,
+        errText,
+        orchestrator.secretsStore.getLoadedValues(),
       );
     }
 
@@ -617,7 +1027,7 @@ export async function transcribeAudioViaOrchestrator(
     const archiveRecord = {
       ...payload,
       filename: resolvedFilename,
-      ...(body.model ? { model: body.model } : {}),
+      ...(validatedModel ? { model: validatedModel } : {}),
       ...(body.language && !payload.language ? { language: body.language } : {}),
       sessionName: session.name,
       gpu: session.gpu,
@@ -645,18 +1055,16 @@ export async function runMusicGeneration(
   body: GenerateMusicParams,
 ): Promise<GenerateMusicResult> {
   if (typeof body.prompt !== "string" || body.prompt.trim().length === 0) {
-    const e = new Error("Missing required field: prompt") as Error & {
-      statusCode?: number;
-      code?: string;
-    };
-    e.statusCode = 400;
-    e.code = "MISSING_PROMPT";
-    throw e;
+    throw createStatusError("Missing required field: prompt", 400, "MISSING_PROMPT");
   }
 
-  const serviceParams = extractServiceModelParams(body.model);
-  const session = await orchestrator.ensureService(body.recipeId ?? "music-gen", {
-    gpuPreferences: resolveGpuPreferences(body.gpu, body.gpuPreferences),
+  const validatedModel = validateModelOption(body.model);
+  const resolvedGpuPreferences = validateGpuOptions(body.gpu, body.gpuPreferences);
+  const targetRecipeId = resolveAllowedRecipeId(orchestrator, body.recipeId, "music-gen", "music");
+
+  const serviceParams = extractServiceModelParams(validatedModel);
+  const session = await orchestrator.ensureService(targetRecipeId, {
+    gpuPreferences: resolvedGpuPreferences,
     ...(serviceParams ? { params: serviceParams } : {}),
   });
 
@@ -684,12 +1092,14 @@ export async function runMusicGeneration(
 
     if (!upstream.ok) {
       const errText = await upstream.text().catch(() => "");
-      throw new Error(
-        `Upstream music worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      throw createUpstreamError(
+        "music",
+        upstream,
+        errText,
+        orchestrator.secretsStore.getLoadedValues(),
       );
     }
 
-    const wavBuffer = Buffer.from(await upstream.arrayBuffer());
     const sampleRate = Math.round(
       parsePositiveNumberHeader(upstream.headers.get("x-sample-rate"), 32000),
     );
@@ -703,11 +1113,10 @@ export async function runMusicGeneration(
 
     const filename = `${ulid()}.wav`;
     const localPath = path.join(musicDir, filename);
-    await writeFile(localPath, wavBuffer);
+    await writeUpstreamBodyToFile(upstream, localPath);
     const url = `/outputs/music/${filename}`;
 
     return {
-      wavBuffer,
       localPath,
       url,
       filename,
@@ -725,18 +1134,16 @@ export async function runVideoGeneration(
   body: GenerateVideoParams,
 ): Promise<GenerateVideoResult> {
   if (typeof body.prompt !== "string" || body.prompt.trim().length === 0) {
-    const e = new Error("Missing required field: prompt") as Error & {
-      statusCode?: number;
-      code?: string;
-    };
-    e.statusCode = 400;
-    e.code = "MISSING_PROMPT";
-    throw e;
+    throw createStatusError("Missing required field: prompt", 400, "MISSING_PROMPT");
   }
 
-  const serviceParams = extractServiceModelParams(body.model);
-  const session = await orchestrator.ensureService(body.recipeId ?? "video-gen", {
-    gpuPreferences: resolveGpuPreferences(body.gpu, body.gpuPreferences),
+  const validatedModel = validateModelOption(body.model);
+  const resolvedGpuPreferences = validateGpuOptions(body.gpu, body.gpuPreferences);
+  const targetRecipeId = resolveAllowedRecipeId(orchestrator, body.recipeId, "video-gen", "video");
+
+  const serviceParams = extractServiceModelParams(validatedModel);
+  const session = await orchestrator.ensureService(targetRecipeId, {
+    gpuPreferences: resolvedGpuPreferences,
     ...(serviceParams ? { params: serviceParams } : {}),
   });
 
@@ -774,12 +1181,14 @@ export async function runVideoGeneration(
 
     if (!upstream.ok) {
       const errText = await upstream.text().catch(() => "");
-      throw new Error(
-        `Upstream video worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      throw createUpstreamError(
+        "video",
+        upstream,
+        errText,
+        orchestrator.secretsStore.getLoadedValues(),
       );
     }
 
-    const mp4Buffer = Buffer.from(await upstream.arrayBuffer());
     const frames = Math.round(
       parsePositiveNumberHeader(upstream.headers.get("x-frames"), numFrames ?? 0),
     );
@@ -798,11 +1207,10 @@ export async function runVideoGeneration(
 
     const filename = `${ulid()}.mp4`;
     const localPath = path.join(videosDir, filename);
-    await writeFile(localPath, mp4Buffer);
+    await writeUpstreamBodyToFile(upstream, localPath);
     const url = `/outputs/videos/${filename}`;
 
     return {
-      mp4Buffer,
       localPath,
       url,
       filename,
@@ -821,6 +1229,15 @@ export async function runVisionAnalysis(
   orchestrator: Orchestrator,
   body: VisionAnalysisParams,
 ): Promise<VisionAnalysisResult> {
+  const validatedModel = validateModelOption(body.model);
+  const resolvedGpuPreferences = validateGpuOptions(body.gpu, body.gpuPreferences);
+  const targetRecipeId = resolveAllowedRecipeId(
+    orchestrator,
+    body.recipeId,
+    "vision-vlm",
+    "vision",
+  );
+
   let imageBase64 = body.imageBase64 ?? body.image_base64;
   const rawPath = body.imagePath ?? body.image_path;
 
@@ -834,27 +1251,25 @@ export async function runVisionAnalysis(
       const bytes = await readFile(safePath.realPath);
       imageBase64 = bytes.toString("base64");
     } catch (err) {
-      const e = new Error(
+      throw createStatusError(
         `Unable to read image file "${rawPath}": ${err instanceof Error ? err.message : String(err)}`,
-      ) as Error & { statusCode?: number; code?: string };
-      e.statusCode = 400;
-      e.code = "INVALID_IMAGE_FILE";
-      throw e;
+        400,
+        "INVALID_IMAGE_FILE",
+      );
     }
   }
 
   if (!imageBase64 || imageBase64.trim().length === 0) {
-    const e = new Error(
+    throw createStatusError(
       "Missing required image input: provide 'imageBase64'/'image_base64' or 'imagePath'/'image_path'.",
-    ) as Error & { statusCode?: number; code?: string };
-    e.statusCode = 400;
-    e.code = "MISSING_IMAGE";
-    throw e;
+      400,
+      "MISSING_IMAGE",
+    );
   }
 
-  const serviceParams = extractServiceModelParams(body.model);
-  const session = await orchestrator.ensureService(body.recipeId ?? "vision-vlm", {
-    gpuPreferences: resolveGpuPreferences(body.gpu, body.gpuPreferences),
+  const serviceParams = extractServiceModelParams(validatedModel);
+  const session = await orchestrator.ensureService(targetRecipeId, {
+    gpuPreferences: resolvedGpuPreferences,
     ...(serviceParams ? { params: serviceParams } : {}),
   });
 
@@ -863,8 +1278,10 @@ export async function runVisionAnalysis(
   }
 
   const maxTokens = body.max_tokens ?? body.maxTokens;
+  const mimeType = body.mimeType ?? body.mime_type;
   const upstreamBody: Record<string, unknown> = {
     image_base64: imageBase64,
+    ...(mimeType ? { mime_type: mimeType } : {}),
     ...(body.prompt !== undefined ? { prompt: body.prompt } : {}),
     ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
     ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
@@ -881,8 +1298,11 @@ export async function runVisionAnalysis(
 
     if (!upstream.ok) {
       const errText = await upstream.text().catch(() => "");
-      throw new Error(
-        `Upstream vision worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      throw createUpstreamError(
+        "vision",
+        upstream,
+        errText,
+        orchestrator.secretsStore.getLoadedValues(),
       );
     }
 
@@ -899,7 +1319,7 @@ export async function runVisionAnalysis(
     const model =
       typeof raw.model === "string" && raw.model.length > 0
         ? raw.model
-        : (body.model ?? session.activeModel ?? "vision-vlm");
+        : (validatedModel ?? session.activeModel ?? "vision-vlm");
     const width = typeof raw.width === "number" && Number.isFinite(raw.width) ? raw.width : 0;
     const height = typeof raw.height === "number" && Number.isFinite(raw.height) ? raw.height : 0;
     const elapsedSec =
@@ -932,17 +1352,25 @@ export async function runEmbeddings(
     body.input.length > 0 &&
     body.input.every((item) => typeof item === "string");
   if (!validString && !validArray) {
-    const e = new Error(
+    throw createStatusError(
       "Missing required field: input (must be a non-empty string or array of strings).",
-    ) as Error & { statusCode?: number; code?: string };
-    e.statusCode = 400;
-    e.code = "INVALID_EMBEDDINGS_INPUT";
-    throw e;
+      400,
+      "INVALID_EMBEDDINGS_INPUT",
+    );
   }
 
-  const serviceParams = extractServiceModelParams(body.model);
-  const session = await orchestrator.ensureService(body.recipeId ?? "embed-serve", {
-    gpuPreferences: resolveGpuPreferences(body.gpu, body.gpuPreferences),
+  const validatedModel = validateModelOption(body.model);
+  const resolvedGpuPreferences = validateGpuOptions(body.gpu, body.gpuPreferences);
+  const targetRecipeId = resolveAllowedRecipeId(
+    orchestrator,
+    body.recipeId,
+    "embed-serve",
+    "embeddings",
+  );
+
+  const serviceParams = extractServiceModelParams(validatedModel);
+  const session = await orchestrator.ensureService(targetRecipeId, {
+    gpuPreferences: resolvedGpuPreferences,
     ...(serviceParams ? { params: serviceParams } : {}),
   });
 
@@ -950,10 +1378,13 @@ export async function runEmbeddings(
     throw new Error(`Service session "${session.name}" has no active tunnel endpoint.`);
   }
 
+  const validatedDimensions =
+    body.dimensions !== undefined ? EmbeddingDimensionsSchema.parse(body.dimensions) : undefined;
   const upstreamBody: Record<string, unknown> = {
     input: body.input,
-    ...(body.model ? { model: body.model } : {}),
+    ...(validatedModel ? { model: validatedModel } : {}),
     ...(body.encoding_format ? { encoding_format: body.encoding_format } : {}),
+    ...(validatedDimensions !== undefined ? { dimensions: validatedDimensions } : {}),
   };
 
   orchestrator.beginServiceRequest(session.name);
@@ -967,8 +1398,11 @@ export async function runEmbeddings(
 
     if (!upstream.ok) {
       const errText = await upstream.text().catch(() => "");
-      throw new Error(
-        `Upstream embeddings worker failed (${upstream.status}): ${errText || upstream.statusText}`,
+      throw createUpstreamError(
+        "embeddings",
+        upstream,
+        errText,
+        orchestrator.secretsStore.getLoadedValues(),
       );
     }
 
@@ -988,55 +1422,118 @@ export function createOpenAiProxyRouter(orchestrator: Orchestrator): Router {
   router.get("/models", (_req: Request, res: Response) => {
     const created = Math.floor(Date.now() / 1000);
     const recipes = orchestrator.listRecipes().filter((recipe) => recipe.kind === "service");
-    const data = recipes.map((recipe) => ({
-      id: recipe.id,
-      object: "model",
-      created,
-      owned_by: "colab-forge",
-      capability: recipe.capability,
-      description: recipe.description,
-    }));
+    const seen = new Set<string>();
+    const data: Array<{
+      id: string;
+      object: "model";
+      created: number;
+      owned_by: string;
+      capability: Capability;
+      description: string;
+      active?: boolean;
+      recipe?: string;
+    }> = [];
+
+    for (const recipe of recipes) {
+      if (seen.has(recipe.id)) continue;
+      seen.add(recipe.id);
+      data.push({
+        id: recipe.id,
+        object: "model",
+        created,
+        owned_by: "colab-forge",
+        capability: recipe.capability,
+        description: recipe.description,
+      });
+    }
+
+    const recipeById = new Map(recipes.map((r) => [r.id, r]));
+    for (const session of orchestrator.listSessions()) {
+      const activeModel = session.activeModel?.trim();
+      if (!activeModel || seen.has(activeModel)) continue;
+      seen.add(activeModel);
+      const recipe = recipeById.get(session.recipeId);
+      data.push({
+        id: activeModel,
+        object: "model",
+        created,
+        owned_by: "colab-forge",
+        capability: recipe?.capability ?? "custom",
+        description: `Loaded on warm ${session.recipeId} session (${session.gpu})`,
+        active: true,
+        recipe: session.recipeId,
+      });
+    }
+
+    for (const alias of STANDARD_OPENAI_MODEL_ALIASES) {
+      if (seen.has(alias.id)) continue;
+      seen.add(alias.id);
+      data.push({
+        id: alias.id,
+        object: "model",
+        created,
+        owned_by: "colab-forge",
+        capability: alias.capability,
+        description: alias.description,
+      });
+    }
+
     res.json({ object: "list", data });
   });
 
+  const formatKeepaliveErr = (err: unknown): FormattedKeepaliveError => {
+    const details = formatOpenAiErrorDetails(err, orchestrator);
+    return { status: details.status, code: details.code, error: details.error };
+  };
+
   router.post("/images/generations", async (req: Request, res: Response) => {
     try {
-      const body = (req.body ?? {}) as GenerateImageParams;
-      if (typeof body.prompt !== "string" || body.prompt.trim().length === 0) {
-        res.status(400).json({
-          error: {
-            message: "Missing required field: prompt",
-            type: "invalid_request_error",
-          },
-        });
-        return;
-      }
-      const { payload } = await generateImageViaOrchestrator(orchestrator, body);
+      const parsed = ImagesGenerationsBodySchema.parse(req.body ?? {});
+      resolveAllowedRecipeId(orchestrator, parsed.recipeId, "image-flux", "image");
+      const handled = await runWithKeepalive(
+        req,
+        res,
+        async () => {
+          const { payload } = await generateImageViaOrchestrator(orchestrator, parsed);
+          return payload;
+        },
+        formatKeepaliveErr,
+      );
+      if (handled) return;
+      const { payload } = await generateImageViaOrchestrator(orchestrator, parsed);
       res.status(200).json(payload);
     } catch (err) {
-      sendOpenAiError(res, err);
+      sendOpenAiError(res, err, orchestrator);
     }
   });
 
   router.post("/audio/speech", async (req: Request, res: Response) => {
     try {
-      const body = (req.body ?? {}) as GenerateSpeechParams;
-      if (typeof body.input !== "string" || body.input.trim().length === 0) {
-        res.status(400).json({
-          error: {
-            message: "Missing required field: input",
-            type: "invalid_request_error",
-          },
-        });
-        return;
-      }
-      const result = await generateSpeechViaOrchestrator(orchestrator, body);
+      const parsed = AudioSpeechBodySchema.parse(req.body ?? {});
+      resolveAllowedRecipeId(orchestrator, parsed.recipeId, "voice-tts", "tts");
+      const handled = await runWithKeepalive(
+        req,
+        res,
+        async () => {
+          const result = await generateSpeechViaOrchestrator(orchestrator, parsed);
+          return {
+            url: result.url,
+            localPath: result.localPath,
+            contentType: result.contentType,
+            sizeBytes: result.audioBuffer.length,
+            audioBase64: result.audioBuffer.toString("base64"),
+          };
+        },
+        formatKeepaliveErr,
+      );
+      if (handled) return;
+      const result = await generateSpeechViaOrchestrator(orchestrator, parsed);
       res.setHeader("Content-Type", result.contentType);
       res.setHeader("X-Colab-Forge-Local-Path", result.localPath);
       res.setHeader("X-Colab-Forge-Url", result.url);
       res.status(200).send(result.audioBuffer);
     } catch (err) {
-      sendOpenAiError(res, err);
+      sendOpenAiError(res, err, orchestrator);
     }
   });
 
@@ -1120,21 +1617,21 @@ export function createOpenAiProxyRouter(orchestrator: Orchestrator): Router {
             return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
           };
 
-          params = {
+          const rawMultipartParams = {
             audio_base64: audioBuf.toString("base64"),
             filename,
             model: getStringField("model"),
             language: getStringField("language"),
             prompt: getStringField("prompt"),
             response_format: getStringField("response_format"),
+            gpu: getStringField("gpu"),
           };
+          params = AudioTranscriptionsBodySchema.parse(rawMultipartParams);
         } else {
-          const body = (req.body ?? {}) as TranscribeAudioParams;
-          const hasAudio =
-            (typeof body.audio_base64 === "string" && body.audio_base64.trim().length > 0) ||
-            (typeof body.audioBase64 === "string" && body.audioBase64.trim().length > 0) ||
-            (typeof body.filePath === "string" && body.filePath.trim().length > 0) ||
-            (typeof body.audioPath === "string" && body.audioPath.trim().length > 0);
+          const parsed = AudioTranscriptionsBodySchema.parse(req.body ?? {});
+          const hasAudio = Boolean(
+            parsed.audio_base64 || parsed.audioBase64 || parsed.filePath || parsed.audioPath,
+          );
           if (!hasAudio) {
             res.status(400).json({
               error: {
@@ -1145,8 +1642,20 @@ export function createOpenAiProxyRouter(orchestrator: Orchestrator): Router {
             });
             return;
           }
-          params = body;
+          params = parsed;
         }
+
+        resolveAllowedRecipeId(orchestrator, params.recipeId, "whisper-stt", "stt");
+        const handled = await runWithKeepalive(
+          req,
+          res,
+          async () => {
+            const result = await transcribeAudioViaOrchestrator(orchestrator, params);
+            return result.payload;
+          },
+          formatKeepaliveErr,
+        );
+        if (handled) return;
 
         const result = await transcribeAudioViaOrchestrator(orchestrator, params);
         res.setHeader("X-Colab-Forge-Local-Path", result.localPath);
@@ -1160,126 +1669,225 @@ export function createOpenAiProxyRouter(orchestrator: Orchestrator): Router {
         }
         res.status(200).json(result.payload);
       } catch (err) {
-        sendOpenAiError(res, err);
+        sendOpenAiError(res, err, orchestrator);
       }
     },
   );
 
   router.post("/chat/completions", async (req: Request, res: Response) => {
+    let preBootKeepAlive: NodeJS.Timeout | null = null;
+    const clearPreBootKeepAlive = () => {
+      if (preBootKeepAlive) {
+        clearInterval(preBootKeepAlive);
+        preBootKeepAlive = null;
+      }
+    };
+
     try {
-      const body = (req.body ?? {}) as ChatCompletionParams;
-      if (!Array.isArray(body.messages) || body.messages.length === 0) {
-        res.status(400).json({
-          error: {
-            message: "Missing required field: messages",
-            type: "invalid_request_error",
-          },
-        });
-        return;
-      }
-
-      const { gpuPreferences, recipeId, ...upstreamBody } = body;
-      const serviceParams = extractServiceModelParams(body.model);
-      const session = await orchestrator.ensureService(recipeId ?? "llm-serve", {
-        gpuPreferences,
-        ...(serviceParams ? { params: serviceParams } : {}),
-      });
-
-      if (!session.endpoint) {
-        throw new Error(`Service session "${session.name}" has no active tunnel endpoint.`);
-      }
+      const parsed = ChatCompletionsBodySchema.parse(req.body ?? {});
+      const { gpu, gpuPreferences, recipeId, backend, loraPath, loraName, ...upstreamBody } =
+        parsed;
+      const targetRecipeId = resolveAllowedRecipeId(orchestrator, recipeId, "llm-serve", "llm");
+      const resolvedGpuPreferences = validateGpuOptions(gpu, gpuPreferences);
+      const effectiveLoraName = loraPath ? loraName?.trim() || "lora-adapter" : undefined;
+      const baseServiceParams = extractServiceModelParams(parsed.model);
+      const serviceParams: Record<string, unknown> = {
+        ...(baseServiceParams ?? {}),
+        ...(backend ? { backend } : {}),
+        ...(loraPath ? { loraPath, loraName: effectiveLoraName } : {}),
+      };
 
       const abort = new AbortController();
       const onResClose = () => {
+        clearPreBootKeepAlive();
         if (!res.writableEnded) {
           abort.abort();
         }
       };
       res.on("close", onResClose);
 
-      orchestrator.beginServiceRequest(session.name);
+      const wantsSse = upstreamBody.stream === true;
+      if (wantsSse) {
+        res.status(200);
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
+        res.flushHeaders?.();
+        if (!res.writableEnded && !res.destroyed) {
+          res.write(": keepalive\n\n");
+        }
+        preBootKeepAlive = setInterval(() => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(": keepalive\n\n");
+          }
+        }, KEEPALIVE_INTERVAL_MS);
+        preBootKeepAlive.unref();
+      }
+
       try {
-        const upstream = await fetch(`${session.endpoint.replace(/\/$/, "")}/v1/chat/completions`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(upstreamBody),
-          signal: abort.signal,
+        const session = await orchestrator.ensureService(targetRecipeId, {
+          gpuPreferences: resolvedGpuPreferences,
+          ...(Object.keys(serviceParams).length > 0 ? { params: serviceParams } : {}),
         });
 
-        const contentType = upstream.headers.get("content-type") ?? "application/json";
-        const isStream = upstreamBody.stream === true || contentType.includes("text/event-stream");
-
-        if (!upstream.ok) {
-          const errText = await upstream.text().catch(() => "");
-          res.status(upstream.status).json({
-            error: {
-              message: errText || `Upstream LLM error (${upstream.status})`,
-              type: "upstream_error",
-            },
-          });
-          return;
+        if (!session.endpoint) {
+          throw new Error(`Service session "${session.name}" has no active tunnel endpoint.`);
         }
 
-        if (isStream && upstream.body) {
-          res.status(200);
-          res.setHeader("Content-Type", "text/event-stream");
-          res.setHeader("Cache-Control", "no-cache");
-          res.setHeader("Connection", "keep-alive");
-          res.flushHeaders?.();
+        const upstreamSignal = AbortSignal.any([
+          abort.signal,
+          AbortSignal.timeout(CHAT_REQUEST_TIMEOUT_MS),
+        ]);
 
-          const reader = upstream.body.getReader();
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (res.writableEnded || res.destroyed) break;
-              res.write(Buffer.from(value));
+        const forwardedBody: Record<string, unknown> = {
+          ...upstreamBody,
+          ...(effectiveLoraName ? { model: effectiveLoraName } : {}),
+        };
+
+        orchestrator.beginServiceRequest(session.name);
+        try {
+          const upstream = await fetch(
+            `${session.endpoint.replace(/\/$/, "")}/v1/chat/completions`,
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(forwardedBody),
+              signal: upstreamSignal,
+            },
+          );
+
+          clearPreBootKeepAlive();
+
+          const contentType = upstream.headers.get("content-type") ?? "application/json";
+          const isStream = wantsSse || contentType.includes("text/event-stream");
+
+          if (!upstream.ok) {
+            const errText = await upstream.text().catch(() => "");
+            const safeErr = redactSensitiveText(
+              errText || `Upstream LLM error (${upstream.status})`,
+              orchestrator.secretsStore.getLoadedValues(),
+            );
+            const status =
+              upstream.status === 400 ||
+              upstream.status === 422 ||
+              upstream.status === 503 ||
+              upstream.status === 504 ||
+              (upstream.status >= 400 && upstream.status < 500)
+                ? upstream.status
+                : 502;
+            const code =
+              upstream.status === 503
+                ? "GPU_OOM"
+                : upstream.status === 504
+                  ? "UPSTREAM_TIMEOUT"
+                  : "UPSTREAM_ERROR";
+
+            if (res.headersSent) {
+              if (!res.writableEnded && !res.destroyed) {
+                res.write(
+                  `data: ${JSON.stringify({
+                    error: { message: safeErr, type: "api_error", code, status },
+                  })}\n\n`,
+                );
+                res.end();
+              }
+              return;
             }
-          } finally {
-            reader.releaseLock();
-            if (!res.writableEnded) {
+
+            res.status(status).json({
+              error: {
+                message: safeErr,
+                type: status >= 400 && status < 500 ? "invalid_request_error" : "upstream_error",
+                code,
+              },
+            });
+            return;
+          }
+
+          if (isStream && upstream.body) {
+            if (!res.headersSent) {
+              res.status(200);
+              res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+              res.setHeader("Cache-Control", "no-cache, no-transform");
+              res.setHeader("Connection", "keep-alive");
+              res.setHeader("X-Accel-Buffering", "no");
+              res.flushHeaders?.();
+            }
+
+            const reader = upstream.body.getReader();
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (res.writableEnded || res.destroyed) break;
+                const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+                if (!res.write(chunk)) {
+                  const drained = await waitForDrain(res);
+                  if (!drained) break;
+                }
+              }
+            } finally {
+              reader.releaseLock();
+              if (!res.writableEnded) {
+                res.end();
+              }
+            }
+            return;
+          }
+
+          const text = await upstream.text();
+          if (res.headersSent) {
+            if (!res.writableEnded && !res.destroyed) {
+              res.write(`data: ${text}\n\ndata: [DONE]\n\n`);
               res.end();
             }
+            return;
           }
-          return;
+          res.status(upstream.status).setHeader("Content-Type", contentType).send(text);
+        } finally {
+          orchestrator.endServiceRequest(session.name);
         }
-
-        const text = await upstream.text();
-        res.status(upstream.status).setHeader("Content-Type", contentType).send(text);
       } finally {
+        clearPreBootKeepAlive();
         res.off("close", onResClose);
-        orchestrator.endServiceRequest(session.name);
       }
     } catch (err) {
+      clearPreBootKeepAlive();
       if (res.headersSent) {
-        if (!res.writableEnded) res.end();
+        if (!res.writableEnded && !res.destroyed) {
+          const details = formatOpenAiErrorDetails(err, orchestrator);
+          res.write(
+            `data: ${JSON.stringify({
+              error: { message: details.error, type: "api_error", code: details.code },
+            })}\n\n`,
+          );
+          res.end();
+        }
         return;
       }
-      sendOpenAiError(res, err);
+      sendOpenAiError(res, err, orchestrator);
     }
   });
 
   router.post("/embeddings", async (req: Request, res: Response) => {
     try {
-      const body = (req.body ?? {}) as EmbeddingsParams;
-      const validString = typeof body.input === "string" && body.input.trim().length > 0;
-      const validArray =
-        Array.isArray(body.input) &&
-        body.input.length > 0 &&
-        body.input.every((item) => typeof item === "string");
-      if (!validString && !validArray) {
-        res.status(400).json({
-          error: {
-            message: "Missing required field: input (non-empty string or array of strings)",
-            type: "invalid_request_error",
-          },
-        });
-        return;
-      }
-      const { session: _session, ...payload } = await runEmbeddings(orchestrator, body);
+      const parsed = EmbeddingsBodySchema.parse(req.body ?? {});
+      resolveAllowedRecipeId(orchestrator, parsed.recipeId, "embed-serve", "embeddings");
+      const handled = await runWithKeepalive(
+        req,
+        res,
+        async () => {
+          const { session: _session, ...payload } = await runEmbeddings(orchestrator, parsed);
+          return payload;
+        },
+        formatKeepaliveErr,
+      );
+      if (handled) return;
+      const { session: _session, ...payload } = await runEmbeddings(orchestrator, parsed);
       res.status(200).json(payload);
     } catch (err) {
-      sendOpenAiError(res, err);
+      sendOpenAiError(res, err, orchestrator);
     }
   });
 

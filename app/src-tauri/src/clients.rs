@@ -6,11 +6,32 @@
 //!   - `codex`          -> `~/.codex/config.toml` (TOML)
 //!   - `claude-desktop` -> `claude_desktop_config.json` (JSON via mcp-remote)
 
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const SERVER_NAME: &str = "colab-forge";
+const MAX_CONFIG_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_CLI_OUTPUT_BYTES: u64 = 1024 * 1024;
+const CLI_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Debug)]
+struct CachedInspect {
+    id: &'static str,
+    mtime: SystemTime,
+    len: u64,
+    connected: bool,
+    error: Option<String>,
+}
+
+fn inspect_cache() -> &'static Mutex<HashMap<PathBuf, CachedInspect>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedInspect>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientSpec {
@@ -77,12 +98,37 @@ impl CliCommandResult {
     }
 }
 
-/// Resolve the default MCP config file path for a client under `home`.
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Resolve the default MCP config file path for a client under `home`,
+/// honoring `CLAUDE_CONFIG_DIR` and `CODEX_HOME` (matching `src/cli/connect.ts`).
 pub fn config_path_for(id: &str, home: &Path) -> Option<PathBuf> {
+    let claude_dir = non_empty_env("CLAUDE_CONFIG_DIR");
+    let codex_home = non_empty_env("CODEX_HOME");
+    config_path_for_with_env(id, home, claude_dir.as_deref(), codex_home.as_deref())
+}
+
+pub fn config_path_for_with_env(
+    id: &str,
+    home: &Path,
+    claude_config_dir: Option<&str>,
+    codex_home: Option<&str>,
+) -> Option<PathBuf> {
     match id {
-        "claude-code" => Some(home.join(".claude.json")),
+        "claude-code" => match claude_config_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir) => Some(PathBuf::from(dir).join(".claude.json")),
+            None => Some(home.join(".claude.json")),
+        },
         "cursor" => Some(home.join(".cursor").join("mcp.json")),
-        "codex" => Some(home.join(".codex").join("config.toml")),
+        "codex" => match codex_home.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir) => Some(PathBuf::from(dir).join("config.toml")),
+            None => Some(home.join(".codex").join("config.toml")),
+        },
         "claude-desktop" => {
             #[cfg(target_os = "macos")]
             {
@@ -114,11 +160,14 @@ pub fn config_path_for(id: &str, home: &Path) -> Option<PathBuf> {
 }
 
 fn client_installed(id: &str, home: &Path, config_path: &Path) -> bool {
-    if config_path.exists() {
+    if fs::symlink_metadata(config_path).is_ok() {
         return true;
     }
     match id {
-        "claude-code" => home.join(".claude").is_dir(),
+        "claude-code" => {
+            let custom_dir = config_path.parent().is_some_and(|p| p != home && p.is_dir());
+            custom_dir || home.join(".claude").is_dir()
+        }
         _ => config_path.parent().is_some_and(|p| p.is_dir()),
     }
 }
@@ -151,24 +200,130 @@ fn toml_has_server(raw: &str, server_name: &str) -> bool {
     })
 }
 
-/// Inspect a single client's config file on disk.
+fn read_regular_config_capped(path: &Path) -> Result<String, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|err| format!("Unreadable config: {err}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("Unreadable config metadata: {err}"))?;
+    if !meta.is_file() {
+        return Err("Config path is not a regular file.".to_string());
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "Config file exceeds {} MiB safety limit.",
+            MAX_CONFIG_BYTES / (1024 * 1024)
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("Unreadable config: {err}"))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "Config file exceeds {} MiB safety limit.",
+            MAX_CONFIG_BYTES / (1024 * 1024)
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| format!("Invalid UTF-8 in config: {err}"))
+}
+
+/// Inspect a single client's config file on disk, refusing symlinks and oversized files,
+/// and caching parsed results by `(path, mtime, len)`.
 pub fn inspect_client(spec: ClientSpec, home: &Path) -> ClientStatus {
     let config_path = config_path_for(spec.id, home).unwrap_or_else(|| home.join(".unknown"));
+    inspect_client_at(spec, home, config_path)
+}
+
+fn inspect_client_at(spec: ClientSpec, home: &Path, config_path: PathBuf) -> ClientStatus {
     let installed = client_installed(spec.id, home, &config_path);
 
-    let (connected, error) = match fs::read_to_string(&config_path) {
-        Ok(raw) => {
-            if spec.id == "codex" {
-                (toml_has_server(&raw, SERVER_NAME), None)
+    let (connected, error) = match fs::symlink_metadata(&config_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            inspect_cache().lock().unwrap().remove(&config_path);
+            (false, None)
+        }
+        Err(err) => {
+            inspect_cache().lock().unwrap().remove(&config_path);
+            (false, Some(format!("Unreadable config: {err}")))
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                inspect_cache().lock().unwrap().remove(&config_path);
+                (false, Some("Refusing to read symlink config file.".to_string()))
+            } else if !meta.is_file() {
+                inspect_cache().lock().unwrap().remove(&config_path);
+                (false, Some("Config path is not a regular file.".to_string()))
+            } else if meta.len() > MAX_CONFIG_BYTES {
+                inspect_cache().lock().unwrap().remove(&config_path);
+                (
+                    false,
+                    Some(format!(
+                        "Config file exceeds {} MiB safety limit.",
+                        MAX_CONFIG_BYTES / (1024 * 1024)
+                    )),
+                )
             } else {
-                match json_has_server(&raw, SERVER_NAME) {
-                    Ok(found) => (found, None),
-                    Err(err) => (false, Some(err)),
+                let mtime = meta.modified().ok();
+                let len = meta.len();
+                if let Some(mt) = mtime {
+                    let cache = inspect_cache().lock().unwrap();
+                    if let Some(hit) = cache.get(&config_path) {
+                        if hit.id == spec.id && hit.mtime == mt && hit.len == len {
+                            return ClientStatus {
+                                id: spec.id,
+                                label: spec.label,
+                                config_path,
+                                installed,
+                                connected: hit.connected,
+                                error: hit.error.clone(),
+                            };
+                        }
+                    }
                 }
+
+                let parsed = match read_regular_config_capped(&config_path) {
+                    Ok(raw) => {
+                        if spec.id == "codex" {
+                            (toml_has_server(&raw, SERVER_NAME), None)
+                        } else {
+                            match json_has_server(&raw, SERVER_NAME) {
+                                Ok(found) => (found, None),
+                                Err(err) => (false, Some(err)),
+                            }
+                        }
+                    }
+                    Err(err) => (false, Some(err)),
+                };
+
+                if let Some(mt) = mtime {
+                    let mut cache = inspect_cache().lock().unwrap();
+                    if cache.len() >= 64 && !cache.contains_key(&config_path) {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        config_path.clone(),
+                        CachedInspect {
+                            id: spec.id,
+                            mtime: mt,
+                            len,
+                            connected: parsed.0,
+                            error: parsed.1.clone(),
+                        },
+                    );
+                }
+
+                parsed
             }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, None),
-        Err(err) => (false, Some(format!("Unreadable config: {err}"))),
     };
 
     ClientStatus {
@@ -253,6 +408,15 @@ impl ClientBridge {
         args: &[String],
         path_override: Option<&str>,
     ) -> Result<CliCommandResult, String> {
+        self.run_cli_with_timeout(args, path_override, CLI_TIMEOUT)
+    }
+
+    fn run_cli_with_timeout(
+        &self,
+        args: &[String],
+        path_override: Option<&str>,
+        timeout: Duration,
+    ) -> Result<CliCommandResult, String> {
         let mut cmd = Command::new(&self.node);
         cmd.args(args)
             .current_dir(&self.daemon_dir)
@@ -262,21 +426,91 @@ impl ClientBridge {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        for key in ["USER", "LOGNAME", "TMPDIR", "LANG", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        for key in [
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "LANG",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+        ] {
             if let Ok(val) = std::env::var(key) {
                 cmd.env(key, val);
             }
         }
         cmd.env("PATH", path_override.unwrap_or("/usr/bin:/bin"));
 
-        let out = cmd
-            .output()
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("Could not execute bundled node CLI: {e}"))?;
-        Ok(CliCommandResult {
-            success: out.status.success(),
-            exit_code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        std::thread::scope(|scope| {
+            let out_handle = scope.spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(p) = stdout_pipe {
+                    let _ = p.take(MAX_CLI_OUTPUT_BYTES).read_to_end(&mut buf);
+                }
+                buf
+            });
+            let err_handle = scope.spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(p) = stderr_pipe {
+                    let _ = p.take(MAX_CLI_OUTPUT_BYTES).read_to_end(&mut buf);
+                }
+                buf
+            });
+
+            let deadline = Instant::now() + timeout;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Ok(st),
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            #[cfg(unix)]
+                            if let Ok(pid) = i32::try_from(child.id()) {
+                                if pid > 0 {
+                                    unsafe {
+                                        libc::kill(-pid, libc::SIGKILL);
+                                    }
+                                }
+                            }
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break Err(format!(
+                                "Bundled node CLI timed out after {}s.",
+                                timeout.as_secs().max(1)
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(format!("Failed waiting on bundled node CLI: {err}"));
+                    }
+                }
+            };
+
+            let stdout = out_handle.join().unwrap_or_default();
+            let stderr = err_handle.join().unwrap_or_default();
+
+            status.map(|st| CliCommandResult {
+                success: st.success(),
+                exit_code: st.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            })
         })
     }
 }
@@ -379,5 +613,119 @@ mod tests {
                 "--remove",
             ]
         );
+    }
+
+    #[test]
+    fn config_path_honors_claude_config_dir_and_codex_home() {
+        let home = Path::new("/Users/tester");
+        assert_eq!(
+            config_path_for_with_env("claude-code", home, None, None),
+            Some(PathBuf::from("/Users/tester/.claude.json"))
+        );
+        assert_eq!(
+            config_path_for_with_env("claude-code", home, Some("/custom/claude"), None),
+            Some(PathBuf::from("/custom/claude/.claude.json"))
+        );
+        assert_eq!(
+            config_path_for_with_env("codex", home, None, None),
+            Some(PathBuf::from("/Users/tester/.codex/config.toml"))
+        );
+        assert_eq!(
+            config_path_for_with_env("codex", home, None, Some("/custom/codex")),
+            Some(PathBuf::from("/custom/codex/config.toml"))
+        );
+        // Empty/whitespace env falls back cleanly to home defaults
+        assert_eq!(
+            config_path_for_with_env("claude-code", home, Some("   "), None),
+            Some(PathBuf::from("/Users/tester/.claude.json"))
+        );
+        assert_eq!(
+            config_path_for_with_env("codex", home, None, Some("")),
+            Some(PathBuf::from("/Users/tester/.codex/config.toml"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_refuses_symlinks_and_oversized_configs_and_caches_valid_reads() {
+        let home = temp_home("safety-cache");
+        let spec = find_client("cursor").unwrap();
+
+        // Symlink refusal
+        let secret_target = home.join("secret.json");
+        fs::write(&secret_target, r#"{"mcpServers":{"colab-forge":{"url":"http://127.0.0.1:7860/mcp"}}}"#).unwrap();
+        let cursor_dir = home.join(".cursor");
+        fs::create_dir_all(&cursor_dir).unwrap();
+        let link_cfg = cursor_dir.join("mcp.json");
+        std::os::unix::fs::symlink(&secret_target, &link_cfg).unwrap();
+
+        let status = inspect_client_at(spec, &home, link_cfg.clone());
+        assert!(!status.connected);
+        assert!(
+            status
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("symlink")),
+            "expected symlink error, got {:?}",
+            status.error
+        );
+
+        // Oversized config refusal (> 5 MiB)
+        fs::remove_file(&link_cfg).unwrap();
+        let big = vec![b' '; (MAX_CONFIG_BYTES as usize) + 64];
+        fs::write(&link_cfg, big).unwrap();
+        let big_status = inspect_client_at(spec, &home, link_cfg.clone());
+        assert!(!big_status.connected);
+        assert!(
+            big_status
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("5 MiB")),
+            "expected size limit error, got {:?}",
+            big_status.error
+        );
+
+        // Regular config: populates cache, then invalidates when file changes
+        fs::write(&link_cfg, r#"{"mcpServers":{}}"#).unwrap();
+        let first = inspect_client_at(spec, &home, link_cfg.clone());
+        assert!(!first.connected);
+        assert!(first.error.is_none());
+        assert!(inspect_cache().lock().unwrap().contains_key(&link_cfg));
+
+        let second = inspect_client_at(spec, &home, link_cfg.clone());
+        assert_eq!(first, second);
+
+        fs::write(
+            &link_cfg,
+            r#"{"mcpServers":{"colab-forge":{"url":"http://127.0.0.1:7860/mcp"}}}"#,
+        )
+        .unwrap();
+        let third = inspect_client_at(spec, &home, link_cfg.clone());
+        assert!(third.connected);
+        assert!(third.error.is_none());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cli_enforces_bounded_timeout() {
+        let home = temp_home("timeout");
+        let bridge = ClientBridge {
+            node: PathBuf::from("/bin/sleep"),
+            daemon_dir: home.clone(),
+            home: home.clone(),
+        };
+        let started = Instant::now();
+        let err = bridge
+            .run_cli_with_timeout(&["5".to_string()], None, Duration::from_millis(200))
+            .expect_err("hung CLI must time out");
+        assert!(err.contains("timed out"), "unexpected err: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&home);
     }
 }

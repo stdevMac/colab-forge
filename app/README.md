@@ -12,8 +12,8 @@ window, and wires up MCP clients in one click.
   - `Starting colab-forge…` while booting
   - `Idle · 999.8 CU (0.00/hr)` when idle
   - `Active · 1 GPU · 2.33 CU/hr · 8m left` while a Colab GPU or job is running
-- **Open Web Studio**: opens or focuses a native `1280x820` window (min
-  `900x600`, remembers window geometry) pointing at `http://127.0.0.1:<port>/`.
+- **Open Web Studio**: opens or focuses a native `1340x860` window (min
+  `960x640`, remembers window geometry) pointing at `http://127.0.0.1:<port>/`.
   Closing the window keeps the tray app and daemon running.
 - **Stop All GPUs**: instant kill switch calling `POST /api/sessions/stop-all`
   to terminate active Colab GPU sessions and tunnels immediately.
@@ -28,6 +28,7 @@ window, and wires up MCP clients in one click.
   - **Restart Daemon**: cleanly stops and restarts the local daemon
   - **Run Doctor**: runs `colab-forge doctor` and shows the readiness report
   - **Show Logs**: reveals `~/.config/colab-forge/logs/daemon.log`
+  - **Copy Recent Daemon Logs**: copies the last 120 redacted daemon log lines to the clipboard
 - **Quit colab-forge**: sends graceful `SIGTERM` to the daemon and waits so
   active Colab GPUs and SSH tunnels shut down cleanly before exit.
 

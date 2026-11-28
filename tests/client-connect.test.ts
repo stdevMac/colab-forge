@@ -1,11 +1,22 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_MCP_URL,
+  MCP_REMOTE_PACKAGE,
   applyClientConnect,
   defaultConfigPath,
+  inspectClientStatusAsync,
+  invalidateClientStatusCache,
   mergeJsonMcpConfig,
   mergeTomlMcpConfig,
   planClientConnect,
@@ -131,7 +142,13 @@ describe("colab-forge connect", () => {
         mcpServers: {
           "colab-forge": {
             command: "npx",
-            args: ["-y", "mcp-remote", "http://127.0.0.1:7860/mcp", "--transport", "http-only"],
+            args: [
+              "-y",
+              MCP_REMOTE_PACKAGE,
+              "http://127.0.0.1:7860/mcp",
+              "--transport",
+              "http-only",
+            ],
           },
         },
       });
@@ -312,6 +329,87 @@ describe("colab-forge connect", () => {
           configPath: join(tempDir, "mcp.json"),
         }),
       ).toThrow(/http:\/\/ or https:\/\//i);
+    });
+  });
+
+  describe("security & async inspection hardening", () => {
+    it("rejects symlink configs in planClientConnect and inspectClientStatusAsync", async () => {
+      const realTarget = join(tempDir, "real-secret.json");
+      const linkPath = join(tempDir, "symlink-config.json");
+      writeFileSync(realTarget, JSON.stringify({ mcpServers: {} }), "utf8");
+      symlinkSync(realTarget, linkPath);
+
+      expect(() =>
+        planClientConnect({
+          client: "claude-code",
+          configPath: linkPath,
+        }),
+      ).toThrow(/symlink/i);
+
+      const status = await inspectClientStatusAsync("claude-code", { configPath: linkPath });
+      expect(status.connected).toBe(false);
+      expect(status.parseError).toMatch(/symlink/i);
+    });
+
+    it("writes .bak backups with 0o600 permissions and inspects JSON/TOML configs asynchronously", async () => {
+      const jsonPath = join(tempDir, "claude.json");
+      writeFileSync(jsonPath, JSON.stringify({ theme: "dark" }), "utf8");
+
+      const beforeStatus = await inspectClientStatusAsync("claude-code", { configPath: jsonPath });
+      expect(beforeStatus.exists).toBe(true);
+      expect(beforeStatus.connected).toBe(false);
+
+      const applied = applyClientConnect({
+        client: "claude-code",
+        configPath: jsonPath,
+        url: "http://127.0.0.1:7860/mcp",
+      });
+      expect(applied.backupPath).toBe(`${jsonPath}.bak`);
+      if (process.platform !== "win32") {
+        expect(statSync(applied.backupPath!).mode & 0o777).toBe(0o600);
+      }
+
+      const afterStatus = await inspectClientStatusAsync("claude-code", { configPath: jsonPath });
+      expect(afterStatus.exists).toBe(true);
+      expect(afterStatus.connected).toBe(true);
+      expect(afterStatus.parseError).toBeUndefined();
+
+      const tomlPath = join(tempDir, "codex.toml");
+      writeFileSync(tomlPath, '[mcp_servers.colab-forge]\nurl = "http://127.0.0.1:7860/mcp"\n');
+      const tomlStatus = await inspectClientStatusAsync("codex", { configPath: tomlPath });
+      expect(tomlStatus.exists).toBe(true);
+      expect(tomlStatus.connected).toBe(true);
+    });
+
+    it("caches inspectClientStatusAsync by (path, mtimeMs, size) and invalidates on connect/disconnect", async () => {
+      const target = join(tempDir, "cached-claude.json");
+      writeFileSync(target, JSON.stringify({ theme: "dark" }), "utf8");
+
+      const first = await inspectClientStatusAsync("claude-code", { configPath: target });
+      expect(first.connected).toBe(false);
+
+      // Second read hits cache and returns identical status
+      const second = await inspectClientStatusAsync("claude-code", { configPath: target });
+      expect(second).toEqual(first);
+
+      // applyClientConnect invalidates cache immediately
+      applyClientConnect({
+        client: "claude-code",
+        configPath: target,
+        url: "http://127.0.0.1:7860/mcp",
+      });
+      const third = await inspectClientStatusAsync("claude-code", { configPath: target });
+      expect(third.connected).toBe(true);
+
+      // Explicit invalidation and removal
+      applyClientConnect({
+        client: "claude-code",
+        configPath: target,
+        remove: true,
+      });
+      invalidateClientStatusCache(target);
+      const fourth = await inspectClientStatusAsync("claude-code", { configPath: target });
+      expect(fourth.connected).toBe(false);
     });
   });
 });

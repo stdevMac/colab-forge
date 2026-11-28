@@ -4,6 +4,7 @@ import type { SessionRecord } from "../src/api";
 import {
   COLD_START_STAGES,
   ColdStartProgress,
+  isSessionWaking,
   resolveColdStartStageIndex,
 } from "../src/components/ColdStartProgress";
 import { TopBar } from "../src/components/TopBar";
@@ -35,7 +36,7 @@ function makeSession(overrides: Partial<SessionRecord> = {}): SessionRecord {
 }
 
 describe("ColdStartProgress", () => {
-  it("maps live session stages to the 5 visual stepper indices", () => {
+  it("maps live session stages (including real backend Orchestrator stages) to the 5 visual stepper indices", () => {
     expect(resolveColdStartStageIndex(undefined, 0)).toBe(0);
     expect(
       resolveColdStartStageIndex(makeSession({ status: "provisioning", stage: "provisioning" })),
@@ -44,9 +45,32 @@ describe("ColdStartProgress", () => {
       resolveColdStartStageIndex(makeSession({ status: "bootstrapping", stage: "bootstrapping" })),
     ).toBe(2);
     expect(
+      resolveColdStartStageIndex(
+        makeSession({ status: "bootstrapping", stage: "starting-worker" }),
+      ),
+    ).toBe(2);
+    expect(
+      resolveColdStartStageIndex(makeSession({ status: "bootstrapping", stage: "opening-tunnel" })),
+    ).toBe(3);
+    expect(
+      resolveColdStartStageIndex(makeSession({ status: "bootstrapping", stage: "waiting-health" })),
+    ).toBe(3);
+    expect(
+      resolveColdStartStageIndex(makeSession({ status: "ready", stage: "switching-model" })),
+    ).toBe(3);
+    expect(
       resolveColdStartStageIndex(makeSession({ status: "bootstrapping", stage: "tunneling" })),
     ).toBe(3);
     expect(resolveColdStartStageIndex(makeSession({ status: "ready", stage: "ready" }))).toBe(4);
+
+    // isSessionWaking recognizes real backend stages
+    expect(
+      isSessionWaking(makeSession({ status: "bootstrapping", stage: "starting-worker" })),
+    ).toBe(true);
+    expect(isSessionWaking(makeSession({ status: "ready", stage: "opening-tunnel" }))).toBe(true);
+    expect(isSessionWaking(makeSession({ status: "ready", stage: "waiting-health" }))).toBe(true);
+    expect(isSessionWaking(makeSession({ status: "ready", stage: "switching-model" }))).toBe(true);
+    expect(isSessionWaking(makeSession({ status: "ready", stage: "ready" }))).toBe(false);
   });
 
   it("renders all 5 stages and highlights the active live stage", async () => {

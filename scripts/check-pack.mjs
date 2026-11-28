@@ -4,7 +4,7 @@
 //   node scripts/check-pack.mjs        (or `pnpm check:pack`, after `pnpm build`)
 //
 // Fails when a bin or export target is missing from the tarball, when required
-// directories/files (dist/src, dist/recipes, web/dist, plugin, README.md) are
+// directories/files (dist/src, dist/recipes, web/dist, plugin, README.md, LICENSE) are
 // absent, or when the tarball carries something that must never ship: secrets,
 // .env files, private keys, plan files, tests, source maps, raw .ts sources,
 // or runtime artifact directories (runs/, outputs/).
@@ -39,7 +39,7 @@ export const ALLOWED_DIST = new Set(["src", "recipes"]);
 export const REPO_ONLY_CONDITIONS = new Set(["colab-forge-source"]);
 
 export const REQUIRED_PREFIXES = ["dist/src/", "dist/recipes/", "web/dist/", "plugin/"];
-export const REQUIRED_FILES = ["README.md"];
+export const REQUIRED_FILES = ["README.md", "LICENSE"];
 
 const FORBIDDEN = [
   { test: (base) => /^\.env(\..*)?$/.test(base) && base !== ".env.example", why: "an .env file" },

@@ -1,6 +1,7 @@
 import { parseArgs } from "node:util";
 import { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT } from "../core/types.js";
 import { ColabCliProvider } from "../providers/colab-cli.js";
+import { getDaemonAuthHeaders } from "./auth.js";
 
 const STOP_HELP = `Usage:
   colab-forge stop <session-name-or-recipe> [--port ${DEFAULT_DAEMON_PORT}]
@@ -45,13 +46,21 @@ export async function runStopCommand(argv: string[]): Promise<number> {
     port = parsed;
   }
   const baseUrl = `http://${DEFAULT_DAEMON_HOST}:${port}`;
+  const authHeaders = getDaemonAuthHeaders();
 
   if (values.all) {
     try {
       const res = await fetch(`${baseUrl}/api/sessions/stop-all`, {
         method: "POST",
+        headers: authHeaders,
         signal: AbortSignal.timeout(15_000),
       });
+      if (res.status === 401) {
+        console.error(
+          `Authentication failed (401 Unauthorized) talking to colab-forge daemon at ${baseUrl}. Set COLAB_FORGE_AUTH_TOKEN to match the daemon token.`,
+        );
+        return 1;
+      }
       if (res.ok) {
         const data = (await res.json()) as { stopped: string[] };
         console.log(
@@ -71,12 +80,35 @@ export async function runStopCommand(argv: string[]): Promise<number> {
       console.log("No active Colab sessions found.");
       return 0;
     }
+
     const stopped: string[] = [];
+    const failures: Array<{ target: string; error: string }> = [];
     for (const s of sessions) {
-      await provider.stop(s.name);
-      stopped.push(s.name);
+      const label = s.orphaned ? (s.endpoint ?? s.name) : s.name;
+      try {
+        if (s.orphaned && provider.stopOrphan) {
+          await provider.stopOrphan(s.endpoint ?? s.name);
+        } else {
+          await provider.stop(s.name);
+        }
+        stopped.push(label);
+      } catch (err: unknown) {
+        failures.push({
+          target: label,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
-    console.log(`Stopped sessions directly: ${stopped.join(", ")}`);
+
+    if (stopped.length > 0) {
+      console.log(`Stopped sessions directly: ${stopped.join(", ")}`);
+    }
+    if (failures.length > 0) {
+      for (const f of failures) {
+        console.error(`Failed to stop "${f.target}": ${f.error}`);
+      }
+      return 1;
+    }
     return 0;
   }
 
@@ -84,8 +116,15 @@ export async function runStopCommand(argv: string[]): Promise<number> {
   try {
     const res = await fetch(`${baseUrl}/api/sessions/${encodeURIComponent(name)}/stop`, {
       method: "POST",
+      headers: authHeaders,
       signal: AbortSignal.timeout(15_000),
     });
+    if (res.status === 401) {
+      console.error(
+        `Authentication failed (401 Unauthorized) talking to colab-forge daemon at ${baseUrl}. Set COLAB_FORGE_AUTH_TOKEN to match the daemon token.`,
+      );
+      return 1;
+    }
     if (res.ok) {
       const data = (await res.json()) as { stopped: boolean; name: string };
       console.log(

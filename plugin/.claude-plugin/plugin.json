@@ -1,8 +1,24 @@
 {
   "name": "colab-forge",
   "version": "0.1.0",
-  "description": "Connects AI coding agents to a local colab-forge GPU orchestration daemon for cost-guarded model training, image generation, TTS, and LLM serving on Google Colab.",
+  "description": "Connects AI coding agents to a local colab-forge GPU orchestration daemon (10 recipes, 17 MCP tools) for cost-guarded LoRA/Python model training, FLUX image generation, Kokoro TTS, Whisper STT, vLLM/abliterated LLM serving, MusicGen audio, video diffusion, Qwen2.5-VL vision, and dense embeddings on Google Colab.",
   "author": { "name": "colab-forge contributors" },
   "license": "Apache-2.0",
-  "keywords": ["mcp", "colab", "gpu", "training", "lora", "local", "genai"]
+  "keywords": [
+    "mcp",
+    "colab",
+    "gpu",
+    "training",
+    "lora",
+    "local",
+    "genai",
+    "flux",
+    "whisper",
+    "tts",
+    "vllm",
+    "music",
+    "video",
+    "vision",
+    "embeddings"
+  ]
 }

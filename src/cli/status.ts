@@ -5,7 +5,9 @@ import {
   type DaemonStatus,
   type SessionRecord,
 } from "../core/types.js";
+import { sanitizeUsageError } from "../http/api.js";
 import { ColabCliProvider } from "../providers/colab-cli.js";
+import { getDaemonAuthHeaders } from "./auth.js";
 
 const STATUS_HELP = `Usage: colab-forge status [--port ${DEFAULT_DAEMON_PORT}] [--json]
 
@@ -28,6 +30,7 @@ function formatCountdown(session: SessionRecord): string {
 async function fetchDaemonStatus(port: number): Promise<DaemonStatus | null> {
   try {
     const res = await fetch(`http://${DEFAULT_DAEMON_HOST}:${port}/api/status`, {
+      headers: getDaemonAuthHeaders(),
       signal: AbortSignal.timeout(3000),
     });
     if (!res.ok) return null;
@@ -67,8 +70,19 @@ export async function runStatusCommand(argv: string[]): Promise<number> {
   const daemonStatus = await fetchDaemonStatus(port);
 
   if (daemonStatus) {
+    const cleanUsageError = sanitizeUsageError(daemonStatus.usageError);
     if (values.json) {
-      console.log(JSON.stringify({ source: "daemon", ...daemonStatus }, null, 2));
+      console.log(
+        JSON.stringify(
+          {
+            source: "daemon",
+            ...daemonStatus,
+            ...(cleanUsageError ? { usageError: cleanUsageError } : {}),
+          },
+          null,
+          2,
+        ),
+      );
       return 0;
     }
 
@@ -78,8 +92,8 @@ export async function runStatusCommand(argv: string[]): Promise<number> {
     console.log(
       `Compute Units: ${daemonStatus.usage.balanceCu.toFixed(2)} CU remaining | ${daemonStatus.usage.burnRateCuHr.toFixed(2)} CU/hr | ${daemonStatus.usage.activeAssignments} active Colab assignment(s)`,
     );
-    if (daemonStatus.usageError) {
-      console.log(`Usage Warning: ${daemonStatus.usageError}`);
+    if (cleanUsageError) {
+      console.log(`Usage Warning: ${cleanUsageError}`);
     }
     console.log(
       `Cost Policy:   floor=${daemonStatus.policy.balanceFloorCu} CU | maxSession=${daemonStatus.policy.maxSessionCu} CU | defaultIdle=${daemonStatus.policy.defaultServiceIdleSec}s\n`,
@@ -122,16 +136,30 @@ export async function runStatusCommand(argv: string[]): Promise<number> {
 
   // Fallback directly to ColabCliProvider
   const provider = new ColabCliProvider();
+  let usageError: string | undefined;
   const [usage, sessions] = await Promise.all([
-    provider.getUsage().catch(() => null),
+    provider.getUsage().catch((err: unknown) => {
+      usageError = sanitizeUsageError(err instanceof Error ? err.message : String(err));
+      return null;
+    }),
     provider.listSessions().catch(() => []),
   ]);
 
   if (values.json) {
     console.log(
-      JSON.stringify({ source: "direct", daemonRunning: false, usage, sessions }, null, 2),
+      JSON.stringify(
+        {
+          source: "direct",
+          daemonRunning: false,
+          usage,
+          ...(usageError ? { usageError } : {}),
+          sessions,
+        },
+        null,
+        2,
+      ),
     );
-    return 0;
+    return usage ? 0 : 1;
   }
 
   console.log(`colab-forge daemon: not running on http://${DEFAULT_DAEMON_HOST}:${port}`);
@@ -140,7 +168,9 @@ export async function runStatusCommand(argv: string[]): Promise<number> {
       `Compute Units:      ${usage.balanceCu.toFixed(2)} CU remaining | ${usage.burnRateCuHr.toFixed(2)} CU/hr | ${usage.activeAssignments} active assignment(s)`,
     );
   } else {
-    console.log("Compute Units:      unavailable (run `colab-forge doctor` to check setup)");
+    console.log(
+      `Compute Units:      unavailable (${usageError ?? "run `colab-forge doctor` to check setup"})`,
+    );
   }
 
   if (sessions.length === 0) {
@@ -151,5 +181,5 @@ export async function runStatusCommand(argv: string[]): Promise<number> {
       console.log(`  - ${s.name}  gpu=${s.gpu ?? "unknown"}  status=${s.status}`);
     }
   }
-  return 0;
+  return usage ? 0 : 1;
 }

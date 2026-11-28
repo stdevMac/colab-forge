@@ -11,13 +11,25 @@ export const COLD_START_STAGES = [
 
 export type ColdStartStageLabel = (typeof COLD_START_STAGES)[number];
 
+const WAKING_STAGES = new Set([
+  "provisioning",
+  "bootstrapping",
+  "starting-worker",
+  "opening-tunnel",
+  "waiting-health",
+  "switching-model",
+  "tunneling",
+  "loading",
+  "healthcheck",
+]);
+
 export function isSessionWaking(session: SessionRecord | undefined): boolean {
   if (!session) return false;
   if (session.status === "provisioning" || session.status === "bootstrapping") {
     return true;
   }
   const stage = session.stage?.toLowerCase();
-  return stage === "provisioning" || stage === "bootstrapping" || stage === "tunneling";
+  return Boolean(stage && WAKING_STAGES.has(stage));
 }
 
 export function resolveColdStartStageIndex(
@@ -29,13 +41,24 @@ export function resolveColdStartStageIndex(
   }
 
   const stage = session.stage?.toLowerCase();
-  if (stage === "ready" || session.status === "ready") {
+  if (stage === "ready" || (session.status === "ready" && stage !== "switching-model")) {
     return 4;
   }
-  if (stage === "tunneling" || stage === "loading" || stage === "healthcheck") {
+  if (
+    stage === "waiting-health" ||
+    stage === "opening-tunnel" ||
+    stage === "switching-model" ||
+    stage === "tunneling" ||
+    stage === "loading" ||
+    stage === "healthcheck"
+  ) {
     return 3;
   }
-  if (stage === "bootstrapping" || session.status === "bootstrapping") {
+  if (
+    stage === "starting-worker" ||
+    stage === "bootstrapping" ||
+    session.status === "bootstrapping"
+  ) {
     return 2;
   }
   if (stage === "provisioning" || session.status === "provisioning") {
@@ -89,6 +112,7 @@ export function ColdStartProgress({
 
   const activeIndex = resolveColdStartStageIndex(session, simulatedStage);
   const isAllReady = activeIndex >= COLD_START_STAGES.length - 1;
+  const isHotSwapping = session?.stage?.toLowerCase() === "switching-model";
 
   return (
     <output
@@ -100,7 +124,9 @@ export function ColdStartProgress({
         <strong>
           {isAllReady
             ? `${recipeId} tunnel ready`
-            : `Waking ${recipeId}${session?.gpu ? ` on ${session.gpu}` : ""}...`}
+            : isHotSwapping
+              ? `Switching model on ${recipeId}${session?.gpu ? ` (${session.gpu})` : ""}…`
+              : `Waking ${recipeId}${session?.gpu ? ` on ${session.gpu}` : ""}…`}
         </strong>
         <span className="card-sub">
           {isAllReady
@@ -109,7 +135,8 @@ export function ColdStartProgress({
         </span>
       </div>
 
-      <div className="coldstart-steps">
+      {/* Non-wrapping 5-segment progress stepper */}
+      <ol className="coldstart-stepper" aria-label="Boot stages">
         {COLD_START_STAGES.map((label, idx) => {
           const state = isAllReady
             ? "done"
@@ -119,24 +146,21 @@ export function ColdStartProgress({
                 ? "active"
                 : "pending";
           return (
-            <span key={label} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-              <span
-                className={`coldstart-step ${state}`}
-                data-stage-index={idx}
-                data-stage-state={state}
-              >
+            <li
+              key={label}
+              className={`coldstart-segment ${state}`}
+              data-stage-index={idx}
+              data-stage-state={state}
+            >
+              <span className="coldstart-track-bar" aria-hidden="true" />
+              <span className="coldstart-segment-label">
                 <span className="coldstart-dot" aria-hidden="true" />
                 <span>{label}</span>
               </span>
-              {idx < COLD_START_STAGES.length - 1 && (
-                <span className="coldstart-arrow" aria-hidden="true">
-                  →
-                </span>
-              )}
-            </span>
+            </li>
           );
         })}
-      </div>
+      </ol>
     </output>
   );
 }

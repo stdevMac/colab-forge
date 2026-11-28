@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +21,9 @@ export interface ServiceDefinition {
   filePath: string;
   content: string;
   logsDir: string;
+  workingDir: string;
+  outputsDir: string;
+  runsDir: string;
   startCommands: Array<[string, string[]]>;
   stopCommands: Array<[string, string[]]>;
   queryCommand: [string, string[]];
@@ -35,13 +38,38 @@ function escapeXml(text: string): string {
     .replace(/'/g, "&apos;");
 }
 
+/**
+ * Escapes a value for use inside a quoted systemd unit directive or Environment="KEY=VALUE".
+ * Strips/rejects CR/LF/NUL to prevent unit-directive injection, and escapes `\`, `"`, and `%`.
+ */
+export function escapeSystemdValue(text: string): string {
+  return text
+    .replace(/[\0\r\n]+/g, " ")
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/%/g, "%%");
+}
+
+function resolveServiceDataDir(home: string, platform: NodeJS.Platform): string {
+  if (platform === "darwin") {
+    return join(home, "Library", "Application Support", "colab-forge");
+  }
+  return join(home, ".local", "share", "colab-forge");
+}
+
 export function buildLaunchAgentPlist(opts: {
   nodePath: string;
   cliPath: string;
   port: number;
   logsDir: string;
+  workingDir?: string;
+  outputsDir?: string;
+  runsDir?: string;
   pathEnv?: string;
 }): string {
+  const workingDir = opts.workingDir ?? dirname(opts.logsDir);
+  const outputsDir = opts.outputsDir ?? join(workingDir, "outputs");
+  const runsDir = opts.runsDir ?? join(workingDir, "runs");
   const pathEntry = opts.pathEnv
     ? `    <key>PATH</key><string>${escapeXml(opts.pathEnv)}</string>\n`
     : "";
@@ -51,6 +79,8 @@ export function buildLaunchAgentPlist(opts: {
 <dict>
   <key>Label</key>
   <string>${LAUNCH_AGENT_LABEL}</string>
+  <key>WorkingDirectory</key>
+  <string>${escapeXml(workingDir)}</string>
   <key>ProgramArguments</key>
   <array>
     <string>${escapeXml(opts.nodePath)}</string>
@@ -62,6 +92,8 @@ export function buildLaunchAgentPlist(opts: {
   <key>EnvironmentVariables</key>
   <dict>
 ${pathEntry}    <key>COLAB_FORGE_PORT</key><string>${opts.port}</string>
+    <key>COLAB_FORGE_OUTPUTS_DIR</key><string>${escapeXml(outputsDir)}</string>
+    <key>COLAB_FORGE_RUNS_DIR</key><string>${escapeXml(runsDir)}</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -83,17 +115,26 @@ export function buildSystemdUserUnit(opts: {
   nodePath: string;
   cliPath: string;
   port: number;
+  workingDir?: string;
+  outputsDir?: string;
+  runsDir?: string;
   pathEnv?: string;
 }): string {
-  const pathLine = opts.pathEnv ? `Environment="PATH=${opts.pathEnv.replace(/"/g, '\\"')}"\n` : "";
+  const workingDir = opts.workingDir ?? resolveServiceDataDir(homedir(), "linux");
+  const outputsDir = opts.outputsDir ?? join(workingDir, "outputs");
+  const runsDir = opts.runsDir ?? join(workingDir, "runs");
+  const pathLine = opts.pathEnv ? `Environment="PATH=${escapeSystemdValue(opts.pathEnv)}"\n` : "";
   return `[Unit]
 Description=colab-forge daemon (local GPU orchestration & MCP server)
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart="${opts.nodePath}" "${opts.cliPath}" start --port ${opts.port}
+WorkingDirectory="${escapeSystemdValue(workingDir)}"
+ExecStart="${escapeSystemdValue(opts.nodePath)}" "${escapeSystemdValue(opts.cliPath)}" start --port ${opts.port}
 ${pathLine}Environment="COLAB_FORGE_PORT=${opts.port}"
+Environment="COLAB_FORGE_OUTPUTS_DIR=${escapeSystemdValue(outputsDir)}"
+Environment="COLAB_FORGE_RUNS_DIR=${escapeSystemdValue(runsDir)}"
 Restart=on-failure
 RestartSec=5
 
@@ -111,6 +152,19 @@ function resolveCliEntry(): string {
   return resolve(dirname(here), "..", "..", "dist", "src", "cli.js");
 }
 
+function assertNotSymlinkPath(filePath: string): void {
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to write service file through symlink: ${filePath}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+}
+
 export function buildServiceDefinition(opts: {
   port: number;
   home?: string;
@@ -125,6 +179,9 @@ export function buildServiceDefinition(opts: {
   const nodePath = opts.nodePath ?? process.execPath;
   const cliPath = opts.cliPath ?? resolveCliEntry();
   const logsDir = join(home, ".config", "colab-forge", "logs");
+  const workingDir = resolveServiceDataDir(home, platform);
+  const outputsDir = join(workingDir, "outputs");
+  const runsDir = join(workingDir, "runs");
   const pathEnv = opts.pathEnv ?? process.env.PATH;
 
   if (platform === "darwin") {
@@ -134,7 +191,19 @@ export function buildServiceDefinition(opts: {
       platform,
       filePath,
       logsDir,
-      content: buildLaunchAgentPlist({ nodePath, cliPath, port: opts.port, logsDir, pathEnv }),
+      workingDir,
+      outputsDir,
+      runsDir,
+      content: buildLaunchAgentPlist({
+        nodePath,
+        cliPath,
+        port: opts.port,
+        logsDir,
+        workingDir,
+        outputsDir,
+        runsDir,
+        pathEnv,
+      }),
       stopCommands: [["launchctl", ["bootout", `${domain}/${LAUNCH_AGENT_LABEL}`]]],
       startCommands: [["launchctl", ["bootstrap", domain, filePath]]],
       queryCommand: ["launchctl", ["print", `${domain}/${LAUNCH_AGENT_LABEL}`]],
@@ -147,7 +216,18 @@ export function buildServiceDefinition(opts: {
       platform,
       filePath,
       logsDir,
-      content: buildSystemdUserUnit({ nodePath, cliPath, port: opts.port, pathEnv }),
+      workingDir,
+      outputsDir,
+      runsDir,
+      content: buildSystemdUserUnit({
+        nodePath,
+        cliPath,
+        port: opts.port,
+        workingDir,
+        outputsDir,
+        runsDir,
+        pathEnv,
+      }),
       stopCommands: [["systemctl", ["--user", "disable", "--now", SYSTEMD_UNIT_NAME]]],
       startCommands: [
         ["systemctl", ["--user", "daemon-reload"]],
@@ -241,11 +321,16 @@ export async function runServiceCommand(argv: string[]): Promise<number> {
 
   if (action === "install") {
     mkdirSync(def.logsDir, { recursive: true });
+    mkdirSync(def.workingDir, { recursive: true });
+    mkdirSync(def.outputsDir, { recursive: true });
+    mkdirSync(def.runsDir, { recursive: true });
     mkdirSync(dirname(def.filePath), { recursive: true });
+    assertNotSymlinkPath(dirname(def.filePath));
+    assertNotSymlinkPath(def.filePath);
     for (const [cmd, args] of def.stopCommands) {
       execSilent(cmd, args);
     }
-    writeFileSync(def.filePath, def.content, "utf8");
+    writeFileSync(def.filePath, def.content, { encoding: "utf8", mode: 0o644 });
     for (const [cmd, args] of def.startCommands) {
       const res = execSilent(cmd, args);
       if (!res.ok) {
@@ -254,6 +339,7 @@ export async function runServiceCommand(argv: string[]): Promise<number> {
       }
     }
     console.log(`Installed and started colab-forge service: ${def.filePath}`);
+    console.log(`Working directory: ${def.workingDir}`);
     console.log(`Logs directory: ${def.logsDir}`);
     return 0;
   }

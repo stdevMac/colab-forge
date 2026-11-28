@@ -3,9 +3,20 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getDaemonAuthHeaders } from "../src/cli/auth.js";
 import { runDashboardCommand } from "../src/cli/dashboard.js";
+import { runDoctorCommand } from "../src/cli/doctor.js";
 import { runGenerateCommand } from "../src/cli/generate.js";
 import { runJobsCommand } from "../src/cli/jobs.js";
+import {
+  buildLaunchAgentPlist,
+  buildServiceDefinition,
+  buildSystemdUserUnit,
+  escapeSystemdValue,
+} from "../src/cli/service.js";
+import { runStopCommand } from "../src/cli/stop.js";
+import { runTrainCommand } from "../src/cli/train.js";
+import { runUpCommand } from "../src/cli/up.js";
 import { StateStore } from "../src/core/state-store.js";
 import type { JobRecord } from "../src/core/types.js";
 
@@ -504,5 +515,364 @@ describe("CLI commands (generate, jobs, dashboard) & check-pack", () => {
     expect(missingProblems.some((p) => p.includes("web/dist/"))).toBe(true);
     expect(missingProblems.some((p) => p.includes("plugin/"))).toBe(true);
     expect(missingProblems.some((p) => p.includes("README.md"))).toBe(true);
+    expect(missingProblems.some((p) => p.includes("LICENSE"))).toBe(true);
+  });
+
+  it("supports new generate flags (model, gpu, steps, seed, temperature, max-tokens, response-format, stream)", async () => {
+    const imgRun = await captureConsole(() =>
+      runGenerateCommand([
+        "image",
+        "orbital station",
+        "--model",
+        "stabilityai/sdxl-turbo",
+        "--steps",
+        "8",
+        "--seed",
+        "42",
+        "--gpu",
+        "T4",
+        "--response-format",
+        "b64_json",
+        "--base-url",
+        baseUrl,
+        "--json",
+      ]),
+    );
+    expect(imgRun.result).toBe(0);
+    expect(requests[0]?.body).toEqual({
+      prompt: "orbital station",
+      model: "stabilityai/sdxl-turbo",
+      steps: 8,
+      seed: 42,
+      response_format: "b64_json",
+      gpu: "T4",
+    });
+
+    const chatRun = await captureConsole(() =>
+      runGenerateCommand([
+        "chat",
+        "Say hello",
+        "--temperature",
+        "0.3",
+        "--max-tokens",
+        "128",
+        "--gpu",
+        "L4",
+        "--base-url",
+        baseUrl,
+      ]),
+    );
+    expect(chatRun.result).toBe(0);
+    expect(requests[1]?.body).toMatchObject({
+      temperature: 0.3,
+      max_tokens: 128,
+      gpu: "L4",
+      stream: false,
+    });
+  });
+
+  it("supports `up` with --model, repeatable --param, and --json, and strict `doctor` flag parsing", async () => {
+    const upServer = http.createServer(async (req, res) => {
+      const urlPath = (req.url ?? "/").split("?")[0];
+      if (req.method === "POST" && urlPath === "/api/sessions/llm-serve/start") {
+        const body = await readBodyJson(req);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            session: {
+              name: "cf-llm-serve-test",
+              recipeId: "llm-serve",
+              kind: "service",
+              gpu: "L4",
+              status: "ready",
+              localPort: 9001,
+              remotePort: 8090,
+              startedAt: new Date().toISOString(),
+              lastActivityAt: new Date().toISOString(),
+              idleTimeoutSec: 300,
+              activeModel: (body.params as Record<string, unknown> | undefined)?.model,
+              estimatedCuSpent: 0,
+              endpoint: "http://127.0.0.1:9001",
+              urls: { openai: "http://127.0.0.1:9001/v1" },
+            },
+            receivedBody: body,
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const upPort = await new Promise<number>((resolve, reject) => {
+      upServer.once("error", reject);
+      upServer.listen(0, "127.0.0.1", () => {
+        const addr = upServer.address();
+        if (!addr || typeof addr === "string") {
+          reject(new Error("failed"));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+
+    try {
+      const upRun = await captureConsole(() =>
+        runUpCommand([
+          "llm-serve",
+          "--model",
+          "Qwen/Qwen3-4B",
+          "--param",
+          "maxModelLen=4096",
+          "--param",
+          "quantization=fp8",
+          "--gpu",
+          "L4,T4",
+          "--idle",
+          "300",
+          "--port",
+          String(upPort),
+          "--json",
+        ]),
+      );
+      expect(upRun.result).toBe(0);
+      const parsed = JSON.parse(upRun.stdout) as { session: { activeModel: string } };
+      expect(parsed.session.activeModel).toBe("Qwen/Qwen3-4B");
+    } finally {
+      await new Promise<void>((r) => {
+        upServer.closeAllConnections?.();
+        upServer.close(() => r());
+      });
+    }
+
+    // doctor rejects unknown flags with exit code 2
+    const badDoctor = await captureConsole(() => runDoctorCommand(["--unknown-flag"]));
+    expect(badDoctor.result).toBe(2);
+    expect(badDoctor.stderr).toMatch(/invalid arguments|unknown option/i);
+  });
+
+  it("emits WorkingDirectory, COLAB_FORGE_OUTPUTS_DIR, COLAB_FORGE_RUNS_DIR, and escapes systemd values", () => {
+    const macDef = buildServiceDefinition({
+      port: 7860,
+      home: "/Users/alice",
+      platform: "darwin",
+      nodePath: "/usr/local/bin/node",
+      cliPath: "/usr/local/bin/colab-forge",
+    });
+    expect(macDef.content).toContain("<key>WorkingDirectory</key>");
+    expect(macDef.content).toContain("<key>COLAB_FORGE_OUTPUTS_DIR</key>");
+    expect(macDef.content).toContain("<key>COLAB_FORGE_RUNS_DIR</key>");
+
+    const linuxDef = buildServiceDefinition({
+      port: 7860,
+      home: "/home/alice",
+      platform: "linux",
+      nodePath: "/usr/bin/node",
+      cliPath: "/usr/bin/colab-forge",
+      pathEnv: '/usr/bin:/opt/100%/"quoted"\nExecStart=/evil',
+    });
+    expect(linuxDef.content).toContain("WorkingDirectory=");
+    expect(linuxDef.content).toContain("COLAB_FORGE_OUTPUTS_DIR=");
+    expect(linuxDef.content).toContain("COLAB_FORGE_RUNS_DIR=");
+    expect(linuxDef.content).toContain("100%%");
+    expect(linuxDef.content).not.toContain("\nExecStart=/evil");
+    expect(escapeSystemdValue('a\\b"c%d\ne')).toBe('a\\\\b\\"c%%d e');
+
+    // Direct helper calls also include default dirs
+    expect(
+      buildLaunchAgentPlist({
+        nodePath: "/usr/bin/node",
+        cliPath: "/cli.js",
+        port: 7860,
+        logsDir: "/tmp/logs",
+      }),
+    ).toContain("COLAB_FORGE_OUTPUTS_DIR");
+    expect(
+      buildSystemdUserUnit({
+        nodePath: "/usr/bin/node",
+        cliPath: "/cli.js",
+        port: 7860,
+      }),
+    ).toContain("COLAB_FORGE_RUNS_DIR");
+  });
+
+  it("forwards extended `train lora` and `train script` flags and supports --json", async () => {
+    const submitted: Array<Record<string, unknown>> = [];
+    const trainServer = http.createServer(async (req, res) => {
+      const urlPath = (req.url ?? "/").split("?")[0];
+      if (req.method === "GET" && urlPath === "/api/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.method === "POST" && urlPath === "/api/jobs") {
+        const body = await readBodyJson(req);
+        submitted.push(body);
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            job: {
+              ...mockJobs[0],
+              jobId: "01TRAINFLAGTEST00000000001",
+              state: "completed",
+            },
+          }),
+        );
+        return;
+      }
+      if (req.method === "GET" && urlPath === "/api/jobs/01TRAINFLAGTEST00000000001/logs") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(
+          `data: ${JSON.stringify({
+            type: "done",
+            jobId: "01TRAINFLAGTEST00000000001",
+            timestamp: new Date().toISOString(),
+            data: {
+              job: { ...mockJobs[0], jobId: "01TRAINFLAGTEST00000000001", state: "completed" },
+            },
+          })}\n\n`,
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const trainPort = await new Promise<number>((resolve, reject) => {
+      trainServer.once("error", reject);
+      trainServer.listen(0, "127.0.0.1", () => {
+        const addr = trainServer.address();
+        if (!addr || typeof addr === "string") {
+          reject(new Error("failed"));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+
+    try {
+      const loraRun = await captureConsole(() =>
+        runTrainCommand([
+          "lora",
+          "--dataset",
+          "tatsu-lab/alpaca",
+          "--epochs",
+          "2",
+          "--grad-accum",
+          "8",
+          "--lora-alpha",
+          "64",
+          "--max-seq-len",
+          "2048",
+          "--no-4bit",
+          "--text-field",
+          "body",
+          "--push-to-hub",
+          "my-org/my-lora",
+          "--resume",
+          "true",
+          "--save-checkpoints",
+          "--port",
+          String(trainPort),
+          "--json",
+        ]),
+      );
+      expect(loraRun.result).toBe(0);
+      expect(submitted[0]?.params).toMatchObject({
+        dataset: "tatsu-lab/alpaca",
+        epochs: 2,
+        gradAccum: 8,
+        loraAlpha: 64,
+        maxSeqLen: 2048,
+        use4bit: false,
+        textField: "body",
+        pushToHub: "my-org/my-lora",
+        resumeFromCheckpoint: true,
+        saveCheckpoints: true,
+      });
+
+      const scriptRun = await captureConsole(() =>
+        runTrainCommand([
+          "script",
+          "examples/tiny_train.py",
+          "--requirements",
+          "requirements.txt",
+          "--packages",
+          "einops,accelerate",
+          "--env",
+          "FOO=bar",
+          "--port",
+          String(trainPort),
+          "--json",
+        ]),
+      );
+      expect(scriptRun.result).toBe(0);
+      expect(submitted[1]?.params).toMatchObject({
+        entrypoint: "examples/tiny_train.py",
+        requirementsFile: "requirements.txt",
+        packages: ["einops", "accelerate"],
+        env: { FOO: "bar" },
+      });
+    } finally {
+      await new Promise<void>((r) => {
+        trainServer.closeAllConnections?.();
+        trainServer.close(() => r());
+      });
+    }
+  });
+
+  it("only attaches Bearer token to loopback URLs and surfaces 401 Unauthorized cleanly in `stop`", async () => {
+    const prevToken = process.env.COLAB_FORGE_AUTH_TOKEN;
+    process.env.COLAB_FORGE_AUTH_TOKEN = "cf-local-secret-token";
+    try {
+      expect(getDaemonAuthHeaders("http://127.0.0.1:7860")).toEqual({
+        Authorization: "Bearer cf-local-secret-token",
+      });
+      expect(getDaemonAuthHeaders("http://localhost:7860/api/jobs")).toEqual({
+        Authorization: "Bearer cf-local-secret-token",
+      });
+      expect(getDaemonAuthHeaders("https://remote.example.com")).toEqual({});
+      expect(getDaemonAuthHeaders("http://10.0.0.5:7860")).toEqual({});
+    } finally {
+      if (prevToken === undefined) {
+        delete process.env.COLAB_FORGE_AUTH_TOKEN;
+      } else {
+        process.env.COLAB_FORGE_AUTH_TOKEN = prevToken;
+      }
+    }
+
+    const authServer = http.createServer((_req, res) => {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Unauthorized" }));
+    });
+    const authPort = await new Promise<number>((resolve, reject) => {
+      authServer.once("error", reject);
+      authServer.listen(0, "127.0.0.1", () => {
+        const addr = authServer.address();
+        if (!addr || typeof addr === "string") {
+          reject(new Error("failed"));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+
+    try {
+      const stopAll = await captureConsole(() =>
+        runStopCommand(["--all", "--port", String(authPort)]),
+      );
+      expect(stopAll.result).toBe(1);
+      expect(stopAll.stderr).toMatch(/401 Unauthorized/);
+      expect(stopAll.stderr).toMatch(/COLAB_FORGE_AUTH_TOKEN/);
+
+      const stopOne = await captureConsole(() =>
+        runStopCommand(["cf-llm-serve-abc", "--port", String(authPort)]),
+      );
+      expect(stopOne.result).toBe(1);
+      expect(stopOne.stderr).toMatch(/401 Unauthorized/);
+    } finally {
+      await new Promise<void>((r) => {
+        authServer.closeAllConnections?.();
+        authServer.close(() => r());
+      });
+    }
   });
 });

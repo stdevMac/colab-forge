@@ -26,9 +26,9 @@ export function ForgeMark({ size = 28 }: { size?: number }) {
     <svg width={size} height={size} viewBox="0 0 32 32" fill="none" aria-hidden="true">
       <defs>
         <linearGradient id="cf-ember" x1="2" y1="2" x2="30" y2="30" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#6366f1" />
-          <stop offset="55%" stopColor="#3b82f6" />
-          <stop offset="100%" stopColor="#06b6d4" />
+          <stop offset="0%" stopColor="#f59e0b" />
+          <stop offset="52%" stopColor="#d97706" />
+          <stop offset="100%" stopColor="#c2410c" />
         </linearGradient>
       </defs>
       <rect width="32" height="32" rx="9" fill="url(#cf-ember)" />
@@ -57,7 +57,7 @@ export function OverviewIcon(props: IconProps) {
 export function FlameIcon(props: IconProps) {
   return (
     <IconBase {...props}>
-      <path d="M12 3c.5 3.5-2 5.5-2 8.5a4 4 0 0 0 8 0c0-2-1-3.5-2-5 1.8.8 4 3 4 6.5a8 8 0 1 1-16 0c0-4.2 3.2-7.5 8-10Z" />
+      <path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5Z" />
     </IconBase>
   );
 }
@@ -299,6 +299,66 @@ export function AlertIcon(props: IconProps) {
       <path d="M12 3L2.6 19.2A1.5 1.5 0 0 0 3.9 21.5h16.2a1.5 1.5 0 0 0 1.3-2.3L12 3Z" />
       <path d="M12 9v4.5" />
       <circle cx="12" cy="17" r="0.6" fill="currentColor" />
+    </IconBase>
+  );
+}
+
+export function ChevronDownIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M6 9l6 6 6-6" />
+    </IconBase>
+  );
+}
+
+export function EmbedIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <circle cx="5.5" cy="6.5" r="2.2" />
+      <circle cx="18.5" cy="6.5" r="2.2" />
+      <circle cx="12" cy="17.5" r="2.2" />
+      <path d="M7.5 7.4l3.4 8.2" />
+      <path d="M16.5 7.4l-3.4 8.2" />
+      <path d="M7.7 6.5h8.6" />
+    </IconBase>
+  );
+}
+
+export function LockIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <rect x="4.5" y="11" width="15" height="10" rx="2" />
+      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+    </IconBase>
+  );
+}
+
+export function TerminalIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M4 17l6-5-6-5" />
+      <path d="M12 19h8" />
+    </IconBase>
+  );
+}
+
+export function DownloadIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M12 3v12" />
+      <path d="M7 10l5 5 5-5" />
+      <path d="M4 19h16" />
+    </IconBase>
+  );
+}
+
+export function EyeOffIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M10.6 5.1A10 10 0 0 1 12 5c6.2 0 10 7 10 7a18.2 18.2 0 0 1-3.2 4.2" />
+      <path d="M6.6 6.6A17.7 17.7 0 0 0 2 12s3.8 7 10 7a9.7 9.7 0 0 0 5.4-1.6" />
+      <path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" />
+      <path d="M3 3l18 18" />
     </IconBase>
   );
 }

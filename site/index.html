@@ -1,0 +1,856 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>colab-forge — Local-first GPU orchestration on Google Colab</title>
+    <meta
+      name="description"
+      content="Turn Google Colab Pro GPUs into a loopback-only OpenAI gateway, 17-tool Streamable HTTP MCP server, LoRA training rig, Web Studio, and Tauri v2 tray app."
+    />
+    <meta name="theme-color" content="#0b0c0e" />
+    <link rel="canonical" href="https://stdevmac.github.io/colab-forge/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="colab-forge — Local-first GPU orchestration on Google Colab" />
+    <meta
+      property="og:description"
+      content="Turn Google Colab Pro GPUs into a loopback-only OpenAI gateway, 17-tool Streamable HTTP MCP server, LoRA training rig, Web Studio, and Tauri v2 tray app."
+    />
+    <meta property="og:url" content="https://stdevmac.github.io/colab-forge/" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="nav-shell">
+      <nav class="nav-pill" aria-label="Primary">
+        <a class="nav-brand" href="#top">
+          <img src="./favicon.svg" alt="" width="24" height="24" class="brand-mark" />
+          <span class="brand-name">colab-forge</span>
+        </a>
+
+        <div class="nav-links" id="nav-links">
+          <a href="#workbench">Workbench</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#estimator">CU Estimator</a>
+          <a href="#agents">Agents &amp; Tray</a>
+          <a href="#proof">Proof</a>
+        </div>
+
+        <div class="nav-actions">
+          <a
+            class="nav-github"
+            href="https://github.com/stdevMac/colab-forge"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="colab-forge on GitHub"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+            </svg>
+            <span class="nav-github-label">GitHub</span>
+          </a>
+          <a class="btn-primary btn-sm" href="#quickstart">Quickstart</a>
+          <button
+            type="button"
+            class="nav-menu-btn"
+            id="nav-menu-btn"
+            aria-label="Toggle navigation menu"
+            aria-expanded="false"
+            aria-controls="mobile-nav"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="4" y1="7" x2="20" y2="7" />
+              <line x1="4" y1="12" x2="20" y2="12" />
+              <line x1="4" y1="17" x2="20" y2="17" />
+            </svg>
+          </button>
+        </div>
+      </nav>
+
+      <div class="mobile-nav" id="mobile-nav" hidden>
+        <a href="#workbench">Workbench</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#estimator">CU Estimator</a>
+        <a href="#agents">Agents &amp; Tray</a>
+        <a href="#proof">Proof</a>
+        <a href="https://github.com/stdevMac/colab-forge" target="_blank" rel="noopener noreferrer">GitHub Repository ↗</a>
+        <a href="#quickstart" class="mobile-nav-cta">Quickstart</a>
+      </div>
+    </header>
+
+    <main id="main">
+      <!-- HERO -->
+      <section class="hero" id="top">
+        <div class="hero-backdrop" aria-hidden="true">
+          <div class="hero-glow"></div>
+          <div class="hero-grid"></div>
+          <div class="hero-noise"></div>
+        </div>
+
+        <div class="container hero-inner">
+          <div class="status-pill">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span class="mono">127.0.0.1:7860</span>
+            <span class="pill-sep" aria-hidden="true">/</span>
+            <span>0.16 CU verified across 6 live GPU runs</span>
+          </div>
+
+          <h1 class="hero-title">Colab GPUs on localhost.</h1>
+
+          <p class="hero-lead">
+            Run a local Node 22 control plane that turns Google Colab Pro runtimes into a private
+            OpenAI-compatible API, a 17-tool MCP server, a LoRA training rig, and a native menu-bar
+            tray app. No local CUDA drivers, no public tunnels, and automatic teardown back to
+            <span class="mono inline-ok">0.00 CU/hr</span> when your work stops.
+          </p>
+
+          <div class="hero-cta-row">
+            <button
+              type="button"
+              class="cmd-pill"
+              data-copy="colab-forge start --open"
+              aria-label="Copy command colab-forge start --open"
+            >
+              <span class="cmd-prompt mono" aria-hidden="true">$</span>
+              <code class="cmd-text">colab-forge start --open</code>
+              <span class="copy-chip">
+                <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" />
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+                <svg class="icon-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+                <span class="copy-label">Copy</span>
+              </span>
+            </button>
+
+            <a class="btn-ghost" href="#workbench">Inspect 10 recipes</a>
+          </div>
+        </div>
+      </section>
+
+      <!-- OVERLAPPING INTERACTIVE WORKBENCH -->
+      <section class="workbench-section" id="workbench" aria-label="Interactive Recipe Workbench">
+        <div class="container">
+          <div class="bezel-outer">
+            <div class="bezel-inner">
+              <div class="wb-topbar">
+                <div class="wb-lights" aria-hidden="true">
+                  <span></span><span></span><span></span>
+                </div>
+                <div class="wb-title mono">
+                  colab-forge workbench · <span id="wb-endpoint">./runs/&lt;job_id&gt;/output/</span>
+                </div>
+                <div class="wb-meta mono">
+                  <span class="wb-tag" id="wb-kind">job</span>
+                  <span class="wb-vram" id="wb-vram">Min 15 GB VRAM</span>
+                </div>
+              </div>
+
+              <div class="wb-body">
+                <aside class="wb-sidebar" aria-label="Built-in recipes">
+                  <div class="wb-group-label">Training (2)</div>
+                  <div class="wb-recipe-list" role="tablist" aria-label="Recipes" id="recipe-list">
+                    <!-- Populated by app.js -->
+                  </div>
+                </aside>
+
+                <div class="wb-stage">
+                  <div class="wb-stage-head">
+                    <div>
+                      <h2 class="wb-recipe-name" id="wb-recipe-name">train-sft-lora</h2>
+                      <p class="wb-recipe-desc" id="wb-recipe-desc"></p>
+                    </div>
+                    <div class="wb-chain-wrap">
+                      <span class="wb-chain-label">GPU Fallback Chain</span>
+                      <div class="wb-chain mono" id="wb-chain"></div>
+                    </div>
+                  </div>
+
+                  <div class="wb-tabs-bar">
+                    <div class="wb-tabs" role="tablist" aria-label="Interface mode">
+                      <button type="button" class="wb-tab active" role="tab" aria-selected="true" data-mode="cli">
+                        CLI
+                      </button>
+                      <button type="button" class="wb-tab" role="tab" aria-selected="false" data-mode="api">
+                        OpenAI / HTTP
+                      </button>
+                      <button type="button" class="wb-tab" role="tab" aria-selected="false" data-mode="mcp">
+                        MCP Tool
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      class="copy-btn-sm"
+                      id="wb-copy-btn"
+                      data-copy=""
+                      aria-label="Copy snippet"
+                    >
+                      <span class="copy-label">Copy snippet</span>
+                    </button>
+                  </div>
+
+                  <pre class="wb-code"><code id="wb-code-content"></code></pre>
+
+                  <div class="wb-output">
+                    <div class="wb-output-head">
+                      <span class="mono">Verified runtime behavior</span>
+                      <span class="mono wb-output-status" id="wb-output-badge">auto-stops VM on exit</span>
+                    </div>
+                    <pre class="wb-output-pre"><code id="wb-output-content"></code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ARCHITECTURE & SAFETY -->
+      <section class="section" id="architecture">
+        <div class="container">
+          <div class="section-head">
+            <span class="eyebrow mono">01 / Architecture</span>
+            <h2>Loopback control plane. Ephemeral CUDA workers.</h2>
+            <p class="section-lead">
+              Every API call, training upload, and checkpoint sync travels over multiplexed OpenSSH
+              bound strictly to <code class="mono">127.0.0.1</code>. Nothing is exposed to the
+              public internet, and no local GPU drivers ever touch your laptop.
+            </p>
+          </div>
+
+          <div class="arch-diagram-card">
+            <svg
+              class="arch-svg"
+              viewBox="0 0 960 220"
+              role="img"
+              aria-label="Data flow from local loopback daemon on 127.0.0.1:7860 over OpenSSH ControlMaster tunnel to ephemeral Google Colab GPU VM running Python 3.13, PyTorch 2.14, and CUDA 13.0"
+            >
+              <defs>
+                <linearGradient id="tunnel-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.25" />
+                  <stop offset="50%" stop-color="#f59e0b" stop-opacity="1" />
+                  <stop offset="100%" stop-color="#34d399" stop-opacity="0.9" />
+                </linearGradient>
+              </defs>
+
+              <!-- Node 1: Local Machine -->
+              <rect x="16" y="24" width="270" height="172" rx="14" fill="#121417" stroke="rgba(255,255,255,0.12)" />
+              <text x="36" y="54" fill="#f59e0b" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">LOCAL HOST · 127.0.0.1:7860</text>
+              <text x="36" y="80" fill="#f4f4f5" font-family="Space Grotesk, sans-serif" font-size="17" font-weight="600">Node 22 Control Plane</text>
+              <text x="36" y="106" fill="#b4b8c0" font-family="JetBrains Mono, monospace" font-size="11.5">• OpenAI Gateway (/v1/*)</text>
+              <text x="36" y="128" fill="#b4b8c0" font-family="JetBrains Mono, monospace" font-size="11.5">• Streamable HTTP MCP (17 tools)</text>
+              <text x="36" y="150" fill="#b4b8c0" font-family="JetBrains Mono, monospace" font-size="11.5">• React 19 Studio &amp; Tauri v2 Tray</text>
+              <text x="36" y="172" fill="#8b919d" font-family="JetBrains Mono, monospace" font-size="11">CostGuard + Pre-flight + Vault</text>
+
+              <!-- Connector 1 -->
+              <line x1="286" y1="110" x2="366" y2="110" stroke="url(#tunnel-grad)" stroke-width="2" stroke-dasharray="5 5" class="tunnel-line" />
+              <polygon points="364,105 374,110 364,115" fill="#f59e0b" />
+
+              <!-- Node 2: OpenSSH Tunnel -->
+              <rect x="374" y="44" width="212" height="132" rx="14" fill="#191c21" stroke="rgba(245,158,11,0.35)" />
+              <text x="394" y="74" fill="#fbbf24" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">PRIVATE SSH TUNNEL</text>
+              <text x="394" y="99" fill="#f4f4f5" font-family="Space Grotesk, sans-serif" font-size="15.5" font-weight="600">OpenSSH ControlMaster</text>
+              <text x="394" y="123" fill="#b4b8c0" font-family="JetBrains Mono, monospace" font-size="11">colab ssh --proxy-mode</text>
+              <text x="394" y="143" fill="#b4b8c0" font-family="JetBrains Mono, monospace" font-size="11">ssh -N -L 127.0.0.1:P</text>
+              <text x="394" y="161" fill="#8b919d" font-family="JetBrains Mono, monospace" font-size="10.5">Ed25519 · tar stream sync</text>
+
+              <!-- Connector 2 -->
+              <line x1="586" y1="110" x2="666" y2="110" stroke="url(#tunnel-grad)" stroke-width="2" stroke-dasharray="5 5" class="tunnel-line" />
+              <polygon points="664,105 674,110 664,115" fill="#34d399" />
+
+              <!-- Node 3: Colab GPU VM -->
+              <rect x="674" y="24" width="270" height="172" rx="14" fill="#121417" stroke="rgba(52,211,153,0.3)" />
+              <text x="694" y="54" fill="#34d399" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">EPHEMERAL COLAB VM</text>
+              <text x="694" y="80" fill="#f4f4f5" font-family="Space Grotesk, sans-serif" font-size="17" font-weight="600">CUDA 13.0 GPU Worker</text>
+              <text x="694" y="106" fill="#b4b8c0" font-family="JetBrains Mono, monospace" font-size="11.5">• Python 3.13 + PyTorch 2.14</text>
+              <text x="694" y="128" fill="#b4b8c0" font-family="JetBrains Mono, monospace" font-size="11.5">• Binds 127.0.0.1:8090+</text>
+              <text x="694" y="150" fill="#b4b8c0" font-family="JetBrains Mono, monospace" font-size="11.5">• In-VM fail-safe watchdog</text>
+              <text x="694" y="172" fill="#34d399" font-family="JetBrains Mono, monospace" font-size="11">Stops to 0.00 CU/hr on idle</text>
+            </svg>
+          </div>
+
+          <div class="hairline-grid grid-3">
+            <article class="cell">
+              <div class="cell-kicker mono">Zero local CUDA</div>
+              <h3>Keep your laptop clean</h3>
+              <p>
+                Install Node 22 and <code class="mono">google-colab-cli</code>. Remote workers boot
+                straight into Colab's pre-loaded Python 3.13, PyTorch 2.14, and CUDA 13.0 runtimes
+                without installing gigabytes of local weights or drivers.
+              </p>
+            </article>
+
+            <article class="cell">
+              <div class="cell-kicker mono">Loopback isolation</div>
+              <h3>No ngrok, no public URLs</h3>
+              <p>
+                Workers bind strictly to <code class="mono">127.0.0.1:8090+</code> and forward over
+                Ed25519 OpenSSH tunnels. Add <code class="mono">COLAB_FORGE_AUTH_TOKEN</code> for
+                Bearer auth and <code class="mono">HttpOnly</code> browser session cookies.
+              </p>
+            </article>
+
+            <article class="cell">
+              <div class="cell-kicker mono">Two-layer watchdog</div>
+              <h3>Survives sleep and crashes</h3>
+              <p>
+                Adaptive local sweeps (2s–15s) pair with an in-VM fail-safe watchdog so idle GPUs
+                terminate even if your laptop loses Wi-Fi or power. On macOS,
+                <code class="mono">caffeinate</code> prevents sleep mid-run.
+              </p>
+            </article>
+
+            <article class="cell">
+              <div class="cell-kicker mono">CostGuard policy</div>
+              <h3>Hard Compute Unit caps</h3>
+              <p>
+                Enforce balance floors, per-session CU ceilings, and bounded idle extensions.
+                Transient 502/503 capacity errors fall back automatically down the GPU chain
+                (<code class="mono">G4 → A100 → L4 → T4</code>).
+              </p>
+            </article>
+
+            <article class="cell">
+              <div class="cell-kicker mono">Zero-CU pre-flight</div>
+              <h3>Catch bad datasets before boot</h3>
+              <p>
+                <code class="mono">train-sft-lora</code> stream-validates local
+                <code class="mono">.jsonl</code>, <code class="mono">.json</code>, and
+                <code class="mono">.csv</code> files in 64 KiB chunks before provisioning any VM.
+                Malformed lines fail fast at 0.00 CU.
+              </p>
+            </article>
+
+            <article class="cell">
+              <div class="cell-kicker mono">Extensible recipes</div>
+              <h3>YAML or TypeScript plugins</h3>
+              <p>
+                Drop a template into <code class="mono">~/.config/colab-forge/recipes/*.yaml</code>
+                for custom services or batch jobs, or import <code class="mono">defineRecipe</code>
+                from <code class="mono">colab-forge/recipe</code> with Zod validation.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- INTERACTIVE CU ESTIMATOR -->
+      <section class="section" id="estimator">
+        <div class="container">
+          <div class="section-head">
+            <span class="eyebrow mono">02 / Compute Unit Economics</span>
+            <h2>Measured burn rates. Zero surprise bills.</h2>
+            <p class="section-lead">
+              Pick a Colab GPU tier and workload duration below. Every burn rate and boot time comes
+              from live measurements against Google Colab Pro/Pro+ via
+              <code class="mono">google-colab-cli</code>.
+            </p>
+          </div>
+
+          <div class="estimator-shell">
+            <div class="estimator-controls">
+              <div class="control-block">
+                <span class="control-label">1. Select Colab runtime</span>
+                <div class="gpu-selector" id="gpu-selector" role="radiogroup" aria-label="Colab GPU tier">
+                  <!-- Populated by app.js -->
+                </div>
+              </div>
+
+              <div class="control-row">
+                <div class="control-block">
+                  <div class="control-label-row">
+                    <label for="duration-slider" class="control-label">2. Active GPU work</label>
+                    <span class="mono control-value" id="duration-value">20 min</span>
+                  </div>
+                  <input
+                    type="range"
+                    id="duration-slider"
+                    min="5"
+                    max="180"
+                    step="5"
+                    value="20"
+                    class="range-input"
+                  />
+                  <div class="range-ticks mono">
+                    <span>5m</span>
+                    <span>60m</span>
+                    <span>120m</span>
+                    <span>180m</span>
+                  </div>
+                </div>
+
+                <div class="control-block">
+                  <span class="control-label">3. Idle auto-stop timeout</span>
+                  <div class="timeout-pills" id="timeout-pills" role="radiogroup" aria-label="Idle timeout">
+                    <button type="button" class="timeout-pill" data-min="2" role="radio" aria-checked="false">2m</button>
+                    <button type="button" class="timeout-pill" data-min="5" role="radio" aria-checked="false">5m</button>
+                    <button type="button" class="timeout-pill active" data-min="10" role="radio" aria-checked="true">10m (default)</button>
+                    <button type="button" class="timeout-pill" data-min="15" role="radio" aria-checked="false">15m</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="estimator-readout">
+              <div class="readout-header">
+                <div>
+                  <div class="readout-gpu-name" id="est-gpu-name">NVIDIA L4</div>
+                  <div class="readout-gpu-spec mono" id="est-gpu-spec">23.0 GiB VRAM · 52 GiB RAM · ~11s boot</div>
+                </div>
+                <div class="readout-rate mono" id="est-rate">2.33 CU/hr</div>
+              </div>
+
+              <div class="readout-metrics">
+                <div class="metric-box">
+                  <span class="metric-label">Active workload</span>
+                  <span class="metric-val mono" id="est-active-cu">0.78 CU</span>
+                </div>
+                <div class="metric-box">
+                  <span class="metric-label">Idle grace window</span>
+                  <span class="metric-val mono" id="est-idle-cu">0.39 CU</span>
+                </div>
+                <div class="metric-box metric-box-highlight">
+                  <span class="metric-label">Total with colab-forge</span>
+                  <span class="metric-val mono" id="est-total-cu">1.17 CU</span>
+                </div>
+              </div>
+
+              <div class="savings-card">
+                <div class="savings-top">
+                  <span>Saved vs. forgetting a notebook idle for 4 hours</span>
+                  <strong class="mono savings-num" id="est-saved-cu">8.93 CU saved</strong>
+                </div>
+                <div class="savings-bars" aria-hidden="true">
+                  <div class="bar-row">
+                    <span class="mono bar-label">colab-forge</span>
+                    <div class="bar-track">
+                      <div class="bar-fill bar-fill-forge" id="bar-forge" style="width: 12%"></div>
+                    </div>
+                  </div>
+                  <div class="bar-row">
+                    <span class="mono bar-label">Idle 4h tab</span>
+                    <div class="bar-track">
+                      <div class="bar-fill bar-fill-leak" id="bar-leak" style="width: 100%"></div>
+                    </div>
+                  </div>
+                </div>
+                <p class="savings-note">
+                  Training jobs (<code class="mono">train-sft-lora</code>,
+                  <code class="mono">train-script</code>) skip the idle grace window completely and
+                  tear down the VM the second checkpoints finish syncing.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Runtime</th>
+                  <th>Boot time</th>
+                  <th>Live burn rate</th>
+                  <th>Verified hardware</th>
+                  <th>/content disk</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono fw-600">CPU</td>
+                  <td class="mono">~5s</td>
+                  <td class="mono">0.08 CU/hr</td>
+                  <td>Standard CPU, 12 GiB RAM</td>
+                  <td class="mono muted">—</td>
+                </tr>
+                <tr>
+                  <td class="mono fw-600">T4</td>
+                  <td class="mono">~10s</td>
+                  <td class="mono">1.24 CU/hr</td>
+                  <td>Tesla T4 (15.4 GiB VRAM), 12 GiB RAM</td>
+                  <td class="mono">235.6 GB free</td>
+                </tr>
+                <tr>
+                  <td class="mono fw-600">L4</td>
+                  <td class="mono">~11s</td>
+                  <td class="mono">2.33 CU/hr</td>
+                  <td>NVIDIA L4 (23.0 GiB VRAM), 52 GiB RAM</td>
+                  <td class="mono">235.6 GB free</td>
+                </tr>
+                <tr>
+                  <td class="mono fw-600">A100</td>
+                  <td class="mono">~4s</td>
+                  <td class="mono">8.16 CU/hr</td>
+                  <td>A100-SXM4 (40.9 GiB VRAM), 83 GiB RAM</td>
+                  <td class="mono">236 GB free</td>
+                </tr>
+                <tr>
+                  <td class="mono fw-600">G4</td>
+                  <td class="muted">capacity-dependent</td>
+                  <td class="mono">~10.05 CU/hr</td>
+                  <td>RTX PRO 6000 Blackwell (96 GiB VRAM), 176 GiB RAM</td>
+                  <td class="mono">236 GB</td>
+                </tr>
+                <tr>
+                  <td class="mono fw-600">H100</td>
+                  <td class="muted">capacity-dependent</td>
+                  <td class="mono">~18.05 CU/hr</td>
+                  <td>NVIDIA H100 (80 GiB VRAM), 176 GiB RAM</td>
+                  <td class="mono">236 GB</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- AI AGENTS & TRAY APP -->
+      <section class="section" id="agents">
+        <div class="container">
+          <div class="section-head">
+            <span class="eyebrow mono">03 / Agents &amp; Desktop Tray</span>
+            <h2>One command for coding agents. One click in your menu bar.</h2>
+            <p class="section-lead">
+              Wire the 17-tool Streamable HTTP MCP server into your coding client with automatic
+              <code class="mono">0600</code> backups, or keep the Tauri v2 tray app running in the
+              menu bar with a live 5-second CU badge and global kill switch.
+            </p>
+          </div>
+
+          <div class="split-2">
+            <!-- Left: MCP Connect -->
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <span class="cell-kicker mono">Streamable HTTP MCP · /mcp</span>
+                  <h3>Connect your AI coding client</h3>
+                </div>
+                <span class="badge-mono mono">17 tools</span>
+              </div>
+
+              <div class="client-tabs" id="client-tabs" role="tablist" aria-label="MCP client">
+                <button type="button" class="client-tab active" role="tab" aria-selected="true" data-client="claude-code">
+                  Claude Code
+                </button>
+                <button type="button" class="client-tab" role="tab" aria-selected="false" data-client="cursor">
+                  Cursor
+                </button>
+                <button type="button" class="client-tab" role="tab" aria-selected="false" data-client="codex">
+                  Codex
+                </button>
+                <button type="button" class="client-tab" role="tab" aria-selected="false" data-client="claude-desktop">
+                  Claude Desktop
+                </button>
+              </div>
+
+              <div class="cmd-box">
+                <code class="mono" id="connect-cmd">colab-forge connect claude-code</code>
+                <button
+                  type="button"
+                  class="copy-btn-sm"
+                  id="connect-copy-btn"
+                  data-copy="colab-forge connect claude-code"
+                >
+                  <span class="copy-label">Copy</span>
+                </button>
+              </div>
+
+              <p class="panel-note" id="connect-note">
+                Safely injects <code class="mono">http://127.0.0.1:7860/mcp</code>, preserves
+                existing MCP servers, and writes an atomic <code class="mono">0600</code>
+                <code class="mono">.bak</code> backup before editing. Preview first with
+                <code class="mono">--dry-run</code> or uninstall with <code class="mono">--remove</code>.
+              </p>
+
+              <div class="mcp-groups">
+                <div class="mcp-group">
+                  <span class="mcp-group-title">Orchestration &amp; Guardrails (5)</span>
+                  <div class="mcp-chips mono">
+                    <span>colab_status</span>
+                    <span>list_recipes</span>
+                    <span>extend_session</span>
+                    <span>stop_session</span>
+                    <span>stop_all_sessions</span>
+                  </div>
+                </div>
+                <div class="mcp-group">
+                  <span class="mcp-group-title">Training Jobs (4)</span>
+                  <div class="mcp-chips mono">
+                    <span>start_training_lora</span>
+                    <span>start_training_script</span>
+                    <span>get_job_status</span>
+                    <span>cancel_job</span>
+                  </div>
+                </div>
+                <div class="mcp-group">
+                  <span class="mcp-group-title">Multimodal GenAI (8)</span>
+                  <div class="mcp-chips mono">
+                    <span>chat_completion</span>
+                    <span>generate_image</span>
+                    <span>generate_speech</span>
+                    <span>transcribe_audio</span>
+                    <span>analyze_image</span>
+                    <span>generate_music</span>
+                    <span>generate_video</span>
+                    <span>create_embeddings</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right: Tauri v2 Desktop Tray Preview -->
+            <div class="panel tray-panel">
+              <div class="panel-head">
+                <div>
+                  <span class="cell-kicker mono">macOS &amp; Linux · Tauri v2</span>
+                  <h3>Native menu-bar tray app</h3>
+                </div>
+                <span class="badge-mono mono">Node 22 sidecar</span>
+              </div>
+
+              <p class="panel-note">
+                Packages the daemon, compiled React 19 Web Studio, and a SHA-256-verified Node 22
+                LTS sidecar into a native menu-bar app. Try the interactive tray simulator below.
+              </p>
+
+              <div class="tray-sim" id="tray-sim" data-state="active">
+                <div class="tray-menubar">
+                  <div class="tray-menubar-left mono">macOS Menu Bar</div>
+                  <div class="tray-badge" id="tray-badge">
+                    <span class="tray-dot" aria-hidden="true"></span>
+                    <span class="mono" id="tray-badge-text">Active · 1 GPU · 2.33 CU/hr · 8m left</span>
+                  </div>
+                </div>
+
+                <div class="tray-popover">
+                  <div class="tray-row tray-row-status">
+                    <div>
+                      <div class="tray-item-title" id="tray-status-title">L4 · image-flux</div>
+                      <div class="tray-item-sub mono" id="tray-status-sub">999.7 CU balance · 127.0.0.1:7860</div>
+                    </div>
+                    <button type="button" class="tray-sim-toggle mono" id="tray-toggle-btn">
+                      Simulate active
+                    </button>
+                  </div>
+
+                  <div class="tray-divider"></div>
+
+                  <div class="tray-item">
+                    <span>Open Web Studio</span>
+                    <span class="mono muted">1340×860</span>
+                  </div>
+                  <div class="tray-item">
+                    <span>Copy MCP Endpoint</span>
+                    <span class="mono muted">/mcp</span>
+                  </div>
+                  <div class="tray-item">
+                    <span>Connect a client ▸</span>
+                    <span class="mono muted">4 clients</span>
+                  </div>
+                  <div class="tray-item">
+                    <span>Start at login</span>
+                    <span class="mono ok-text">✓ Enabled</span>
+                  </div>
+
+                  <div class="tray-divider"></div>
+
+                  <button type="button" class="tray-kill-btn" id="tray-kill-btn">
+                    <span class="kill-dot" aria-hidden="true"></span>
+                    <span id="tray-kill-label">Stop All GPUs (POST /api/sessions/stop-all)</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- LIVE VERIFICATION PROOF -->
+      <section class="section" id="proof">
+        <div class="container">
+          <div class="section-head">
+            <span class="eyebrow mono">04 / Empirical Verification</span>
+            <h2>Six end-to-end GPU tests. 0.16 CU total.</h2>
+            <p class="section-lead">
+              Measured live against Google Colab (<code class="mono">google-colab-cli v0.8.0</code>,
+              Python 3.13, PyTorch 2.14, CUDA 13.0) with zero lingering assignments after every single run.
+            </p>
+          </div>
+
+          <div class="hairline-grid grid-4 stat-strip">
+            <div class="stat-cell">
+              <div class="stat-num mono">0.16 CU</div>
+              <div class="stat-label">Total spent across all 6 tests (999.82 → 999.66 CU)</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-num mono">~4s</div>
+              <div class="stat-label">Measured A100-SXM4 boot time (~10s T4, ~11s L4)</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-num mono ok-text">0.00/hr</div>
+              <div class="stat-label">Verified burn rate after every test &amp; idle teardown</div>
+            </div>
+            <div class="stat-cell">
+              <div class="stat-num mono">17 tools</div>
+              <div class="stat-label">Streamable HTTP MCP tools verified on /mcp</div>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Live Test</th>
+                  <th>Status</th>
+                  <th>Verified Outcome</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono muted">01</td>
+                  <td class="fw-600">LoRA Training (<code class="mono">train-sft-lora</code>)</td>
+                  <td><span class="pass-pill mono">PASS</span></td>
+                  <td>4-bit QLoRA (<code class="mono">Qwen2.5-0.5B-Instruct</code>, 5 steps on T4): loss <code class="mono">4.7054 → 2.5196</code>, downloaded 35.2 MB <code class="mono">adapter_model.safetensors</code>, auto-stopped (<code class="mono">0.00/hr</code>).</td>
+                </tr>
+                <tr>
+                  <td class="mono muted">02</td>
+                  <td class="fw-600">Voice TTS (<code class="mono">voice-tts</code>) + Idle Teardown</td>
+                  <td><span class="pass-pill mono">PASS</span></td>
+                  <td>Synthesized 93,644-byte <code class="mono">RIFF/WAVE</code> on T4 with <code class="mono">--idle-timeout 25</code>; adaptive watchdog terminated VM after 40s idle (<code class="mono">0</code> active assignments).</td>
+                </tr>
+                <tr>
+                  <td class="mono muted">03</td>
+                  <td class="fw-600">Audio Transcription (<code class="mono">whisper-stt</code>)</td>
+                  <td><span class="pass-pill mono">PASS</span></td>
+                  <td>Transcribed Test 2's 1.95s WAV via GPU <code class="mono">transformers</code> Whisper ASR fallback on CUDA 13.0, archived JSON under <code class="mono">./outputs/transcripts/</code>.</td>
+                </tr>
+                <tr>
+                  <td class="mono muted">04</td>
+                  <td class="fw-600">Image Generation (<code class="mono">image-flux</code>)</td>
+                  <td><span class="pass-pill mono">PASS</span></td>
+                  <td>Auto-fell back to <code class="mono">stabilityai/sdxl-turbo</code> (<code class="mono">variant="fp16"</code>) on T4, wrote valid 219,900-byte PNG to <code class="mono">./outputs/images/</code>, stopped cleanly.</td>
+                </tr>
+                <tr>
+                  <td class="mono muted">05</td>
+                  <td class="fw-600">LLM Serving (<code class="mono">llm-serve</code>)</td>
+                  <td><span class="pass-pill mono">PASS</span></td>
+                  <td>Served <code class="mono">Qwen2.5-0.5B-Instruct</code> on T4 via FastAPI + <code class="mono">transformers</code> OpenAI server (ready in 43s), returned 44-token chat completion.</td>
+                </tr>
+                <tr>
+                  <td class="mono muted">06</td>
+                  <td class="fw-600">Daemon + Web Studio + 17-Tool MCP + Tray</td>
+                  <td><span class="pass-pill mono">PASS · 0 CU</span></td>
+                  <td>Verified <code class="mono">/api/health</code>, <code class="mono">/api/tray-summary</code>, <code class="mono">/api/events</code>, React 19 Studio, and <code class="mono">POST /mcp</code> (<code class="mono">tools/list</code> returning all 17 tools).</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- QUICKSTART -->
+      <section class="section section-quickstart" id="quickstart">
+        <div class="container">
+          <div class="quickstart-card">
+            <div class="quickstart-head">
+              <span class="eyebrow mono">05 / Quickstart</span>
+              <h2>From zero to a local GPU endpoint in three commands.</h2>
+              <p class="section-lead">
+                Requires Node.js &gt;= 22, <code class="mono">pnpm</code>, and an authenticated
+                <code class="mono">google-colab-cli</code> account. Want to test the UI and CLI
+                without spending Compute Units? Start with
+                <code class="mono">COLAB_FORGE_PROVIDER=mock</code>.
+              </p>
+            </div>
+
+            <div class="quickstart-steps">
+              <div class="qs-step">
+                <div class="qs-step-meta">
+                  <span class="qs-num mono">1</span>
+                  <span>Install &amp; authenticate Google Colab CLI</span>
+                </div>
+                <div class="cmd-box">
+                  <code class="mono">uv tool install google-colab-cli && colab login</code>
+                  <button
+                    type="button"
+                    class="copy-btn-sm"
+                    data-copy="uv tool install google-colab-cli && colab login"
+                  >
+                    <span class="copy-label">Copy</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="qs-step">
+                <div class="qs-step-meta">
+                  <span class="qs-num mono">2</span>
+                  <span>Build colab-forge &amp; run environment doctor</span>
+                </div>
+                <div class="cmd-box">
+                  <code class="mono">pnpm install && pnpm build && node dist/src/cli.js doctor</code>
+                  <button
+                    type="button"
+                    class="copy-btn-sm"
+                    data-copy="pnpm install && pnpm build && node dist/src/cli.js doctor"
+                  >
+                    <span class="copy-label">Copy</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="qs-step">
+                <div class="qs-step-meta">
+                  <span class="qs-num mono">3</span>
+                  <span>Boot loopback daemon, Web Studio, OpenAI gateway &amp; MCP</span>
+                </div>
+                <div class="cmd-box">
+                  <code class="mono">node dist/src/cli.js start --open</code>
+                  <button
+                    type="button"
+                    class="copy-btn-sm"
+                    data-copy="node dist/src/cli.js start --open"
+                  >
+                    <span class="copy-label">Copy</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <img src="./favicon.svg" alt="" width="20" height="20" />
+          <span class="brand-name">colab-forge</span>
+          <span class="footer-meta mono">Apache-2.0 · Node &gt;= 22 · Loopback 127.0.0.1</span>
+        </div>
+
+        <nav class="footer-links" aria-label="Footer">
+          <a href="#workbench">Workbench</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#estimator">CU Estimator</a>
+          <a href="#agents">Agents &amp; Tray</a>
+          <a href="#proof">Proof</a>
+          <a href="#quickstart">Quickstart</a>
+          <a href="https://github.com/stdevMac/colab-forge" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+        </nav>
+      </div>
+    </footer>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>

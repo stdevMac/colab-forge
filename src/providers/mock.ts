@@ -133,6 +133,8 @@ export class MockComputeProvider implements ComputeProvider {
   readonly provisionCalls: Array<{ sessionName: string; gpuPreferences: GpuTier[] }> = [];
   readonly uploadedPaths: Array<{ sessionName: string; localPath: string; remotePath: string }> =
     [];
+  readonly watchdogTouchCalls: Array<{ sessionName: string; body: Record<string, unknown> }> = [];
+  readonly deadlineWrites: Array<{ sessionName: string; script: string }> = [];
 
   private balanceCu: number;
   private readonly fixedBurnRateCuHr?: number;
@@ -144,6 +146,9 @@ export class MockComputeProvider implements ComputeProvider {
 
   private readonly sessions = new Map<string, MockSessionState>();
   private readonly tunnels = new Map<string, Set<TunnelHandle>>();
+  private readonly activeLoras = new Map<string, string>();
+  private readonly loraJobSessions = new Set<string>();
+  private readonly customWorkerLogs = new Map<string, string[]>();
 
   constructor(options: MockComputeProviderOptions = {}) {
     this.balanceCu = options.initialBalanceCu ?? 1000;
@@ -165,6 +170,20 @@ export class MockComputeProvider implements ComputeProvider {
 
   failNextRun(err: Error | null): void {
     this.nextRunError = err;
+  }
+
+  setMockWorkerLogs(sessionName: string, lines: string[]): void {
+    this.customWorkerLogs.set(sessionName, [...lines]);
+  }
+
+  adoptSession(sessionName: string, gpu: GpuTier): void {
+    if (!this.sessions.has(sessionName)) {
+      this.sessions.set(sessionName, {
+        name: sessionName,
+        gpu,
+        startedAt: new Date().toISOString(),
+      });
+    }
   }
 
   async checkAuth(): Promise<AuthStatus> {
@@ -306,6 +325,8 @@ export class MockComputeProvider implements ComputeProvider {
     }
 
     this.sessions.delete(sessionName);
+    this.activeLoras.delete(sessionName);
+    this.loraJobSessions.delete(sessionName);
   }
 
   async runRemoteScript(
@@ -330,6 +351,12 @@ export class MockComputeProvider implements ComputeProvider {
     const isBackgroundService = opts.background === true || /\bnohup\b/.test(script);
 
     if (isBackgroundService) {
+      const loraMatch = script.match(/--lora-modules\s+'?([a-zA-Z0-9._-]+)=/);
+      if (loraMatch?.[1]) {
+        this.activeLoras.set(sessionName, loraMatch[1]);
+      } else if (script.includes("vllm.entrypoints.openai.api_server")) {
+        this.activeLoras.delete(sessionName);
+      }
       const line = `[mock:${sessionName}] background service started`;
       opts.onStdout?.(line);
       return {
@@ -338,6 +365,41 @@ export class MockComputeProvider implements ComputeProvider {
         stderr: "",
         durationMs: Date.now() - startMs,
       };
+    }
+
+    if (script.includes("/tmp/colab_forge_watchdog_deadline")) {
+      this.deadlineWrites.push({ sessionName, script });
+      return {
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+        durationMs: Date.now() - startMs,
+      };
+    }
+
+    if (script.includes("/tmp/colab_forge_worker.log")) {
+      const tailMatch = script.match(/tail\s+-n\s+(\d+)/);
+      const count = tailMatch?.[1] ? Number.parseInt(tailMatch[1], 10) : 120;
+      const custom = this.customWorkerLogs.get(sessionName);
+      const gpu = this.sessions.get(sessionName)?.gpu ?? "L4";
+      const defaultLogs = [
+        `[mock:${sessionName}] Starting Colab Forge worker on ${gpu}`,
+        `[mock:${sessionName}] Model weights loaded and ready`,
+        `[mock:${sessionName}] Uvicorn running on http://127.0.0.1:8090`,
+        `[mock:${sessionName}] GET /health 200 OK`,
+      ];
+      const source = custom ?? defaultLogs;
+      const sliced = count > 0 ? source.slice(-count) : source;
+      return {
+        exitCode: 0,
+        stdout: sliced.length > 0 ? `${sliced.join("\n")}\n` : "",
+        stderr: "",
+        durationMs: Date.now() - startMs,
+      };
+    }
+
+    if (script.includes("colab_forge_sft_lora.py") || script.includes("SFTTrainer")) {
+      this.loraJobSessions.add(sessionName);
     }
 
     const lines: string[] = [];
@@ -366,18 +428,51 @@ export class MockComputeProvider implements ComputeProvider {
 
   async uploadPath(sessionName: string, localPath: string, remotePath: string): Promise<void> {
     this.uploadedPaths.push({ sessionName, localPath, remotePath });
+    if (remotePath.includes("/lora/")) {
+      const loraName = path.posix.basename(remotePath.replace(/\/+$/, ""));
+      if (loraName) {
+        this.activeLoras.set(sessionName, loraName);
+      }
+    }
   }
 
-  async downloadPath(_sessionName: string, _remotePath: string, localPath: string): Promise<void> {
+  async downloadPath(sessionName: string, _remotePath: string, localPath: string): Promise<void> {
     await mkdir(localPath, { recursive: true });
-    await Promise.all([
+    const writes: Promise<void>[] = [
       writeFile(path.join(localPath, "model.pt"), Buffer.from("MOCK_PYTORCH_CHECKPOINT_V1\n")),
       writeFile(
         path.join(localPath, "metrics.json"),
         JSON.stringify({ final_loss: 0.42, steps: this.simulateTrainingSteps }, null, 2),
         "utf8",
       ),
-    ]);
+    ];
+
+    if (this.loraJobSessions.has(sessionName)) {
+      const adapterDir = path.join(localPath, "adapter");
+      await mkdir(adapterDir, { recursive: true });
+      writes.push(
+        writeFile(
+          path.join(adapterDir, "adapter_config.json"),
+          JSON.stringify(
+            {
+              peft_type: "LORA",
+              r: 16,
+              lora_alpha: 32,
+              base_model_name_or_path: "Qwen/Qwen2.5-3B-Instruct",
+            },
+            null,
+            2,
+          ),
+          "utf8",
+        ),
+        writeFile(
+          path.join(adapterDir, "adapter_model.safetensors"),
+          Buffer.from("MOCK_LORA_ADAPTER_WEIGHTS_V1\n"),
+        ),
+      );
+    }
+
+    await Promise.all(writes);
   }
 
   async openTunnel(
@@ -402,6 +497,8 @@ export class MockComputeProvider implements ComputeProvider {
       }
 
       if (method === "POST" && urlPath === "/_watchdog/touch") {
+        const body = await readJsonBody(req);
+        this.watchdogTouchCalls.push({ sessionName, body });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true }));
         return;
@@ -437,6 +534,52 @@ export class MockComputeProvider implements ComputeProvider {
           "Content-Length": String(wavBuffer.length),
         });
         res.end(wavBuffer);
+        return;
+      }
+
+      if (method === "POST" && urlPath === "/v1/audio/transcriptions") {
+        const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
+        let language = "en";
+        let responseFormat = "json";
+
+        if (contentType.includes("multipart/form-data")) {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) {
+            chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+          }
+          const rawStr = Buffer.concat(chunks).toString("latin1");
+          const langMatch = rawStr.match(/name="language"\r?\n\r?\n([^\r\n]+)/i);
+          if (langMatch?.[1]?.trim()) {
+            language = langMatch[1].trim();
+          }
+          const fmtMatch = rawStr.match(/name="response_format"\r?\n\r?\n([^\r\n]+)/i);
+          if (fmtMatch?.[1]?.trim()) {
+            responseFormat = fmtMatch[1].trim().toLowerCase();
+          }
+        } else {
+          const body = await readJsonBody(req);
+          if (typeof body.language === "string" && body.language.trim()) {
+            language = body.language.trim();
+          }
+          if (typeof body.response_format === "string" && body.response_format.trim()) {
+            responseFormat = body.response_format.trim().toLowerCase();
+          }
+        }
+
+        const text = "Mock transcription from Colab Forge GPU.";
+        if (responseFormat === "text") {
+          res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end(text);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            text,
+            language,
+            duration: 1.5,
+          }),
+        );
         return;
       }
 
@@ -517,6 +660,8 @@ export class MockComputeProvider implements ComputeProvider {
         const model = typeof body.model === "string" && body.model ? body.model : "mock-llm";
         const created = Math.floor(Date.now() / 1000);
         const id = `chatcmpl-mock-${created}`;
+        const activeLora = this.activeLoras.get(sessionName);
+        const replyTail = activeLora ? `from mock GPU (LoRA: ${activeLora})!` : "from mock GPU!";
 
         if (body.stream === true) {
           res.writeHead(200, {
@@ -538,7 +683,7 @@ export class MockComputeProvider implements ComputeProvider {
             object: "chat.completion.chunk",
             created,
             model,
-            choices: [{ index: 0, delta: { content: "from mock GPU!" }, finish_reason: "stop" }],
+            choices: [{ index: 0, delta: { content: replyTail }, finish_reason: "stop" }],
           };
           res.write(`data: ${JSON.stringify(chunk1)}\n\n`);
           res.write(`data: ${JSON.stringify(chunk2)}\n\n`);
@@ -559,7 +704,7 @@ export class MockComputeProvider implements ComputeProvider {
                 index: 0,
                 message: {
                   role: "assistant",
-                  content: "Hello from mock GPU!",
+                  content: `Hello ${replyTail}`,
                 },
                 finish_reason: "stop",
               },

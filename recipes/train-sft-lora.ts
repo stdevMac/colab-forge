@@ -4,12 +4,14 @@
 // causal language models with TRL SFTTrainer + PEFT, pre-flight JSONL validation,
 // and Python 3.13 / PyTorch 2.14 / CUDA 13.0 / transformers 5.x resilience.
 
-import { existsSync } from "node:fs";
+import { createReadStream, existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { assertSafeLocalPath } from "../src/core/path-safety.js";
 import {
+  type GpuTier,
   type JobMetricPoint,
   PreflightValidationError,
   type RecipeBuildContext,
@@ -23,6 +25,50 @@ import {
   shellQuote,
 } from "./shared/remote-watchdog.js";
 
+export interface CuratedSftModel {
+  id: string;
+  label: string;
+  license: string;
+  gated: boolean;
+  minVram4bitGb: number;
+  minVramBf16Gb: number;
+  recommendedGpu: GpuTier;
+  note: string;
+}
+
+export const CURATED_SFT_MODELS: readonly CuratedSftModel[] = [
+  {
+    id: "Qwen/Qwen2.5-3B-Instruct",
+    label: "Qwen 2.5 3B Instruct (Default)",
+    license: "Qwen",
+    gated: false,
+    minVram4bitGb: 6,
+    minVramBf16Gb: 10,
+    recommendedGpu: "T4",
+    note: "Live-verified default 3B QLoRA base fitting cleanly on T4/L4 (ungated).",
+  },
+  {
+    id: "Qwen/Qwen3-1.7B",
+    label: "Qwen 3 1.7B",
+    license: "Apache-2.0",
+    gated: false,
+    minVram4bitGb: 4,
+    minVramBf16Gb: 6,
+    recommendedGpu: "T4",
+    note: "Live-verified modern Qwen3 1.7B base for rapid T4 QLoRA/rsLoRA fine-tuning (Apache-2.0).",
+  },
+  {
+    id: "Qwen/Qwen2.5-0.5B-Instruct",
+    label: "Qwen 2.5 0.5B Instruct",
+    license: "Apache-2.0",
+    gated: false,
+    minVram4bitGb: 3,
+    minVramBf16Gb: 4,
+    recommendedGpu: "T4",
+    note: "Live-verified instant smoke-test & edge LoRA baseline for T4 (Apache-2.0, ungated).",
+  },
+];
+
 export const TrainSftLoraParamsSchema = z.object({
   model: z.string().min(1).default("Qwen/Qwen2.5-3B-Instruct"),
   dataset: z.string().min(1),
@@ -34,6 +80,8 @@ export const TrainSftLoraParamsSchema = z.object({
   learningRate: z.number().positive().default(2e-4),
   loraR: z.number().int().positive().default(16),
   loraAlpha: z.number().int().positive().default(32),
+  useRslora: z.boolean().default(false),
+  neftuneNoiseAlpha: z.number().min(0).max(20).optional(),
   use4bit: z.boolean().default(true),
   maxSeqLen: z.number().int().positive().default(1024),
   trustRemoteCode: z.boolean().default(false),
@@ -59,7 +107,22 @@ export interface JsonlValidationResult {
 }
 
 const MAX_LOCAL_DATASET_BYTES = 500 * 1024 * 1024;
+const MAX_WHOLE_JSON_PARSE_BYTES = 50 * 1024 * 1024;
 const LOCAL_DATASET_EXT_RE = /\.(jsonl|json|csv)$/i;
+const resolvedSftDatasetPaths = new WeakMap<object, string>();
+
+export function assertTrustRemoteCodeAllowed(trustRemoteCode: boolean): void {
+  if (trustRemoteCode && process.env.COLAB_FORGE_ALLOW_TRUST_REMOTE_CODE !== "1") {
+    throw new PreflightValidationError(
+      "trustRemoteCode=true is disabled by default for security. Set COLAB_FORGE_ALLOW_TRUST_REMOTE_CODE=1 on the server to explicitly opt in.",
+    );
+  }
+}
+
+function resolveRemoteDatasetPath(dataset: string, remoteWorkDir: string): string {
+  const filename = dataset.trim().toLowerCase().endsWith(".csv") ? "dataset.csv" : "dataset.jsonl";
+  return `${remoteWorkDir.replace(/\/+$/, "")}/${filename}`;
+}
 
 export function expandHomePath(filePath: string): string {
   const trimmed = filePath.trim();
@@ -170,8 +233,123 @@ function validateParsedRecordsArray(
   return { lineCount: records.length, format };
 }
 
+async function streamValidateJsonlFile(
+  realPath: string,
+  displayPath: string,
+  textField?: string,
+): Promise<JsonlValidationResult> {
+  const stream = createReadStream(realPath, { encoding: "utf8" });
+  const rl = createInterface({ input: stream, crlfDelay: Number.POSITIVE_INFINITY });
+  let lineNum = 0;
+  let lineCount = 0;
+  const formats = new Set<SingleRecordFormat>();
+
+  try {
+    for await (const rawLine of rl) {
+      lineNum += 1;
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        continue;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        throw new PreflightValidationError(
+          `Invalid JSON on line ${lineNum} of "${displayPath}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        throw new PreflightValidationError(
+          `Invalid dataset entry on line ${lineNum} of "${displayPath}": expected a JSON object.`,
+        );
+      }
+
+      const kind = classifyJsonlRecord(parsed as Record<string, unknown>, textField);
+      if (!kind) {
+        throw new PreflightValidationError(
+          `Invalid dataset fields on line ${lineNum} of "${displayPath}": expected ${expectedFieldsHint(textField)}.`,
+        );
+      }
+
+      formats.add(kind);
+      lineCount += 1;
+    }
+  } catch (err) {
+    if (err instanceof PreflightValidationError) {
+      throw err;
+    }
+    throw new PreflightValidationError(
+      `Cannot read dataset file "${displayPath}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+
+  if (lineCount === 0) {
+    throw new PreflightValidationError(`Dataset file is empty: "${displayPath}"`);
+  }
+
+  const format: JsonlDatasetFormat =
+    formats.size === 1 ? ([...formats][0] as SingleRecordFormat) : "mixed";
+
+  return { lineCount, format };
+}
+
+async function streamValidateCsvFile(
+  realPath: string,
+  displayPath: string,
+  textField?: string,
+): Promise<{ lineCount: number }> {
+  const stream = createReadStream(realPath, { encoding: "utf8" });
+  const rl = createInterface({ input: stream, crlfDelay: Number.POSITIVE_INFINITY });
+  let headerLine: string | null = null;
+  let dataRows = 0;
+
+  try {
+    for await (const rawLine of rl) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (headerLine === null) {
+        headerLine = trimmed;
+      } else {
+        dataRows += 1;
+      }
+    }
+  } catch (err) {
+    throw new PreflightValidationError(
+      `Cannot read dataset file "${displayPath}": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+
+  if (headerLine === null) {
+    throw new PreflightValidationError(`Dataset file is empty: "${displayPath}"`);
+  }
+  if (dataRows < 1) {
+    throw new PreflightValidationError(
+      `Dataset CSV file contains only a header row and no data rows: "${displayPath}"`,
+    );
+  }
+  if (textField) {
+    const headers = headerLine.split(",").map((col) => col.trim().replace(/^"(.*)"$/, "$1"));
+    if (!headers.includes(textField)) {
+      throw new PreflightValidationError(
+        `Dataset CSV file "${displayPath}" does not contain requested textField "${textField}" in header.`,
+      );
+    }
+  }
+  return { lineCount: dataRows };
+}
+
 /**
  * Validates a local JSONL or JSON array dataset file before provisioning any GPU.
+ * Streams JSONL files line-by-line via readline to avoid loading 500 MB files into RAM.
  * Throws PreflightValidationError (HTTP 400 / PREFLIGHT_FAILED) on any issue.
  */
 export async function validateJsonlDataset(
@@ -185,22 +363,26 @@ export async function validateJsonlDataset(
     label: "Dataset",
   });
 
-  let content: string;
-  try {
-    content = await readFile(safePath.realPath, "utf8");
-  } catch (err) {
-    throw new PreflightValidationError(
-      `Cannot read dataset file "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-
-  const trimmedAll = content.trim();
-  if (!trimmedAll) {
+  if (safePath.sizeBytes === 0) {
     throw new PreflightValidationError(`Dataset file is empty: "${filePath}"`);
   }
 
   const isJsonExt = filePath.trim().toLowerCase().endsWith(".json");
-  if (isJsonExt) {
+  if (isJsonExt && (safePath.sizeBytes ?? 0) <= MAX_WHOLE_JSON_PARSE_BYTES) {
+    let content: string;
+    try {
+      content = await readFile(safePath.realPath, "utf8");
+    } catch (err) {
+      throw new PreflightValidationError(
+        `Cannot read dataset file "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const trimmedAll = content.trim();
+    if (!trimmedAll) {
+      throw new PreflightValidationError(`Dataset file is empty: "${filePath}"`);
+    }
+
     try {
       const parsedWhole: unknown = JSON.parse(trimmedAll);
       if (Array.isArray(parsedWhole)) {
@@ -216,56 +398,11 @@ export async function validateJsonlDataset(
       if (err instanceof PreflightValidationError) {
         throw err;
       }
-      // Fall through to JSONL line-by-line parsing if someone stored JSONL with a .json extension.
+      // Fall through to streaming JSONL line-by-line parsing if someone stored JSONL with a .json extension.
     }
   }
 
-  const lines = content.split(/\r?\n/);
-  let lineCount = 0;
-  const formats = new Set<SingleRecordFormat>();
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const rawLine = lines[i] ?? "";
-    const trimmed = rawLine.trim();
-    if (!trimmed) {
-      continue;
-    }
-
-    const lineNum = i + 1;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch (err) {
-      throw new PreflightValidationError(
-        `Invalid JSON on line ${lineNum} of "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new PreflightValidationError(
-        `Invalid dataset entry on line ${lineNum} of "${filePath}": expected a JSON object.`,
-      );
-    }
-
-    const kind = classifyJsonlRecord(parsed as Record<string, unknown>, opts?.textField);
-    if (!kind) {
-      throw new PreflightValidationError(
-        `Invalid dataset fields on line ${lineNum} of "${filePath}": expected ${expectedFieldsHint(opts?.textField)}.`,
-      );
-    }
-
-    formats.add(kind);
-    lineCount += 1;
-  }
-
-  if (lineCount === 0) {
-    throw new PreflightValidationError(`Dataset file is empty: "${filePath}"`);
-  }
-
-  const format: JsonlDatasetFormat =
-    formats.size === 1 ? ([...formats][0] as SingleRecordFormat) : "mixed";
-
-  return { lineCount, format };
+  return streamValidateJsonlFile(safePath.realPath, filePath, opts?.textField);
 }
 
 function asFiniteNumber(value: unknown): number | undefined {
@@ -297,19 +434,18 @@ export function parseSftLoraProgressLine(
   }
 
   const step = asFiniteNumber(obj.step);
-  if (step === undefined) {
+  const loss = asFiniteNumber(obj.loss);
+  if (step === undefined || loss === undefined) {
     return null;
   }
 
-  const result: Partial<JobMetricPoint> & Record<string, unknown> = { step };
+  const result: Partial<JobMetricPoint> & Record<string, unknown> = { step, loss };
   const maxSteps = asFiniteNumber(obj.max_steps ?? obj.maxSteps);
-  const loss = asFiniteNumber(obj.loss);
   const lr = asFiniteNumber(obj.lr ?? obj.learning_rate);
   const epoch = asFiniteNumber(obj.epoch);
   const gpuMemGb = asFiniteNumber(obj.gpu_mem_gb ?? obj.gpuMemGb);
 
   if (maxSteps !== undefined) result.maxSteps = maxSteps;
-  if (loss !== undefined) result.loss = loss;
   if (lr !== undefined) result.lr = lr;
   if (epoch !== undefined) result.epoch = epoch;
   if (gpuMemGb !== undefined) result.gpuMemGb = gpuMemGb;
@@ -335,8 +471,8 @@ function resolvePushToHubConfig(params: TrainSftLoraParams): {
 
 function buildSftPythonScript(params: TrainSftLoraParams, ctx: RecipeBuildContext): string {
   const localDataset = isLocalDatasetPath(params.dataset);
-  const remoteDatasetPath = `${ctx.remoteWorkDir.replace(/\/+$/, "")}/dataset.jsonl`;
-  const datasetFormat = params.dataset.toLowerCase().endsWith(".csv") ? "csv" : "json";
+  const remoteDatasetPath = resolveRemoteDatasetPath(params.dataset, ctx.remoteWorkDir);
+  const datasetFormat = params.dataset.trim().toLowerCase().endsWith(".csv") ? "csv" : "json";
   const hubCfg = resolvePushToHubConfig(params);
 
   const config = {
@@ -352,6 +488,8 @@ function buildSftPythonScript(params: TrainSftLoraParams, ctx: RecipeBuildContex
     learning_rate: params.learningRate,
     lora_r: params.loraR,
     lora_alpha: params.loraAlpha,
+    use_rslora: params.useRslora,
+    neftune_noise_alpha: params.neftuneNoiseAlpha ?? null,
     use_4bit: params.use4bit,
     max_seq_len: params.maxSeqLen,
     trust_remote_code: params.trustRemoteCode,
@@ -576,14 +714,17 @@ def _normalize_example(example):
 if "text" not in dataset.column_names or (custom_text_field and custom_text_field != "text"):
     dataset = dataset.map(_normalize_example, remove_columns=dataset.column_names)
 
-lora_config = LoraConfig(
-    r=CFG["lora_r"],
-    lora_alpha=CFG["lora_alpha"],
-    lora_dropout=0.05,
-    bias="none",
-    task_type="CAUSAL_LM",
-    target_modules="all-linear",
-)
+lora_kwargs = {
+    "r": CFG["lora_r"],
+    "lora_alpha": CFG["lora_alpha"],
+    "lora_dropout": 0.05,
+    "bias": "none",
+    "task_type": "CAUSAL_LM",
+    "target_modules": "all-linear",
+}
+if CFG.get("use_rslora") and "use_rslora" in _get_param_names(LoraConfig.__init__):
+    lora_kwargs["use_rslora"] = True
+lora_config = LoraConfig(**lora_kwargs)
 
 sft_sig = _get_param_names(SFTConfig.__init__) | _get_param_names(TrainingArguments.__init__)
 sft_accepts_var_kw = _supports_var_keyword(SFTConfig.__init__) and _supports_var_keyword(
@@ -608,6 +749,14 @@ sft_kwargs = {
 }
 if "gradient_checkpointing_kwargs" in sft_sig:
     sft_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+if "disable_tqdm" in sft_sig:
+    sft_kwargs["disable_tqdm"] = True
+if (
+    CFG.get("neftune_noise_alpha") is not None
+    and float(CFG["neftune_noise_alpha"]) > 0
+    and "neftune_noise_alpha" in sft_sig
+):
+    sft_kwargs["neftune_noise_alpha"] = float(CFG["neftune_noise_alpha"])
 if should_save_checkpoints:
     sft_kwargs["save_steps"] = max(10, int(CFG["max_steps"]) // 2)
 
@@ -640,7 +789,7 @@ step_history = []
 
 class JsonProgressCallback(TrainerCallback):
     def on_log(self, args, state, control, logs=None, **kwargs):
-        if not logs:
+        if not logs or "loss" not in logs:
             return
         gpu_mem_gb = round(torch.cuda.memory_allocated() / (1024 ** 3), 3) if has_cuda else 0.0
         payload = {
@@ -648,9 +797,8 @@ class JsonProgressCallback(TrainerCallback):
             "step": int(state.global_step),
             "max_steps": int(state.max_steps or CFG["max_steps"]),
             "gpu_mem_gb": gpu_mem_gb,
+            "loss": float(logs["loss"]),
         }
-        if "loss" in logs:
-            payload["loss"] = float(logs["loss"])
         if "learning_rate" in logs:
             payload["lr"] = float(logs["learning_rate"])
         if "epoch" in logs and logs["epoch"] is not None:
@@ -765,6 +913,8 @@ export const trainSftLoraRecipe = defineRecipe({
   remoteOutputDir: "/content/output",
 
   async preflight(params): Promise<void> {
+    assertTrustRemoteCodeAllowed(params.trustRemoteCode);
+
     if (!isLocalDatasetPath(params.dataset)) {
       return;
     }
@@ -777,45 +927,26 @@ export const trainSftLoraRecipe = defineRecipe({
     });
 
     if (params.dataset.trim().toLowerCase().endsWith(".csv")) {
-      const text = await readFile(safePath.realPath, "utf8");
-      const nonEmptyLines = text
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0);
-      if (nonEmptyLines.length === 0) {
-        throw new PreflightValidationError(`Dataset file is empty: "${params.dataset}"`);
-      }
-      if (nonEmptyLines.length < 2) {
-        throw new PreflightValidationError(
-          `Dataset CSV file contains only a header row and no data rows: "${params.dataset}"`,
-        );
-      }
-      if (params.textField) {
-        const headers = (nonEmptyLines[0] ?? "")
-          .split(",")
-          .map((col) => col.trim().replace(/^"(.*)"$/, "$1"));
-        if (!headers.includes(params.textField)) {
-          throw new PreflightValidationError(
-            `Dataset CSV file "${params.dataset}" does not contain requested textField "${params.textField}" in header.`,
-          );
-        }
-      }
+      await streamValidateCsvFile(safePath.realPath, params.dataset, params.textField);
+      resolvedSftDatasetPaths.set(params, safePath.realPath);
       return;
     }
 
     await validateJsonlDataset(params.dataset, {
       ...(params.textField ? { textField: params.textField } : {}),
     });
+    resolvedSftDatasetPaths.set(params, safePath.realPath);
   },
 
   getUploadSpecs(params, ctx): RecipeUploadSpec[] {
     if (!isLocalDatasetPath(params.dataset)) {
       return [];
     }
-    const remoteDatasetPath = `${ctx.remoteWorkDir.replace(/\/+$/, "")}/dataset.jsonl`;
-    const localPath = params.dataset.trim().startsWith("~")
-      ? expandHomePath(params.dataset)
-      : params.dataset;
+    const remoteDatasetPath = resolveRemoteDatasetPath(params.dataset, ctx.remoteWorkDir);
+    const preflightedRealPath = resolvedSftDatasetPaths.get(params);
+    const localPath =
+      preflightedRealPath ??
+      (params.dataset.trim().startsWith("~") ? expandHomePath(params.dataset) : params.dataset);
     return [
       {
         localPath,
@@ -849,6 +980,7 @@ export const trainSftLoraRecipe = defineRecipe({
   },
 
   buildRunScript(params, ctx): string {
+    assertTrustRemoteCodeAllowed(params.trustRemoteCode);
     const env: Record<string, string> = {
       ...(ctx.env ?? {}),
       PYTHONUNBUFFERED: "1",

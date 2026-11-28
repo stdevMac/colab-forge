@@ -10,6 +10,7 @@ use serde::Deserialize;
 use crate::supervisor::Status as DaemonStatus;
 
 pub const POLL_EVERY: Duration = Duration::from_secs(5);
+const TRAY_FETCH_READ_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +24,10 @@ pub struct SessionSummary {
     pub last_activity_at: String,
     #[serde(default)]
     pub idle_timeout_sec: f64,
+    #[serde(default)]
+    pub idle_deadline_at: Option<String>,
+    #[serde(default)]
+    pub in_flight_requests: Option<u32>,
     #[serde(default)]
     pub estimated_cu_spent: f64,
 }
@@ -117,7 +122,13 @@ pub fn parse_stop_all_response(raw: &str) -> Option<StopAllResponse> {
 
 /// Poll `GET http://127.0.0.1:<port>/api/tray-summary`.
 pub fn fetch_tray_summary(port: u16) -> Option<TraySummary> {
-    let raw = http_request(port, "GET", "/api/tray-summary", None, Duration::from_secs(3))?;
+    let raw = http_request(
+        port,
+        "GET",
+        "/api/tray-summary",
+        None,
+        TRAY_FETCH_READ_TIMEOUT,
+    )?;
     parse_tray_summary_response(&raw)
 }
 
@@ -282,9 +293,15 @@ pub fn format_summary_line(summary: &TraySummary, now_unix_secs: i64) -> String 
 
         parts.push(format!("{:.2} CU/hr", summary.burn_rate_cu_hr));
 
+        let any_busy = summary.sessions.iter().any(|s| {
+            matches!(s.status.as_str(), "ready" | "provisioning" | "bootstrapping")
+                && s.in_flight_requests.unwrap_or(0) > 0
+        });
         if let Some(remaining_secs) = shortest_idle_remaining_secs(&summary.sessions, now_unix_secs)
         {
             parts.push(format_countdown(remaining_secs));
+        } else if any_busy {
+            parts.push("busy".to_string());
         }
         if orphans > 0 {
             parts.push(format_orphans_badge(orphans));
@@ -323,11 +340,21 @@ fn shortest_idle_remaining_secs(sessions: &[SessionSummary], now_unix_secs: i64)
         .iter()
         .filter(|s| {
             matches!(s.status.as_str(), "ready" | "provisioning" | "bootstrapping")
-                && s.idle_timeout_sec > 0.0
+                && s.in_flight_requests.unwrap_or(0) == 0
         })
         .filter_map(|s| {
-            let last_activity = parse_iso8601_utc(&s.last_activity_at)?;
-            let expires_at = last_activity + s.idle_timeout_sec.round() as i64;
+            let expires_at = s
+                .idle_deadline_at
+                .as_deref()
+                .and_then(parse_iso8601_utc)
+                .or_else(|| {
+                    if s.idle_timeout_sec > 0.0 {
+                        let last_activity = parse_iso8601_utc(&s.last_activity_at)?;
+                        Some(last_activity + s.idle_timeout_sec.round() as i64)
+                    } else {
+                        None
+                    }
+                })?;
             Some((expires_at - now_unix_secs).max(0))
         })
         .min()
@@ -484,6 +511,8 @@ mod tests {
                     status: "ready".into(),
                     last_activity_at: "2026-11-26T12:00:00.000Z".into(),
                     idle_timeout_sec: 600.0,
+                    idle_deadline_at: None,
+                    in_flight_requests: None,
                     estimated_cu_spent: 0.2,
                 },
                 SessionSummary {
@@ -494,6 +523,8 @@ mod tests {
                     status: "ready".into(),
                     last_activity_at: "2026-11-26T12:04:00.000Z".into(),
                     idle_timeout_sec: 600.0,
+                    idle_deadline_at: None,
+                    in_flight_requests: None,
                     estimated_cu_spent: 0.1,
                 },
             ],
@@ -641,6 +672,117 @@ mod tests {
         assert_eq!(
             format_stop_all_label(Some(&err_with_orphan)),
             "Stop All GPUs (⚠ 1 orphan)"
+        );
+    }
+
+    #[test]
+    fn prefers_idle_deadline_at_and_handles_in_flight_requests() {
+        assert_eq!(TRAY_FETCH_READ_TIMEOUT, Duration::from_secs(8));
+
+        let now = parse_iso8601_utc("2026-11-26T12:05:00.000Z").unwrap();
+
+        // Extended session: lastActivityAt + idleTimeoutSec would be 12:10 (5m left),
+        // but idleDeadlineAt is 12:20 (15m left).
+        let extended = parse_tray_summary_response(&http_ok(
+            r#"{
+              "status": "active",
+              "balanceCu": 990.0,
+              "burnRateCuHr": 2.33,
+              "activeSessionsCount": 1,
+              "activeJobsCount": 0,
+              "sessions": [
+                {
+                  "name": "cf-llm-1",
+                  "recipeId": "llm-serve",
+                  "kind": "service",
+                  "gpu": "L4",
+                  "status": "ready",
+                  "lastActivityAt": "2026-11-26T12:00:00.000Z",
+                  "idleTimeoutSec": 600,
+                  "idleDeadlineAt": "2026-11-26T12:20:00.000Z",
+                  "inFlightRequests": 0,
+                  "estimatedCuSpent": 0.2
+                }
+              ],
+              "checkedAt": "2026-11-26T12:05:00.000Z"
+            }"#,
+        ))
+        .expect("extended summary");
+        assert_eq!(
+            extended.sessions[0].idle_deadline_at.as_deref(),
+            Some("2026-11-26T12:20:00.000Z")
+        );
+        assert_eq!(extended.sessions[0].in_flight_requests, Some(0));
+        assert_eq!(
+            format_summary_line(&extended, now),
+            "Active · 1 GPU · 2.33 CU/hr · 15m left"
+        );
+
+        // Session with inFlightRequests > 0 and an expired idleDeadlineAt shows "busy" instead of "<1m left".
+        let busy = parse_tray_summary_response(&http_ok(
+            r#"{
+              "status": "active",
+              "balanceCu": 990.0,
+              "burnRateCuHr": 2.33,
+              "activeSessionsCount": 1,
+              "activeJobsCount": 0,
+              "sessions": [
+                {
+                  "name": "cf-llm-1",
+                  "recipeId": "llm-serve",
+                  "kind": "service",
+                  "gpu": "L4",
+                  "status": "ready",
+                  "lastActivityAt": "2026-11-26T11:50:00.000Z",
+                  "idleTimeoutSec": 600,
+                  "idleDeadlineAt": "2026-11-26T12:00:00.000Z",
+                  "inFlightRequests": 2,
+                  "estimatedCuSpent": 0.4
+                }
+              ],
+              "checkedAt": "2026-11-26T12:05:00.000Z"
+            }"#,
+        ))
+        .expect("busy summary");
+        assert_eq!(
+            shortest_idle_remaining_secs(&busy.sessions, now),
+            None
+        );
+        assert_eq!(
+            format_summary_line(&busy, now),
+            "Active · 1 GPU · 2.33 CU/hr · busy"
+        );
+
+        // Mixed sessions: one busy (expired) and one idle with 7m remaining shows 7m left.
+        let mixed = TraySummary {
+            status: "active".into(),
+            balance_cu: 980.0,
+            burn_rate_cu_hr: 4.66,
+            active_sessions_count: 2,
+            active_jobs_count: 0,
+            orphans_count: None,
+            usage_error: None,
+            sessions: vec![
+                busy.sessions[0].clone(),
+                SessionSummary {
+                    name: "cf-tts-1".into(),
+                    recipe_id: "voice-tts".into(),
+                    kind: "service".into(),
+                    gpu: "T4".into(),
+                    status: "ready".into(),
+                    last_activity_at: "2026-11-26T12:02:00.000Z".into(),
+                    idle_timeout_sec: 600.0,
+                    idle_deadline_at: Some("not-a-timestamp".into()),
+                    in_flight_requests: Some(0),
+                    estimated_cu_spent: 0.1,
+                },
+            ],
+            checked_at: "2026-11-26T12:05:00.000Z".into(),
+        };
+        // Unparseable idleDeadlineAt falls back cleanly to lastActivityAt (12:02) + 600s = 12:12 -> 7m left
+        assert_eq!(
+            format_summary_line(&mixed, now),
+            "Active · 2 GPUs · 4.66 CU/hr · 7m left"
         );
     }
 }

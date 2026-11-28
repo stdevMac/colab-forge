@@ -11,6 +11,7 @@ import { runStatusCommand } from "./cli/status.js";
 import { runStopCommand } from "./cli/stop.js";
 import { runTrainCommand } from "./cli/train.js";
 import { runUpCommand } from "./cli/up.js";
+import { getAppVersion } from "./http/version.js";
 
 const MAIN_HELP = `colab-forge — On-demand GPU orchestration on Google Colab CLI
 
@@ -23,7 +24,7 @@ Commands:
   dashboard [--port 7860]         Open (or --print) the Web Studio dashboard URL
   status [--port 7860]            Show live CU balance, active GPUs, and recent jobs
   recipes                         List built-in and user YAML recipes
-  generate <image|speech|transcribe|chat>  Run GenAI inference via the local gateway
+  generate <image|speech|transcribe|chat|music|video|vision|embed>  Run GenAI inference via the local gateway
   train <lora|script> [options]   Run a LoRA fine-tuning or custom Python training job
   jobs <list|status|logs|cancel>  Inspect or cancel training jobs (offline fallback supported)
   up <recipe> [options]           Start an on-demand GPU service recipe
@@ -45,7 +46,7 @@ async function main(argv: string[]): Promise<number> {
   }
 
   if (command === "-v" || command === "--version") {
-    console.log("colab-forge 0.1.0");
+    console.log(`colab-forge ${getAppVersion()}`);
     return 0;
   }
 

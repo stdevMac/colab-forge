@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   access,
   chmod,
@@ -9,16 +10,21 @@ import {
   readFile,
   readdir,
   realpath,
+  rename,
   rm,
   stat,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { Transform } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
+import { createGunzip } from "node:zlib";
 import { execa } from "execa";
 import type { Logger } from "pino";
+import { assertSafeLocalPath } from "../core/path-safety.js";
 import {
   type AccountUsage,
   type AuthStatus,
@@ -71,6 +77,10 @@ export interface ColabCliProviderOptions {
   configDir?: string;
   colabBin?: string;
   sshBin?: string;
+  /** Override SSH ControlMaster socket directory (primarily for tests). */
+  controlDir?: string;
+  /** Override SSH tunnel readiness timeout in ms (primarily for tests). */
+  tunnelReadyTimeoutMs?: number;
   defaultHighMem?: boolean;
   enableCaffeinate?: boolean;
   logger?: ProviderLogger;
@@ -102,6 +112,42 @@ const ORPHAN_ID_RE = /^[a-zA-Z0-9._:-]+$/;
 const COLAB_QUICK_TIMEOUT_MS = 45_000;
 const COLAB_PROVISION_TIMEOUT_MS = 120_000;
 const MAX_RECONNECT_ATTEMPTS = 3;
+const MAX_STREAM_LINE_CHARS = 64 * 1024;
+const MAX_STREAM_TAIL_CHARS = 64 * 1024;
+const MAX_PIPE_STDERR_CHARS = 64 * 1024;
+const DEFAULT_TRANSFER_TIMEOUT_MS = 30 * 60 * 1000;
+const DEFAULT_MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024 * 1024;
+const MAX_EXTRACTED_FILES = 50_000;
+
+export const DEFAULT_SSH_CONTROL_DIR =
+  process.platform === "win32"
+    ? path.join(os.tmpdir(), "cf-ssh")
+    : `/tmp/cf-ssh-${typeof process.getuid === "function" ? process.getuid() : process.pid}`;
+
+/**
+ * Builds a short, deterministic OpenSSH ControlPath socket path (< 80 chars for
+ * macOS's 104-byte Unix `sun_path` limit) under `/tmp/cf-ssh/`.
+ */
+export function buildControlSocketPath(
+  sessionName: string,
+  configDir: string,
+  controlDir = DEFAULT_SSH_CONTROL_DIR,
+): string {
+  const hash = createHash("sha256")
+    .update(`${configDir}:${sessionName}`)
+    .digest("hex")
+    .slice(0, 12);
+  return path.join(controlDir, `cf-ssh-${hash}.sock`);
+}
+
+function assertNoControlNewlines(value: string, label: string): void {
+  if (/[\r\n\0]/.test(value)) {
+    throw new ProviderError(`${label} contains invalid newline or NUL characters.`, {
+      code: "BAD_REQUEST",
+      retryable: false,
+    });
+  }
+}
 
 export function assertValidSessionName(sessionName: string): void {
   if (!SESSION_NAME_RE.test(sessionName)) {
@@ -430,6 +476,13 @@ export function buildProvisionArgs(
   gpu: GpuTier,
   opts: { configPath: string; highMem?: boolean },
 ): string[] {
+  assertValidSessionName(sessionName);
+  if (!(GPU_TIERS as readonly string[]).includes(gpu)) {
+    throw new ProviderError(
+      `Invalid GPU tier "${String(gpu)}". Expected one of: ${GPU_TIERS.join(", ")}.`,
+      { code: "BAD_REQUEST", retryable: false },
+    );
+  }
   const args = ["--config", opts.configPath, "new", "-s", sessionName];
   if (gpu !== "CPU") {
     args.push("--gpu", gpu);
@@ -529,27 +582,65 @@ function buildSshEnv(
   };
 }
 
-function attachLineReader(
+function appendTail(current: string, chunk: string, maxChars: number): string {
+  const combined = current + chunk;
+  return combined.length > maxChars ? combined.slice(-maxChars) : combined;
+}
+
+export function attachLineReader(
   stream: NodeJS.ReadableStream | null,
   onLine: (line: string) => void,
+  maxLineChars = MAX_STREAM_LINE_CHARS,
 ): void {
   if (!stream) return;
   let buffer = "";
+  let droppingUntilBreak = false;
+
   stream.on("data", (chunk: Buffer | string) => {
-    buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    let idx = buffer.indexOf("\n");
-    while (idx !== -1) {
-      const line = buffer.slice(0, idx).replace(/\r$/, "");
-      onLine(line);
-      buffer = buffer.slice(idx + 1);
-      idx = buffer.indexOf("\n");
+    const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    let start = 0;
+
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code === 10 || code === 13) {
+        if (droppingUntilBreak) {
+          droppingUntilBreak = false;
+          buffer = "";
+        } else {
+          const piece = text.slice(start, i);
+          const full = buffer.length > 0 ? buffer + piece : piece;
+          buffer = "";
+          if (full.length > 0 || code === 10) {
+            onLine(full.length > maxLineChars ? full.slice(0, maxLineChars) : full);
+          }
+        }
+        // Treat CRLF as a single line break.
+        if (code === 13 && i + 1 < text.length && text.charCodeAt(i + 1) === 10) {
+          i += 1;
+        }
+        start = i + 1;
+      }
+    }
+
+    if (start < text.length && !droppingUntilBreak) {
+      const rem = text.slice(start);
+      if (buffer.length + rem.length >= maxLineChars) {
+        const capped = (buffer + rem).slice(0, maxLineChars);
+        buffer = "";
+        droppingUntilBreak = true;
+        onLine(capped);
+      } else {
+        buffer += rem;
+      }
     }
   });
+
   stream.on("end", () => {
-    const remaining = buffer.replace(/\r$/, "");
-    if (remaining.length > 0) {
-      onLine(remaining);
+    if (!droppingUntilBreak && buffer.length > 0) {
+      onLine(buffer);
     }
+    buffer = "";
+    droppingUntilBreak = false;
   });
 }
 
@@ -558,15 +649,37 @@ async function defaultExecFn(
   args: string[],
   options: ExecCallOptions = {},
 ): Promise<ExecResult> {
+  const hasStreamCallbacks = Boolean(options.onStdoutLine || options.onStderrLine);
   const subprocess = execa(command, args, {
     env: options.env,
     ...(options.input !== undefined
       ? { input: options.input, stdio: ["pipe", "pipe", "pipe"] as const }
       : { stdio: ["ignore", "pipe", "pipe"] as const }),
+    ...(hasStreamCallbacks ? { buffer: false } : {}),
     timeout: options.timeoutMs,
     cancelSignal: options.signal,
     reject: false,
   });
+
+  let stdoutTail = "";
+  let stderrTail = "";
+
+  if (hasStreamCallbacks) {
+    subprocess.stdout?.on("data", (chunk: Buffer | string) => {
+      stdoutTail = appendTail(
+        stdoutTail,
+        typeof chunk === "string" ? chunk : chunk.toString("utf8"),
+        MAX_STREAM_TAIL_CHARS,
+      );
+    });
+    subprocess.stderr?.on("data", (chunk: Buffer | string) => {
+      stderrTail = appendTail(
+        stderrTail,
+        typeof chunk === "string" ? chunk : chunk.toString("utf8"),
+        MAX_STREAM_TAIL_CHARS,
+      );
+    });
+  }
 
   if (options.onStdoutLine) {
     attachLineReader(subprocess.stdout, options.onStdoutLine);
@@ -591,8 +704,8 @@ async function defaultExecFn(
     }
     return {
       exitCode: res.exitCode ?? 1,
-      stdout: typeof res.stdout === "string" ? res.stdout : "",
-      stderr: typeof res.stderr === "string" ? res.stderr : "",
+      stdout: hasStreamCallbacks ? stdoutTail : typeof res.stdout === "string" ? res.stdout : "",
+      stderr: hasStreamCallbacks ? stderrTail : typeof res.stderr === "string" ? res.stderr : "",
     };
   } catch (err) {
     if (err instanceof ProviderError) throw err;
@@ -678,10 +791,23 @@ async function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> 
   });
 }
 
-async function runPipedProcesses(
+export interface PipedProcessOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  maxBytes?: number;
+  /** When true, gunzips `src.stdout` in-process and enforces `maxBytes` on the decompressed byte count. */
+  gunzip?: boolean;
+}
+
+export async function runPipedProcesses(
   src: { command: string; args: string[]; env?: Record<string, string | undefined> },
   dst: { command: string; args: string[]; env?: Record<string, string | undefined> },
+  opts: PipedProcessOptions = {},
 ): Promise<void> {
+  if (opts.signal?.aborted) {
+    throw new ProviderError("Transfer cancelled", { code: "CANCELLED", retryable: false });
+  }
+
   return new Promise<void>((resolve, reject) => {
     const srcProc = spawn(src.command, src.args, {
       env: src.env as NodeJS.ProcessEnv,
@@ -695,15 +821,118 @@ async function runPipedProcesses(
     let srcStderr = "";
     let dstStderr = "";
     let settled = false;
+    let totalBytes = 0;
+    let timeoutHandle: NodeJS.Timeout | null = null;
+
+    const killChild = (proc: ChildProcess) => {
+      if (proc.exitCode !== null || proc.killed) return;
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        // Ignore.
+      }
+      const forceTimer = setTimeout(() => {
+        if (proc.exitCode === null) {
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // Ignore.
+          }
+        }
+      }, 1_000);
+      forceTimer.unref();
+    };
+
+    const cleanup = () => {
+      if (timeoutHandle !== null) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = null;
+      }
+      if (opts.signal) {
+        opts.signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killChild(srcProc);
+      killChild(dstProc);
+      reject(err);
+    };
+
+    const onAbort = () => {
+      fail(new ProviderError("Transfer cancelled", { code: "CANCELLED", retryable: false }));
+    };
+
+    if (opts.signal) {
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    if (opts.timeoutMs !== undefined && opts.timeoutMs > 0) {
+      timeoutHandle = setTimeout(() => {
+        fail(
+          new ProviderError(`Transfer timed out after ${opts.timeoutMs}ms`, {
+            code: "TIMEOUT",
+            retryable: true,
+          }),
+        );
+      }, opts.timeoutMs);
+      timeoutHandle.unref();
+    }
 
     srcProc.stderr.on("data", (chunk: Buffer) => {
-      srcStderr += chunk.toString("utf8");
+      srcStderr = appendTail(srcStderr, chunk.toString("utf8"), MAX_PIPE_STDERR_CHARS);
     });
     dstProc.stderr.on("data", (chunk: Buffer) => {
-      dstStderr += chunk.toString("utf8");
+      dstStderr = appendTail(dstStderr, chunk.toString("utf8"), MAX_PIPE_STDERR_CHARS);
     });
 
-    srcProc.stdout.pipe(dstProc.stdin);
+    const gunzipStream = opts.gunzip ? createGunzip() : null;
+    if (gunzipStream) {
+      gunzipStream.on("error", (err) => {
+        fail(
+          new ProviderError(`Decompression failed during transfer: ${err.message}`, {
+            code: "TRANSFER_FAILED",
+            retryable: false,
+            cause: err,
+          }),
+        );
+      });
+    }
+
+    const upstream: NodeJS.ReadableStream = gunzipStream
+      ? srcProc.stdout.pipe(gunzipStream)
+      : srcProc.stdout;
+
+    if (opts.maxBytes !== undefined && opts.maxBytes > 0) {
+      const limitBytes = opts.maxBytes;
+      const byteKind = opts.gunzip ? "decompressed " : "";
+      const limiter = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          totalBytes += chunk.length;
+          if (totalBytes > limitBytes) {
+            const err = new ProviderError(
+              `Transfer exceeded maximum allowed ${byteKind}size (${limitBytes} bytes).`,
+              { code: "TRANSFER_FAILED", retryable: false },
+            );
+            gunzipStream?.destroy();
+            fail(err);
+            callback(err);
+            return;
+          }
+          callback(null, chunk);
+        },
+      });
+      limiter.on("error", () => {
+        // Error already forwarded via fail().
+      });
+      upstream.pipe(limiter).pipe(dstProc.stdin);
+    } else {
+      upstream.pipe(dstProc.stdin);
+    }
+
     dstProc.stdin.on("error", () => {
       // Ignore EPIPE if destination closes early; exit code check reports the real error.
     });
@@ -711,17 +940,10 @@ async function runPipedProcesses(
     let srcCode: number | null = null;
     let dstCode: number | null = null;
 
-    const fail = (err: unknown) => {
-      if (settled) return;
-      settled = true;
-      srcProc.kill("SIGTERM");
-      dstProc.kill("SIGTERM");
-      reject(err);
-    };
-
     const maybeFinish = () => {
       if (settled || srcCode === null || dstCode === null) return;
       settled = true;
+      cleanup();
       if (srcCode === 0 && dstCode === 0) {
         resolve();
       } else {
@@ -763,10 +985,15 @@ async function runPipedProcesses(
   });
 }
 
-async function sanitizeExtractedTree(rootDir: string): Promise<void> {
+export async function sanitizeExtractedTree(
+  rootDir: string,
+  opts?: { maxFiles?: number },
+): Promise<void> {
   const realRoot = await realpath(rootDir);
   const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+  const maxFiles = opts?.maxFiles ?? MAX_EXTRACTED_FILES;
   const violations: string[] = [];
+  let fileCount = 0;
 
   async function walk(currentDir: string): Promise<void> {
     const names = await readdir(currentDir);
@@ -800,7 +1027,18 @@ async function sanitizeExtractedTree(rootDir: string): Promise<void> {
 
       if (st.isDirectory()) {
         await walk(fullPath);
-      } else if (!st.isFile()) {
+      } else if (st.isFile()) {
+        if (st.nlink > 1) {
+          await rm(fullPath, { force: true }).catch(() => undefined);
+          violations.push(`hardlink entry not allowed (nlink=${st.nlink}): ${fullPath}`);
+          continue;
+        }
+        fileCount += 1;
+        if (fileCount > maxFiles) {
+          violations.push(`archive exceeded maximum file count (${maxFiles})`);
+          return;
+        }
+      } else {
         await rm(fullPath, { recursive: true, force: true }).catch(() => undefined);
         violations.push(`unsupported entry type: ${fullPath}`);
       }
@@ -817,10 +1055,27 @@ async function sanitizeExtractedTree(rootDir: string): Promise<void> {
   }
 }
 
-async function copyVerifiedTree(srcRoot: string, dstRoot: string): Promise<void> {
+export async function copyVerifiedTree(srcRoot: string, dstRoot: string): Promise<void> {
   const realSrcRoot = await realpath(srcRoot);
   const realDstRoot = await realpath(dstRoot);
   const dstPrefix = realDstRoot.endsWith(path.sep) ? realDstRoot : `${realDstRoot}${path.sep}`;
+
+  async function assertDstNotSymlink(dstPath: string): Promise<void> {
+    try {
+      const dstStat = await lstat(dstPath);
+      if (dstStat.isSymbolicLink()) {
+        throw new ProviderError(`Refused to write through existing symlink target: ${dstPath}`, {
+          code: "TRANSFER_FAILED",
+          retryable: false,
+        });
+      }
+    } catch (err) {
+      if (err instanceof ProviderError) throw err;
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+  }
 
   async function walk(currentSrc: string, currentDst: string): Promise<void> {
     const names = await readdir(currentSrc);
@@ -833,12 +1088,22 @@ async function copyVerifiedTree(srcRoot: string, dstRoot: string): Promise<void>
           retryable: false,
         });
       }
+      await assertDstNotSymlink(dstPath);
       const st = await lstat(srcPath);
       if (st.isDirectory()) {
         await mkdir(dstPath, { recursive: true });
         await walk(srcPath, dstPath);
       } else if (st.isFile()) {
-        await copyFile(srcPath, dstPath);
+        try {
+          await rename(srcPath, dstPath);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === "EXDEV" || code === "EPERM" || code === "EACCES") {
+            await copyFile(srcPath, dstPath);
+          } else {
+            throw err;
+          }
+        }
       }
     }
   }
@@ -863,24 +1128,36 @@ export class ColabCliProvider implements ComputeProvider {
   private readonly logger?: ProviderLogger;
   private readonly execFn: ExecFn;
   private readonly retryDelaysMs: number[];
+  private readonly tunnelReadyTimeoutMs: number;
 
   private readonly activeSessions = new Map<string, GpuTier>();
   private readonly activeTunnels = new Map<string, Set<TunnelHandle>>();
+  private controlDir = DEFAULT_SSH_CONTROL_DIR;
   private caffeinateProc: ChildProcess | null = null;
 
   constructor(options: ColabCliProviderOptions = {}) {
-    this.configDir = path.resolve(
-      expandHome(options.configDir ?? path.join(os.homedir(), ".config", "colab-forge")),
-    );
+    const rawConfigDir = options.configDir ?? path.join(os.homedir(), ".config", "colab-forge");
+    const rawColabBin = options.colabBin ?? process.env.COLAB_BIN ?? "colab";
+    const rawSshBin = options.sshBin ?? process.env.SSH_BIN ?? "ssh";
+    assertNoControlNewlines(rawConfigDir, "configDir");
+    assertNoControlNewlines(rawColabBin, "colabBin");
+    assertNoControlNewlines(rawSshBin, "sshBin");
+    if (options.controlDir !== undefined) {
+      assertNoControlNewlines(options.controlDir, "controlDir");
+      this.controlDir = path.resolve(expandHome(options.controlDir));
+    }
+
+    this.configDir = path.resolve(expandHome(rawConfigDir));
     this.sessionsJsonPath = path.join(this.configDir, "sessions.json");
     this.sshKeyPath = path.join(this.configDir, "id_ed25519");
-    this.colabBin = options.colabBin ?? process.env.COLAB_BIN ?? "colab";
-    this.sshBin = options.sshBin ?? process.env.SSH_BIN ?? "ssh";
+    this.colabBin = rawColabBin;
+    this.sshBin = rawSshBin;
     this.defaultHighMem = options.defaultHighMem ?? false;
     this.enableCaffeinate = options.enableCaffeinate ?? true;
     this.logger = options.logger;
     this.execFn = options.execFn ?? defaultExecFn;
     this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_WAIT_DELAYS_MS;
+    this.tunnelReadyTimeoutMs = options.tunnelReadyTimeoutMs ?? 30_000;
   }
 
   private async runColab(args: string[], options: ExecCallOptions = {}): Promise<ExecResult> {
@@ -948,8 +1225,121 @@ export class ColabCliProvider implements ComputeProvider {
     return false;
   }
 
+  getControlSocketPath(sessionName: string): string {
+    assertValidSessionName(sessionName);
+    return buildControlSocketPath(sessionName, this.configDir, this.controlDir);
+  }
+
+  adoptSession(sessionName: string, gpu: GpuTier): void {
+    assertValidSessionName(sessionName);
+    this.activeSessions.set(sessionName, gpu);
+    this.syncCaffeinate();
+  }
+
+  private async ensureControlDir(): Promise<void> {
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    const targetDir = this.controlDir;
+
+    try {
+      await mkdir(targetDir, { recursive: false, mode: 0o700 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+        throw new ProviderError(
+          `Failed to create secure SSH control directory "${targetDir}": ${err instanceof Error ? err.message : String(err)}`,
+          { code: "SSH_FAILED", retryable: false, cause: err },
+        );
+      }
+    }
+
+    let st: Awaited<ReturnType<typeof lstat>>;
+    try {
+      st = await lstat(targetDir);
+    } catch (err) {
+      throw new ProviderError(
+        `Failed to inspect SSH control directory "${targetDir}": ${err instanceof Error ? err.message : String(err)}`,
+        { code: "SSH_FAILED", retryable: false, cause: err },
+      );
+    }
+
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new ProviderError(
+        `Refusing unsafe SSH control directory "${targetDir}": path is a symlink or not a directory.`,
+        { code: "SSH_FAILED", retryable: false },
+      );
+    }
+
+    if (uid !== undefined && st.uid !== uid) {
+      throw new ProviderError(
+        `Refusing unsafe SSH control directory "${targetDir}": owned by UID ${st.uid} instead of ${uid}.`,
+        { code: "SSH_FAILED", retryable: false },
+      );
+    }
+
+    if (process.platform !== "win32") {
+      await chmod(targetDir, 0o700);
+      const stAfter = await lstat(targetDir);
+      if (stAfter.isSymbolicLink() || !stAfter.isDirectory() || (stAfter.mode & 0o077) !== 0) {
+        throw new ProviderError(
+          `Refusing unsafe SSH control directory "${targetDir}": permissions could not be locked to 0700.`,
+          { code: "SSH_FAILED", retryable: false },
+        );
+      }
+    }
+  }
+
+  private async cancelTunnelForward(sessionName: string, forwardSpec: string): Promise<void> {
+    const controlPath = this.getControlSocketPath(sessionName);
+    try {
+      await this.execFn(
+        this.sshBin,
+        ["-O", "cancel", "-L", forwardSpec, "-S", escapeSshPercent(controlPath), "root@colab"],
+        {
+          env: buildSshEnv(),
+          timeoutMs: 5_000,
+        },
+      );
+    } catch {
+      // Best-effort cleanup if master is already gone or forward was not active.
+    }
+  }
+
+  private async isControlMasterAlive(sessionName: string): Promise<boolean> {
+    const controlPath = this.getControlSocketPath(sessionName);
+    try {
+      const res = await this.execFn(
+        this.sshBin,
+        ["-O", "check", "-S", escapeSshPercent(controlPath), "root@colab"],
+        {
+          env: buildSshEnv(),
+          timeoutMs: 5_000,
+        },
+      );
+      return res.exitCode === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private async closeControlMaster(sessionName: string): Promise<void> {
+    const controlPath = this.getControlSocketPath(sessionName);
+    try {
+      await this.execFn(
+        this.sshBin,
+        ["-O", "exit", "-o", `ControlPath=${escapeSshPercent(controlPath)}`, "root@colab"],
+        {
+          env: buildSshEnv(),
+          timeoutMs: 5_000,
+        },
+      );
+    } catch {
+      // Best-effort cleanup if master is not running.
+    }
+    await unlink(controlPath).catch(() => undefined);
+  }
+
   private buildSshArgs(sessionName: string, extraArgs: string[] = []): string[] {
     assertValidSessionName(sessionName);
+    const controlPath = this.getControlSocketPath(sessionName);
     const proxyCommand = [
       shellQuote(this.colabBin),
       "--config",
@@ -977,6 +1367,12 @@ export class ColabCliProvider implements ComputeProvider {
       "ServerAliveCountMax=3",
       "-o",
       "ConnectTimeout=30",
+      "-o",
+      "ControlMaster=auto",
+      "-o",
+      "ControlPersist=120s",
+      "-o",
+      `ControlPath=${escapeSshPercent(controlPath)}`,
       "-o",
       `ProxyCommand=${escapeSshPercent(proxyCommand)}`,
       ...extraArgs,
@@ -1154,6 +1550,10 @@ export class ColabCliProvider implements ComputeProvider {
   async stopOrphan(endpointOrName: string): Promise<void> {
     assertValidOrphanId(endpointOrName);
 
+    const isMissingMsg = (text: string): boolean =>
+      /not found|no active sessions|does not exist/i.test(text);
+
+    // 1. Try stopping via colab-forge's isolated sessions.json.
     const first = await this.runColab(
       ["--config", this.sessionsJsonPath, "stop", "-s", endpointOrName],
       {
@@ -1161,37 +1561,100 @@ export class ColabCliProvider implements ComputeProvider {
       },
     );
     const firstCombined = `${first.stdout}\n${first.stderr}`;
-    if (
-      first.exitCode === 0 ||
-      /not found|no active sessions|does not exist/i.test(firstCombined)
-    ) {
+    if (first.exitCode === 0 && !isMissingMsg(firstCombined)) {
       await this.enforceConfigPermissions().catch(() => undefined);
       return;
     }
 
-    // Best-effort fallback without --config for untracked server-side assignments.
+    // 2. Try stopping via google-colab-cli's default sessions.json.
     const second = await this.runColab(["stop", "-s", endpointOrName], {
       timeoutMs: COLAB_QUICK_TIMEOUT_MS,
     });
     const secondCombined = `${second.stdout}\n${second.stderr}`;
-    if (
-      second.exitCode === 0 ||
-      /not found|no active sessions|does not exist/i.test(secondCombined)
-    ) {
+    if (second.exitCode === 0 && !isMissingMsg(secondCombined)) {
       return;
     }
 
-    const classified = classifyColabError(secondCombined || firstCombined);
-    this.logger?.warn(
-      { endpointOrName, code: classified.code, message: classified.message },
-      "Best-effort orphan stop returned non-zero exit code",
-    );
-    if (classified.code === "NOT_AUTHENTICATED") {
-      throw new ProviderError(classified.message, {
-        code: classified.code,
-        httpStatus: classified.httpStatus,
+    const initialClassified = classifyColabError(secondCombined || firstCombined);
+    if (initialClassified.code === "NOT_AUTHENTICATED") {
+      throw new ProviderError(initialClassified.message, {
+        code: initialClassified.code,
+        httpStatus: initialClassified.httpStatus,
         retryable: false,
       });
+    }
+
+    // 3. `colab stop -s` returns exit 0 with "Session '...' not found" for untracked `[?]`
+    // server-side assignments without calling `unassign(endpoint)`. Check live server sessions.
+    const activeBefore = await this.listSessions();
+    const matched = activeBefore.find(
+      (s) => s.endpoint === endpointOrName || s.name === endpointOrName,
+    );
+    if (!matched) {
+      return;
+    }
+
+    // 4. Unassign the untracked server-side endpoint via a temporary owner-only sessions.json
+    // so google-colab-cli refreshes the live assignment token and invokes `client.unassign(endpoint)`.
+    const targetEndpoint = matched.endpoint ?? endpointOrName;
+    const orphanAlias =
+      matched.name &&
+      matched.name !== "?" &&
+      !matched.name.startsWith("orphan-") &&
+      SESSION_NAME_RE.test(matched.name)
+        ? matched.name
+        : `cf-orphan-${createHash("sha256").update(targetEndpoint).digest("hex").slice(0, 8)}`;
+
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "cf-orphan-stop-"));
+    try {
+      await chmod(tmpDir, 0o700).catch(() => undefined);
+      const tmpSessionsPath = path.join(tmpDir, "sessions.json");
+      const syntheticState = {
+        [orphanAlias]: {
+          name: orphanAlias,
+          token: "",
+          url: "",
+          endpoint: targetEndpoint,
+        },
+      };
+      await writeFile(tmpSessionsPath, JSON.stringify(syntheticState), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+
+      const unassignRes = await this.runColab(
+        ["--config", tmpSessionsPath, "stop", "-s", orphanAlias],
+        { timeoutMs: COLAB_QUICK_TIMEOUT_MS },
+      );
+      const unassignCombined = `${unassignRes.stdout}\n${unassignRes.stderr}`;
+      if (unassignRes.exitCode !== 0) {
+        const classified = classifyColabError(unassignCombined);
+        if (classified.code === "NOT_AUTHENTICATED") {
+          throw new ProviderError(classified.message, {
+            code: classified.code,
+            httpStatus: classified.httpStatus,
+            retryable: false,
+          });
+        }
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+
+    // 5. Verify via `listSessions()` that the untracked assignment was actually terminated.
+    const activeAfter = await this.listSessions();
+    const stillActive = activeAfter.some(
+      (s) =>
+        s.endpoint === targetEndpoint || s.endpoint === endpointOrName || s.name === endpointOrName,
+    );
+    if (stillActive) {
+      throw new ProviderError(
+        `Failed to terminate untracked Colab assignment "${endpointOrName}" (endpoint: ${targetEndpoint}); it still appears active in "colab sessions".`,
+        {
+          code: "UNKNOWN",
+          retryable: true,
+        },
+      );
     }
   }
 
@@ -1335,6 +1798,8 @@ export class ColabCliProvider implements ComputeProvider {
       await Promise.allSettled(toClose.map((t) => t.close()));
     }
 
+    await this.closeControlMaster(sessionName).catch(() => undefined);
+
     try {
       const res = await this.runColab(
         ["--config", this.sessionsJsonPath, "stop", "-s", sessionName],
@@ -1363,6 +1828,7 @@ export class ColabCliProvider implements ComputeProvider {
   ): Promise<RunScriptResult> {
     assertValidSessionName(sessionName);
     await ensureEd25519Key(this.sshKeyPath);
+    await this.ensureControlDir();
 
     const headerParts: string[] = [REMOTE_PATH_PREAMBLE];
     if (opts.env) {
@@ -1399,8 +1865,14 @@ export class ColabCliProvider implements ComputeProvider {
   async uploadPath(sessionName: string, localPath: string, remotePath: string): Promise<void> {
     assertValidSessionName(sessionName);
     await ensureEd25519Key(this.sshKeyPath);
+    await this.ensureControlDir();
 
-    const resolvedLocal = path.resolve(expandHome(localPath));
+    // Re-validate immediately before archiving to eliminate preflight-to-upload TOCTOU.
+    const safe = await assertSafeLocalPath(expandHome(localPath), {
+      kind: "any",
+      label: "Upload path",
+    });
+    const resolvedLocal = safe.realPath;
     const stats = await stat(resolvedLocal);
     const tarEnv = buildColabEnv();
     const sshEnv = buildSshEnv();
@@ -1415,6 +1887,17 @@ export class ColabCliProvider implements ComputeProvider {
         "--exclude=.venv",
         "--exclude=__pycache__",
         "--exclude=.DS_Store",
+        "--exclude=.env",
+        "--exclude=.env.*",
+        "--exclude=.ssh",
+        "--exclude=secrets.json",
+        "--exclude=id_*",
+        "--exclude=*.pem",
+        "--exclude=*.key",
+        "--exclude=.npmrc",
+        "--exclude=.netrc",
+        "--exclude=.pypirc",
+        "--exclude=.git-credentials",
         "-czf",
         "-",
         "-C",
@@ -1425,7 +1908,7 @@ export class ColabCliProvider implements ComputeProvider {
     } else {
       const localDir = path.dirname(resolvedLocal);
       const localFile = path.basename(resolvedLocal);
-      tarArgs = ["-czf", "-", "-C", localDir, localFile];
+      tarArgs = ["-czf", "-", "-C", localDir, "--", localFile];
 
       if (remotePath.endsWith("/")) {
         const targetDir = remotePath.replace(/\/+$/, "") || "/";
@@ -1445,12 +1928,14 @@ export class ColabCliProvider implements ComputeProvider {
     await runPipedProcesses(
       { command: "tar", args: tarArgs, env: tarEnv },
       { command: this.sshBin, args: sshArgs, env: sshEnv },
+      { timeoutMs: DEFAULT_TRANSFER_TIMEOUT_MS },
     );
   }
 
   async downloadPath(sessionName: string, remotePath: string, localPath: string): Promise<void> {
     assertValidSessionName(sessionName);
     await ensureEd25519Key(this.sshKeyPath);
+    await this.ensureControlDir();
 
     const resolvedLocal = path.resolve(expandHome(localPath));
     await mkdir(resolvedLocal, { recursive: true });
@@ -1460,15 +1945,30 @@ export class ColabCliProvider implements ComputeProvider {
     const remoteCmd = `tar -czf - -C ${shellQuote(remotePath)} .`;
     const sshArgs = [...this.buildSshArgs(sessionName, ["-T"]), remoteCmd];
 
-    const stagingDir = await mkdtemp(path.join(os.tmpdir(), "colab-forge-dl-"));
+    const envMaxBytes = Number.parseInt(process.env.COLAB_FORGE_MAX_DOWNLOAD_BYTES ?? "", 10);
+    const maxDownloadBytes =
+      Number.isFinite(envMaxBytes) && envMaxBytes > 0 ? envMaxBytes : DEFAULT_MAX_DOWNLOAD_BYTES;
+
+    let stagingDir: string;
+    try {
+      stagingDir = await mkdtemp(path.join(path.dirname(resolvedLocal), ".colab-forge-dl-"));
+    } catch {
+      stagingDir = await mkdtemp(path.join(os.tmpdir(), "colab-forge-dl-"));
+    }
+
     try {
       await chmod(stagingDir, 0o700);
       await runPipedProcesses(
         { command: this.sshBin, args: sshArgs, env: sshEnv },
         {
           command: "tar",
-          args: ["-xzf", "-", "--no-same-owner", "--no-same-permissions", "-C", stagingDir],
+          args: ["-xf", "-", "--no-same-owner", "--no-same-permissions", "-C", stagingDir],
           env: tarEnv,
+        },
+        {
+          timeoutMs: DEFAULT_TRANSFER_TIMEOUT_MS,
+          maxBytes: maxDownloadBytes,
+          gunzip: true,
         },
       );
       await sanitizeExtractedTree(stagingDir);
@@ -1492,6 +1992,7 @@ export class ColabCliProvider implements ComputeProvider {
       });
     }
     await ensureEd25519Key(this.sshKeyPath);
+    await this.ensureControlDir();
     if (!this.activeSessions.has(sessionName)) {
       throw new ProviderError(`Cannot open tunnel: session "${sessionName}" is no longer active.`, {
         code: "SESSION_NOT_FOUND",
@@ -1509,13 +2010,20 @@ export class ColabCliProvider implements ComputeProvider {
     }
 
     const localHost = "127.0.0.1";
+    const forwardSpec = `${localHost}:${resolvedLocalPort}:127.0.0.1:${remotePort}`;
+    // Do NOT pass `-N`: when attaching `-L` to an already-running ControlMaster, OpenSSH
+    // forwards MUX_C_OPEN_FWD and immediately exits 0 on `-N`, which looks like a tunnel drop
+    // and also lets ControlPersist=120s expire when idle. Keeping a lightweight remote keepalive
+    // command open with `-T` holds the mux client & master alive for the lifetime of the tunnel.
+    const keepaliveCmd = `sh -c 'trap "exit 0" TERM INT; while sleep 3600; do :; done'`;
     const sshArgs = [
-      "-N",
+      "-T",
       "-o",
       "ExitOnForwardFailure=yes",
       "-L",
-      `${localHost}:${resolvedLocalPort}:127.0.0.1:${remotePort}`,
+      forwardSpec,
       ...this.buildSshArgs(sessionName),
+      keepaliveCmd,
     ];
 
     const tunnelState: {
@@ -1525,6 +2033,7 @@ export class ColabCliProvider implements ComputeProvider {
       reconnectTimer: NodeJS.Timeout | null;
       stabilityTimer: NodeJS.Timeout | null;
       initialExitError: string | null;
+      lastStderr: string;
       initialConnected: boolean;
       reconnectAttempt: number;
     } = {
@@ -1534,6 +2043,7 @@ export class ColabCliProvider implements ComputeProvider {
       reconnectTimer: null,
       stabilityTimer: null,
       initialExitError: null,
+      lastStderr: "",
       initialConnected: false,
       reconnectAttempt: 0,
     };
@@ -1578,7 +2088,7 @@ export class ColabCliProvider implements ComputeProvider {
               resolve();
             }, 2000);
             forceKill.unref();
-            proc.once("exit", () => {
+            proc.once("close", () => {
               clearTimeout(forceKill);
               resolve();
             });
@@ -1589,6 +2099,11 @@ export class ColabCliProvider implements ComputeProvider {
               resolve();
             }
           });
+        }
+        // Release the local port on the ControlMaster immediately even if the master persists.
+        await this.cancelTunnelForward(sessionName, forwardSpec);
+        if (!this.activeTunnels.has(sessionName)) {
+          await this.closeControlMaster(sessionName).catch(() => undefined);
         }
       },
     };
@@ -1615,7 +2130,7 @@ export class ColabCliProvider implements ComputeProvider {
       if (!tunnelState.open) return;
       const proc = spawn(this.sshBin, sshArgs, {
         env: buildSshEnv() as NodeJS.ProcessEnv,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["ignore", "ignore", "pipe"],
       });
       tunnelState.currentProc = proc;
 
@@ -1635,6 +2150,7 @@ export class ColabCliProvider implements ComputeProvider {
         if (stderrBuf.length > 4096) {
           stderrBuf = stderrBuf.slice(-4096);
         }
+        tunnelState.lastStderr = stderrBuf;
       });
 
       proc.on("error", (err) => {
@@ -1697,6 +2213,13 @@ export class ColabCliProvider implements ComputeProvider {
               markDead("session_gone");
               return;
             }
+            // Release any lingering forward or dead master socket before re-establishing the tunnel.
+            await this.cancelTunnelForward(sessionName, forwardSpec);
+            const masterAlive = await this.isControlMasterAlive(sessionName);
+            if (!masterAlive) {
+              await this.closeControlMaster(sessionName).catch(() => undefined);
+            }
+            if (!tunnelState.open) return;
             spawnTunnelProc();
           })();
         }, backoffMs);
@@ -1715,7 +2238,7 @@ export class ColabCliProvider implements ComputeProvider {
     spawnTunnelProc();
 
     // Wait until the local TCP forwarder accepts connections (or initial ssh fails / session stops)
-    const readyDeadline = Date.now() + 30_000;
+    const readyDeadline = Date.now() + this.tunnelReadyTimeoutMs;
     while (Date.now() < readyDeadline) {
       if (!tunnelState.open || !this.activeSessions.has(sessionName)) {
         await handle.close();
@@ -1750,8 +2273,9 @@ export class ColabCliProvider implements ComputeProvider {
 
     if (!tunnelState.initialConnected) {
       await handle.close();
+      const stderrTail = tunnelState.lastStderr.trim().slice(-1024);
       throw new ProviderError(
-        `Timed out waiting for SSH tunnel on ${localHost}:${resolvedLocalPort} -> :${remotePort}`,
+        `Timed out waiting for SSH tunnel on ${localHost}:${resolvedLocalPort} -> :${remotePort}${stderrTail ? ` (ssh stderr: ${stderrTail})` : ""}`,
         { code: "TUNNEL_FAILED", retryable: true },
       );
     }
@@ -1768,6 +2292,9 @@ export class ColabCliProvider implements ComputeProvider {
     }
     this.activeTunnels.clear();
     await Promise.allSettled(allTunnels.map((t) => t.close()));
+
+    const sessionNames = [...this.activeSessions.keys()];
+    await Promise.allSettled(sessionNames.map((name) => this.closeControlMaster(name)));
 
     if (this.caffeinateProc) {
       try {

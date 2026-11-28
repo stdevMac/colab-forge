@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   type ArchivedOutputItem,
   type CostPolicy,
@@ -7,6 +7,7 @@ import {
   type OrphanSession,
   type SessionRecord,
   fetchOutputs,
+  isSafeOutputUrl,
   stopOrphanSession,
   updateCostPolicy,
 } from "../api";
@@ -23,46 +24,30 @@ import {
   ShieldIcon,
   SlidersIcon,
   StopIcon,
+  TerminalIcon,
   VideoIcon,
 } from "./Icons";
+import { SessionCountdownBar } from "./SessionCountdown";
+import { useToast } from "./Toast";
 import type { StudioTab } from "./TopBar";
 
 interface OverviewViewProps {
   status: DaemonStatus | null;
+  authConfigured?: boolean;
+  authReady?: boolean;
   onNavigate: (tab: StudioTab, opts?: { genAiTab?: GenAiSubTab; jobId?: string }) => void;
   onExtendSession: (name: string) => Promise<void>;
   onStopSession: (name: string) => Promise<void>;
+  onOpenSessionLogs?: (session: SessionRecord) => void;
   onRefresh: () => Promise<void>;
 }
 
 const GPU_ESTIMATES = [
   { tier: "T4", vram: "15 GB", rate: 1.24, color: "#10b981" },
-  { tier: "L4", vram: "23 GB", rate: 2.33, color: "#6366f1" },
-  { tier: "A100", vram: "40 GB", rate: 8.16, color: "#8b5cf6" },
-  { tier: "G4", vram: "96 GB", rate: 10.05, color: "#06b6d4" },
+  { tier: "L4", vram: "23 GB", rate: 2.33, color: "#d97706" },
+  { tier: "A100", vram: "40 GB", rate: 8.16, color: "#c2410c" },
+  { tier: "G4", vram: "96 GB", rate: 10.05, color: "#64748b" },
 ];
-
-function computeRemaining(session: SessionRecord, nowMs: number): { label: string; pct: number } {
-  if (session.idleTimeoutSec <= 0) {
-    return { label: "auto-stop on finish", pct: 100 };
-  }
-  const deadlineMs = session.idleDeadlineAt ? Date.parse(session.idleDeadlineAt) : Number.NaN;
-  const lastMs = Date.parse(session.lastActivityAt);
-  const targetMs = !Number.isNaN(deadlineMs)
-    ? deadlineMs
-    : !Number.isNaN(lastMs)
-      ? lastMs + session.idleTimeoutSec * 1000
-      : Number.NaN;
-
-  if (Number.isNaN(targetMs)) {
-    return { label: `${session.idleTimeoutSec}s`, pct: 100 };
-  }
-  const remaining = Math.max(0, Math.round((targetMs - nowMs) / 1000));
-  const mins = Math.floor(remaining / 60);
-  const secs = remaining % 60;
-  const pct = Math.max(0, Math.min(100, (remaining / session.idleTimeoutSec) * 100));
-  return { label: `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`, pct };
-}
 
 function stateTone(state: JobRecord["state"]): string {
   if (state === "completed") return "ok";
@@ -83,12 +68,15 @@ function orphanTarget(orphan: OrphanSession): string {
 
 export function OverviewView({
   status,
+  authConfigured = true,
+  authReady = true,
   onNavigate,
   onExtendSession,
   onStopSession,
+  onOpenSessionLogs,
   onRefresh,
 }: OverviewViewProps) {
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const { pushToast } = useToast();
   const [busySession, setBusySession] = useState<string | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [busyOrphan, setBusyOrphan] = useState<string | null>(null);
@@ -100,17 +88,22 @@ export function OverviewView({
   const [policySaved, setPolicySaved] = useState(false);
   const [policyError, setPolicyError] = useState<string | null>(null);
 
+  const policyTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
+    return () => {
+      if (policyTimerRef.current !== null) window.clearTimeout(policyTimerRef.current);
+    };
   }, []);
 
   useEffect(() => {
+    if (!authReady) return;
     void fetchOutputs(8)
       .then(setOutputs)
       .catch(() => {});
-  }, []);
+  }, [authReady]);
 
+  const hasUsage = Boolean(status?.usage) && !status?.usageError && authConfigured;
   const balanceCu = status?.usage?.balanceCu ?? 0;
   const burnRate = status?.usage?.burnRateCuHr ?? 0;
   const policy = status?.policy;
@@ -119,6 +112,7 @@ export function OverviewView({
     (s) => s.status !== "stopped" && s.status !== "error",
   );
   const jobs = (status?.jobs ?? []).slice(0, 5);
+  const showUsageError = Boolean(status?.usageError) && authConfigured;
 
   function openPolicyEditor() {
     if (!policy) return;
@@ -136,9 +130,13 @@ export function OverviewView({
       await onRefresh();
       setEditingPolicy(false);
       setPolicySaved(true);
-      window.setTimeout(() => setPolicySaved(false), 2000);
+      pushToast("Cost Guard policy updated", "ok");
+      if (policyTimerRef.current !== null) window.clearTimeout(policyTimerRef.current);
+      policyTimerRef.current = window.setTimeout(() => setPolicySaved(false), 2000);
     } catch (err: unknown) {
-      setPolicyError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setPolicyError(msg);
+      pushToast(msg, "error");
     } finally {
       setSavingPolicy(false);
     }
@@ -175,9 +173,12 @@ export function OverviewView({
     setOrphanError(null);
     try {
       await stopOrphanSession(target);
+      pushToast(`Stopped orphan GPU ${target}`, "ok");
       await onRefresh();
     } catch (err: unknown) {
-      setOrphanError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setOrphanError(msg);
+      pushToast(msg, "error");
     } finally {
       setBusyOrphan(null);
     }
@@ -246,22 +247,35 @@ export function OverviewView({
             {policySaved && <span className="badge ok">Guardrails updated</span>}
           </div>
 
-          {status?.usageError && (
+          {showUsageError && (
             <output className="banner warn">
               <AlertIcon size={14} style={{ flexShrink: 0 }} />
-              <span>Could not refresh Colab usage balance: {status.usageError}</span>
+              <span>Could not refresh Colab usage balance: {status?.usageError}</span>
             </output>
           )}
 
           <div className="hero-balance-row">
             <div className="hero-balance">
-              {balanceCu.toFixed(2)}
-              <span className="hero-balance-unit">CU</span>
+              {hasUsage ? (
+                <>
+                  {balanceCu.toFixed(2)}
+                  <span className="hero-balance-unit">CU</span>
+                </>
+              ) : (
+                <>
+                  <span>—</span>
+                  <span className="hero-balance-unit">Connect Colab to view balance</span>
+                </>
+              )}
             </div>
             <div className="hero-burn-cluster">
               <span className={`pill-status ${burnRate > 0 ? "burning" : "idle"}`}>
                 <span className={`live-dot ${burnRate > 0 ? "burning" : "idle"}`} />
-                {burnRate > 0 ? `${burnRate.toFixed(2)} CU/hr burning` : "0.00 CU/hr · Idle"}
+                {!hasUsage
+                  ? "Not connected"
+                  : burnRate > 0
+                    ? `${burnRate.toFixed(2)} CU/hr burning`
+                    : "0.00 CU/hr · Idle"}
               </span>
               {policy && (
                 <button type="button" className="btn btn-xs" onClick={openPolicyEditor}>
@@ -272,7 +286,7 @@ export function OverviewView({
             </div>
           </div>
 
-          <div className="gpu-hours-grid">
+          <div className={`gpu-hours-grid ${!hasUsage ? "is-muted" : ""}`}>
             {GPU_ESTIMATES.map((g) => {
               const hours = Math.floor(balanceCu / g.rate);
               return (
@@ -282,7 +296,7 @@ export function OverviewView({
                     <strong>{g.tier}</strong>
                     <span className="gpu-hour-vram">{g.vram}</span>
                   </div>
-                  <div className="gpu-hour-val">~{hours} hrs</div>
+                  <div className="gpu-hour-val">{hasUsage ? `~${hours} hrs` : "—"}</div>
                   <div className="gpu-hour-rate">{g.rate.toFixed(2)} CU/hr</div>
                 </div>
               );
@@ -369,7 +383,7 @@ export function OverviewView({
       {/* Active GPU Rack */}
       <section className="card">
         <div className="card-header">
-          <div>
+          <div className="card-header-text">
             <h2 className="card-title">Live GPU Rack</h2>
             <p className="card-sub">
               Runtimes boot lazily on demand over private loopback SSH tunnels and shut down
@@ -398,7 +412,6 @@ export function OverviewView({
         ) : (
           <div className="rack-grid">
             {activeSessions.map((session) => {
-              const { label, pct } = computeRemaining(session, nowMs);
               const busy = busySession === session.name;
               return (
                 <div className="rack-card" key={session.name}>
@@ -407,13 +420,19 @@ export function OverviewView({
                       <span className="gpu-tag">{session.gpu}</span>
                       <strong>{session.recipeId}</strong>
                       <span className="badge accent">{session.stage ?? session.status}</span>
-                      {session.activeModel && (
-                        <span className="badge mono-badge" title={session.activeModel}>
-                          {session.activeModel}
-                        </span>
-                      )}
                     </div>
                     <div className="rack-card-actions">
+                      {onOpenSessionLogs && (
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          onClick={() => onOpenSessionLogs(session)}
+                          title={`View worker logs for ${session.name}`}
+                        >
+                          <TerminalIcon size={11} />
+                          <span>Logs</span>
+                        </button>
+                      )}
                       {session.idleTimeoutSec > 0 && (
                         <button
                           type="button"
@@ -436,25 +455,16 @@ export function OverviewView({
                     </div>
                   </div>
 
-                  <div className="rack-meta">
-                    <span>
-                      Tunnel{" "}
-                      {session.localPort > 0 ? (
-                        <code>127.0.0.1:{session.localPort}</code>
-                      ) : (
-                        <span className="card-sub">opening…</span>
-                      )}
-                    </span>
-                    <span>
-                      Auto-stop: <strong>{label}</strong>
-                    </span>
-                  </div>
-
-                  {session.idleTimeoutSec > 0 && (
-                    <div className="countdown-track">
-                      <div className="countdown-fill" style={{ width: `${pct}%` }} />
+                  {session.activeModel && (
+                    <div className="rack-model-row">
+                      <span className="rack-model-label">Model</span>
+                      <span className="badge mono-badge" title={session.activeModel}>
+                        {session.activeModel}
+                      </span>
                     </div>
                   )}
+
+                  <SessionCountdownBar session={session} />
                 </div>
               );
             })}
@@ -467,7 +477,7 @@ export function OverviewView({
         <div className="section-heading">Quick Launch</div>
         <div className="launch-grid">
           <button type="button" className="launch-card" onClick={() => onNavigate("training")}>
-            <div className="launch-icon tone-indigo">
+            <div className="launch-icon tone-ember">
               <FlameIcon size={18} />
             </div>
             <div className="launch-body">
@@ -484,12 +494,14 @@ export function OverviewView({
             className="launch-card"
             onClick={() => onNavigate("genai", { genAiTab: "image" })}
           >
-            <div className="launch-icon tone-cyan">
+            <div className="launch-icon tone-copper">
               <ImageIcon size={18} />
             </div>
             <div className="launch-body">
               <div className="launch-title">Image, Video &amp; Music Studio</div>
-              <div className="launch-sub">FLUX.1, MusicGen, Text-to-Video &amp; Qwen-VL on GPU</div>
+              <div className="launch-sub">
+                Z-Image-Turbo, FLUX.1, MusicGen, Text-to-Video &amp; Qwen-VL on GPU
+              </div>
             </div>
             <ChevronIcon size={16} className="launch-arrow" />
           </button>
@@ -499,12 +511,14 @@ export function OverviewView({
             className="launch-card"
             onClick={() => onNavigate("genai", { genAiTab: "tts" })}
           >
-            <div className="launch-icon tone-emerald">
+            <div className="launch-icon tone-sage">
               <AudioWaveIcon size={18} />
             </div>
             <div className="launch-body">
-              <div className="launch-title">Voice TTS &amp; Whisper STT</div>
-              <div className="launch-sub">Kokoro speech &amp; GPU transcription at 1.24 CU/hr</div>
+              <div className="launch-title">Voice TTS, STT &amp; Embeddings</div>
+              <div className="launch-sub">
+                Kokoro speech, Whisper transcription &amp; batch vectors at 1.24 CU/hr
+              </div>
             </div>
             <ChevronIcon size={16} className="launch-arrow" />
           </button>
@@ -514,7 +528,7 @@ export function OverviewView({
             className="launch-card"
             onClick={() => onNavigate("genai", { genAiTab: "chat" })}
           >
-            <div className="launch-icon tone-violet">
+            <div className="launch-icon tone-slate">
               <MessageIcon size={18} />
             </div>
             <div className="launch-body">
@@ -532,7 +546,7 @@ export function OverviewView({
       <div className="grid-equal">
         <section className="card">
           <div className="card-header">
-            <div>
+            <div className="card-header-text">
               <h3 className="card-title">Recent Training Runs</h3>
               <p className="card-sub">Click any run to inspect metrics &amp; logs.</p>
             </div>
@@ -547,7 +561,7 @@ export function OverviewView({
               {jobs.map((job) => {
                 const lastLoss =
                   job.latestMetrics?.loss ??
-                  [...job.metrics].reverse().find((m) => typeof m.loss === "number")?.loss;
+                  [...(job.metrics ?? [])].reverse().find((m) => typeof m.loss === "number")?.loss;
                 return (
                   <button
                     key={job.jobId}
@@ -575,7 +589,7 @@ export function OverviewView({
 
         <section className="card">
           <div className="card-header">
-            <div>
+            <div className="card-header-text">
               <h3 className="card-title">Recent Generated Outputs</h3>
               <p className="card-sub">
                 Locally archived images, music, videos, audio, and transcripts.
@@ -597,6 +611,7 @@ export function OverviewView({
           ) : (
             <div className="output-mini-grid">
               {outputs.slice(0, 6).map((item) => {
+                const safeUrl = isSafeOutputUrl(item.url) ? item.url : null;
                 if (item.kind === "music" || item.kind === "audio") {
                   const isMusic = item.kind === "music";
                   return (
@@ -611,8 +626,15 @@ export function OverviewView({
                         </span>
                         <span className="card-sub">{formatBytes(item.sizeBytes)}</span>
                       </div>
-                      {/* biome-ignore lint/a11y/useMediaCaption: archived generated audio/music */}
-                      <audio controls preload="none" src={item.url} className="output-mini-audio" />
+                      {safeUrl && (
+                        /* biome-ignore lint/a11y/useMediaCaption: archived generated audio/music */
+                        <audio
+                          controls
+                          preload="none"
+                          src={safeUrl}
+                          className="output-mini-audio"
+                        />
+                      )}
                     </div>
                   );
                 }
@@ -630,29 +652,38 @@ export function OverviewView({
                         </span>
                         <span className="card-sub">{formatBytes(item.sizeBytes)}</span>
                       </div>
-                      <video
-                        controls
-                        loop
-                        playsInline
-                        muted
-                        preload="metadata"
-                        src={item.url}
-                        className="output-video-thumb"
-                      />
+                      {safeUrl && (
+                        <video
+                          controls
+                          loop
+                          playsInline
+                          muted
+                          preload="metadata"
+                          src={safeUrl}
+                          className="output-video-thumb"
+                        />
+                      )}
                     </div>
                   );
                 }
 
                 return (
                   <div className="output-mini-item" key={item.relativePath}>
-                    {item.kind === "image" ? (
+                    {item.kind === "image" && safeUrl ? (
                       <a
-                        href={item.url}
+                        href={safeUrl}
                         target="_blank"
                         rel="noreferrer"
                         className="output-thumb-link"
+                        aria-label={`Open ${item.filename}`}
                       >
-                        <img src={item.url} alt={item.filename} className="output-thumb" />
+                        <img
+                          src={safeUrl}
+                          alt={item.filename}
+                          className="output-thumb"
+                          loading="lazy"
+                          decoding="async"
+                        />
                       </a>
                     ) : (
                       <div className="output-file-icon">

@@ -7,75 +7,278 @@
     <style>
       :root {
         color-scheme: dark;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter",
+          system-ui, "Segoe UI", Roboto, sans-serif;
+        --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        --bg: #0b0c0e;
+        --surface: #121417;
+        --surface-2: #191c21;
+        --border: rgba(255, 255, 255, 0.08);
+        --border-strong: rgba(255, 255, 255, 0.14);
+        --text: #f4f4f5;
+        --text-2: #a1a1aa;
+        --text-3: #8a8f98;
+        --ember: #d97706;
+        --ember-bright: #f59e0b;
+        --ember-deep: #c2410c;
+        --ok: #34d399;
+        --warn: #fbbf24;
+        --danger: #f87171;
+        --danger-soft: rgba(239, 68, 68, 0.14);
+        --danger-border: rgba(248, 113, 113, 0.32);
       }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
       body {
         margin: 0;
         min-height: 100vh;
         display: flex;
         align-items: center;
         justify-content: center;
-        background: #0b1120;
-        color: #f8fafc;
+        padding: 24px;
+        font-family: var(--font-sans);
+        background:
+          radial-gradient(circle at 50% 0%, rgba(217, 119, 6, 0.07), transparent 52%),
+          var(--bg);
+        color: var(--text);
+        -webkit-font-smoothing: antialiased;
       }
+
       main {
-        max-width: 420px;
-        padding: 2rem;
+        width: 100%;
+        max-width: 440px;
+        padding: 32px 28px 28px;
         text-align: center;
-        border: 1px solid #1e293b;
+        border: 1px solid var(--border);
         border-radius: 16px;
-        background: #111827;
-        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+        background: var(--surface);
+        box-shadow:
+          inset 0 1px 0 rgba(255, 255, 255, 0.04),
+          0 20px 48px rgba(0, 0, 0, 0.58);
       }
-      .badge {
+
+      .mark {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        width: 52px;
-        height: 52px;
-        margin-bottom: 1rem;
-        border-radius: 14px;
-        background: linear-gradient(135deg, #f59e0b, #ea580c);
-        color: #0b1120;
-        font-weight: 800;
-        font-size: 1.25rem;
-        letter-spacing: -0.04em;
+        margin-bottom: 18px;
+        filter: drop-shadow(0 6px 16px rgba(194, 65, 12, 0.24));
       }
+
       h1 {
-        margin: 0 0 0.5rem;
+        margin: 0 0 8px;
         font-size: 1.25rem;
-        font-weight: 650;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+        color: var(--text);
       }
-      p {
-        margin: 0 0 1.25rem;
-        color: #94a3b8;
-        font-size: 0.92rem;
+
+      .subtitle {
+        margin: 0 0 22px;
+        color: var(--text-2);
+        font-size: 0.9rem;
         line-height: 1.5;
       }
+
+      .progress-track {
+        position: relative;
+        width: 100%;
+        height: 4px;
+        margin: 0 0 16px;
+        border-radius: 999px;
+        background: var(--surface-2);
+        overflow: hidden;
+      }
+
+      .progress-bar {
+        position: absolute;
+        inset: 0;
+        width: 42%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, var(--ember-deep), var(--ember-bright) 68%, #f4f4f5);
+        animation: forge-sweep 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+      }
+
+      .progress-track[data-state="ready"] .progress-bar {
+        width: 100%;
+        background: var(--ok);
+        animation: none;
+        transform: none;
+      }
+
+      .progress-track[data-state="error"] .progress-bar {
+        width: 100%;
+        background: var(--danger);
+        animation: none;
+        transform: none;
+      }
+
+      @keyframes forge-sweep {
+        0% {
+          transform: translateX(-110%);
+        }
+        100% {
+          transform: translateX(260%);
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .progress-bar {
+          width: 60%;
+          left: 20%;
+          animation: none;
+          transform: none;
+        }
+      }
+
       .status {
+        margin: 0 0 12px;
         font-size: 0.85rem;
-        color: #fbbf24;
+        font-weight: 500;
+        color: #e4e4e7;
       }
-      a {
-        color: #38bdf8;
+
+      .status[data-state="ready"] {
+        color: var(--ok);
+      }
+
+      .status[data-state="warn"] {
+        color: var(--warn);
+      }
+
+      .status[data-state="error"] {
+        color: var(--danger);
+      }
+
+      .hint {
+        display: none;
+        margin: 0 0 16px;
+        padding: 12px 14px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        color: var(--text-2);
+        font-size: 0.82rem;
+        line-height: 1.5;
+        text-align: left;
+      }
+
+      .hint.visible {
+        display: block;
+      }
+
+      .hint[data-state="error"] {
+        border-color: var(--danger-border);
+        background: var(--danger-soft);
+        color: var(--text);
+      }
+
+      .actions {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        margin-top: 8px;
+      }
+
+      .retry-btn {
+        display: none;
+        padding: 7px 14px;
+        border: 1px solid var(--border-strong);
+        border-radius: 8px;
+        background: #f4f4f5;
+        color: #0b0c0e;
+        font-family: inherit;
+        font-size: 0.84rem;
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      .retry-btn.visible {
+        display: inline-flex;
+        align-items: center;
+      }
+
+      .retry-btn:hover {
+        background: #ffffff;
+      }
+
+      .retry-btn:focus-visible,
+      .studio-link:focus-visible {
+        outline: 2px solid var(--ember-bright);
+        outline-offset: 2px;
+      }
+
+      .studio-link {
+        color: var(--text-3);
+        font-family: var(--font-mono);
+        font-size: 0.78rem;
         text-decoration: none;
+        border-radius: 4px;
       }
-      a:hover {
+
+      .studio-link:hover {
+        color: var(--warn);
         text-decoration: underline;
       }
     </style>
   </head>
   <body>
     <main>
-      <div class="badge" aria-hidden="true">CF</div>
+      <div class="mark" aria-hidden="true">
+        <svg width="52" height="52" viewBox="0 0 32 32" fill="none">
+          <defs>
+            <linearGradient
+              id="cf-ember"
+              x1="2"
+              y1="2"
+              x2="30"
+              y2="30"
+              gradientUnits="userSpaceOnUse"
+            >
+              <stop offset="0%" stop-color="#f59e0b" />
+              <stop offset="52%" stop-color="#d97706" />
+              <stop offset="100%" stop-color="#c2410c" />
+            </linearGradient>
+          </defs>
+          <rect width="32" height="32" rx="9" fill="url(#cf-ember)" />
+          <path
+            d="M17.5 6.5L9.5 17.2H15.8L14.5 25.5L22.5 14.8H16.2L17.5 6.5Z"
+            fill="#ffffff"
+            stroke="#ffffff"
+            stroke-width="0.6"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </div>
       <h1>Starting Colab Forge</h1>
-      <p>
+      <p class="subtitle">
         Booting the local loopback daemon for Web Studio, MCP, and the OpenAI GPU gateway.
       </p>
-      <p class="status" id="status">Waiting for local daemon…</p>
-      <p>
-        <a id="studio-link" href="http://127.0.0.1:7860/">Open http://127.0.0.1:7860/</a>
+      <div
+        class="progress-track"
+        id="progress"
+        data-state="loading"
+        role="progressbar"
+        aria-label="Daemon startup progress"
+      >
+        <div class="progress-bar"></div>
+      </div>
+      <p class="status" id="status" role="status" aria-live="polite">
+        Waiting for local daemon…
       </p>
+      <p class="hint" id="hint" role="alert" aria-live="polite"></p>
+      <div class="actions">
+        <button class="retry-btn" id="retry-btn" type="button">Retry Connection</button>
+        <a class="studio-link" id="studio-link" href="http://127.0.0.1:7860/">
+          http://127.0.0.1:7860/
+        </a>
+      </div>
     </main>
     <script src="splash.js" defer></script>
   </body>

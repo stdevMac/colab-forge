@@ -27,7 +27,7 @@ description: >
 # "service" for persistent HTTP servers with idle auto-stop, or "job" for batch runs
 kind: service
 
-# One of: training | image | tts | stt | llm | custom
+# One of: training | image | tts | stt | llm | music | video | vision | embeddings | custom
 capability: custom
 
 # Ordered GPU fallback chain (cheapest viable tier first)

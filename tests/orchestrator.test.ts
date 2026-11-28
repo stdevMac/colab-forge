@@ -1,11 +1,24 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CostGuard, CostGuardError } from "../src/core/cost-guard.js";
-import { type JobEvent, Orchestrator } from "../src/core/orchestrator.js";
+import { CostGuard, CostGuardError, PolicyValidationError } from "../src/core/cost-guard.js";
+import {
+  InvalidRequestError,
+  type JobEvent,
+  NotFoundError,
+  Orchestrator,
+  TECHNICAL_LOG_DELIMITER,
+  appendCappedMetric,
+  extractCleanWorkerError,
+  filterCompatibleGpuPreferences,
+} from "../src/core/orchestrator.js";
 import { createDefaultRecipeRegistry } from "../src/core/recipes/registry.js";
+import { SecretsStore } from "../src/core/secrets-store.js";
 import { StateStore } from "../src/core/state-store.js";
+import type { JobMetricPoint, JobRecord } from "../src/core/types.js";
+import { ProviderError } from "../src/providers/base.js";
 import { MockComputeProvider } from "../src/providers/mock.js";
 
 describe("CostGuard, StateStore & Orchestrator", () => {
@@ -328,5 +341,953 @@ describe("CostGuard, StateStore & Orchestrator", () => {
     await orchestrator.shutdown();
     expect(provider.stopCalls).toContain(session.name);
     expect(orchestrator.listSessions()).toHaveLength(0);
+  });
+
+  it("rejects wrong workload kind with statusCode=400 on submitJob and ensureService", async () => {
+    const { provider, orchestrator } = await buildHarness();
+    try {
+      const jobErr = await orchestrator.submitJob("llm-serve", {}).catch((e) => e);
+      expect(jobErr).toBeInstanceOf(InvalidRequestError);
+      expect(jobErr.statusCode).toBe(400);
+
+      const svcErr = await orchestrator.ensureService("train-sft-lora").catch((e) => e);
+      expect(svcErr).toBeInstanceOf(InvalidRequestError);
+      expect(svcErr.statusCode).toBe(400);
+
+      expect(provider.provisionCalls).toHaveLength(0);
+    } finally {
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("detects untracked provider sessions as orphans, deduplicates refreshOrphans, and surfaces failed stops", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    // Pre-populate a ghost session directly in the provider (simulating daemon restart)
+    await provider.provision("cf-ghost-1234", ["L4"]);
+    const listSpy = vi.spyOn(provider, "listSessions");
+    const { orchestrator } = await buildHarness({ provider });
+
+    try {
+      // Concurrent refreshOrphans deduplicates onto 1 provider.listSessions() call
+      const [r1, r2] = await Promise.all([
+        orchestrator.refreshOrphans(false),
+        orchestrator.refreshOrphans(false),
+      ]);
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      expect(r1).toHaveLength(1);
+      expect(r1[0]?.name).toBe("cf-ghost-1234");
+      expect(r2).toHaveLength(1);
+
+      // Failed provider.stop() still deletes from active sessions and immediately surfaces session as orphan
+      const live = await orchestrator.ensureService("voice-tts");
+      vi.spyOn(provider, "stop").mockRejectedValueOnce(new Error("transient stop failure"));
+      await expect(orchestrator.stopSession(live.name)).rejects.toThrow("transient stop failure");
+      expect(orchestrator.listSessions()).toHaveLength(0);
+      expect(orchestrator.getOrphans().some((o) => o.name === live.name)).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("avoids 5s self-deadlock on hotSwapService failure and captures remote worker log tail", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    const { orchestrator } = await buildHarness({ provider });
+
+    try {
+      const first = await orchestrator.ensureService("llm-serve", {
+        params: { model: "LiquidAI/LFM2.5-1.2B-Instruct" },
+      });
+      orchestrator.beginServiceRequest(first.name);
+      orchestrator.endServiceRequest(first.name);
+
+      let scriptCalls = 0;
+      vi.spyOn(provider, "runRemoteScript").mockImplementation(async (_session, script) => {
+        scriptCalls += 1;
+        if (script.includes("tail -n 35 /tmp/colab_forge_worker.log")) {
+          return { exitCode: 0, stdout: "CUDA OOM during swap\n", stderr: "", durationMs: 1 };
+        }
+        return { exitCode: 1, stdout: "", stderr: "worker crashed", durationMs: 1 };
+      });
+
+      const startedAt = Date.now();
+      const err = await orchestrator
+        .ensureService("llm-serve", {
+          params: { model: "Qwen/Qwen3-4B" },
+        })
+        .catch((e) => e);
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(err).toBeInstanceOf(Error);
+      expect(err.message).toContain("CUDA OOM during swap");
+      // Must NOT hit the 5000ms IN_FLIGHT_ABORT_WAIT_MS self-deadlock!
+      expect(elapsedMs).toBeLessThan(2000);
+      expect(scriptCalls).toBe(2);
+      expect(orchestrator.listSessions()).toHaveLength(0);
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("never calls runRemoteScript concurrently while SSH tunnel is open during waitForHealth, and closes tunnel before fetching log on timeout", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    let tunnelOpenDuringLogTail: boolean | undefined;
+    let openTunnelHandle: { isOpen: () => boolean; close: () => Promise<void> } | undefined;
+
+    vi.spyOn(provider, "openTunnel").mockImplementation(async (sessionName, remotePort) => {
+      let open = true;
+      const handle = {
+        sessionName,
+        localHost: "127.0.0.1",
+        localPort: 1, // unreachable port -> health checks fail until timeout
+        remotePort,
+        url: "http://127.0.0.1:1",
+        isOpen: () => open,
+        close: async () => {
+          open = false;
+        },
+      };
+      openTunnelHandle = handle;
+      return handle;
+    });
+
+    const runScriptSpy = vi
+      .spyOn(provider, "runRemoteScript")
+      .mockImplementation(async (_session, script) => {
+        if (script.includes("tail -n")) {
+          tunnelOpenDuringLogTail = openTunnelHandle?.isOpen();
+          return { exitCode: 0, stdout: "model still loading\n", stderr: "", durationMs: 1 };
+        }
+        return { exitCode: 0, stdout: "started\n", stderr: "", durationMs: 1 };
+      });
+
+    const registry = await createDefaultRecipeRegistry({
+      userRecipesDir: path.join(tmpDir, "no-user-recipes"),
+    });
+    const stateStore = new StateStore({ stateDir });
+    await stateStore.init();
+    const costGuard = new CostGuard(provider);
+    const orchestrator = new Orchestrator({
+      provider,
+      registry,
+      costGuard,
+      stateStore,
+      runsDir,
+      outputsDir,
+      healthPollIntervalMs: 25,
+      healthTimeoutMs: 120,
+    });
+
+    try {
+      await expect(orchestrator.ensureService("voice-tts")).rejects.toThrow(
+        /health check timed out[\s\S]*model still loading/i,
+      );
+      expect(tunnelOpenDuringLogTail).toBe(false);
+      // Only 2 runRemoteScript calls: boot + post-close log tail (zero concurrent liveness probes)
+      expect(runScriptSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("enforces extendSession <= 3600s and sends extraSeconds/extendUntilEpochSec to /_watchdog/touch", async () => {
+    const { provider, orchestrator } = await buildHarness();
+    try {
+      const session = await orchestrator.ensureService("voice-tts", { idleTimeoutSec: 60 });
+      expect(() => orchestrator.extendSession(session.name, 7200)).toThrow(InvalidRequestError);
+      expect(() => orchestrator.extendSession(session.name, -10)).toThrow(InvalidRequestError);
+
+      const extended = orchestrator.extendSession(session.name, 900);
+      expect(extended?.idleDeadlineAt).toBeTruthy();
+
+      // Wait briefly for async fire-and-forget /_watchdog/touch POST to reach mock tunnel server
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(provider.watchdogTouchCalls.length).toBeGreaterThanOrEqual(1);
+      const lastTouch = provider.watchdogTouchCalls[provider.watchdogTouchCalls.length - 1]!;
+      expect(lastTouch.body.extraSeconds).toBe(900);
+      expect(typeof lastTouch.body.extendUntilEpochSec).toBe("number");
+    } finally {
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("resolves default image-flux activeModel, hot-swaps on configKey mismatch, re-provisions on gpuPreferences mismatch, and restarts watchdog on policy update", async () => {
+    const { provider, orchestrator } = await buildHarness();
+    try {
+      // image-flux booted without explicit model resolves ungated Z-Image-Turbo default on L4 (23 GB)
+      const img = await orchestrator.ensureService("image-flux");
+      expect(img.activeModel).toBe("Tongyi-MAI/Z-Image-Turbo");
+      expect(provider.provisionCalls).toHaveLength(1);
+
+      orchestrator.beginServiceRequest(img.name);
+      orchestrator.endServiceRequest(img.name);
+
+      // Requesting sdxl-turbo hot-swaps on same VM instead of ignoring mismatch
+      const swappedImg = await orchestrator.ensureService("image-flux", {
+        params: { model: "stabilityai/sdxl-turbo" },
+      });
+      expect(swappedImg.name).toBe(img.name);
+      expect(swappedImg.activeModel).toBe("stabilityai/sdxl-turbo");
+      expect(provider.provisionCalls).toHaveLength(1);
+
+      // Changing non-model configKey (computeType on whisper-stt) triggers hot-swap
+      const stt1 = await orchestrator.ensureService("whisper-stt", {
+        params: { model: "small", computeType: "float16" },
+      });
+      orchestrator.beginServiceRequest(stt1.name);
+      orchestrator.endServiceRequest(stt1.name);
+      const stt2 = await orchestrator.ensureService("whisper-stt", {
+        params: { model: "small", computeType: "int8" },
+      });
+      expect(stt2.name).toBe(stt1.name);
+      expect(stt2.configKey).not.toBe(stt1.configKey);
+
+      // Explicit gpuPreferences mismatch tears down and re-provisions on requested GPU
+      orchestrator.beginServiceRequest(stt2.name);
+      orchestrator.endServiceRequest(stt2.name);
+      const sttL4 = await orchestrator.ensureService("whisper-stt", {
+        gpuPreferences: ["L4"],
+        params: { model: "small", computeType: "int8" },
+      });
+      expect(sttL4.gpu).toBe("L4");
+      expect(sttL4.name).not.toBe(stt2.name);
+
+      // hotSwapService re-checks CostGuard before swapping
+      orchestrator.beginServiceRequest(sttL4.name);
+      orchestrator.endServiceRequest(sttL4.name);
+      provider.setBalance(1);
+      await expect(
+        orchestrator.ensureService("whisper-stt", {
+          params: { model: "base", computeType: "int8" },
+        }),
+      ).rejects.toThrow(CostGuardError);
+      provider.setBalance(500);
+
+      // updatePolicy adjusts watchdog interval when defaultServiceIdleSec drops below 60s
+      orchestrator.startWatchdog();
+      expect(orchestrator.getWatchdogIntervalMs()).toBe(15_000);
+      await orchestrator.updatePolicy({ defaultServiceIdleSec: 20 });
+      expect(orchestrator.getWatchdogIntervalMs()).toBe(4_000);
+    } finally {
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("enforces CostGuard safe policy bounds, blocks idleTimeoutSec=0 without opt-in, and prevents concurrent provisioning race past balanceFloorCu", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 11.5 });
+    const { costGuard, orchestrator } = await buildHarness({
+      provider,
+      balanceFloorCu: 10,
+      maxSessionCu: 25,
+    });
+
+    try {
+      // Disallows idleTimeoutSec: 0 and out-of-bounds policy unless COLAB_FORGE_ALLOW_UNSAFE_POLICY=1
+      expect(() => costGuard.updatePolicy({ defaultServiceIdleSec: 0 })).toThrow(
+        PolicyValidationError,
+      );
+      await expect(orchestrator.ensureService("voice-tts", { idleTimeoutSec: 0 })).rejects.toThrow(
+        PolicyValidationError,
+      );
+      expect(() => costGuard.updatePolicy({ maxSessionCu: 100_000 })).toThrow();
+
+      // Opt-in allows defaultServiceIdleSec: 0
+      process.env.COLAB_FORGE_ALLOW_UNSAFE_POLICY = "1";
+      try {
+        expect(costGuard.updatePolicy({ defaultServiceIdleSec: 0 }).defaultServiceIdleSec).toBe(0);
+      } finally {
+        delete process.env.COLAB_FORGE_ALLOW_UNSAFE_POLICY;
+      }
+      costGuard.updatePolicy({ defaultServiceIdleSec: 600 });
+
+      // Concurrent provision race test: balance=11.5, floor=10, L4=2.33 CU/hr.
+      // First provision reserves 2.33 CU; second concurrent provision sees 11.5 - 2.33 = 9.17 <= 10 -> rejected!
+      const origProvision = provider.provision.bind(provider);
+      vi.spyOn(provider, "provision").mockImplementation(async (name, gpus, opts) => {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return origProvision(name, gpus, opts);
+      });
+
+      const results = await Promise.allSettled([
+        orchestrator.ensureService("image-flux", { gpuPreferences: ["L4"] }),
+        orchestrator.ensureService("video-gen", { gpuPreferences: ["L4"] }),
+      ]);
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r) => r.status === "rejected");
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(CostGuardError);
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("scales StateStore with summaries, active-job count, terminal eviction (>200), compact JSON, debounced writes, and capped job metrics", async () => {
+    const store = new StateStore({ stateDir, debounceMs: 50 });
+    await store.init();
+
+    // Create 205 terminal jobs + 2 active jobs -> terminal jobs evicted down to 200
+    const baseMs = Date.now() - 300_000;
+    for (let i = 0; i < 205; i += 1) {
+      const ts = new Date(baseMs + i * 1000).toISOString();
+      const job: JobRecord = {
+        jobId: `term-${String(i).padStart(3, "0")}`,
+        recipeId: "train-script",
+        state: "completed",
+        params: { entrypoint: "train.py" },
+        metrics: [{ step: 1, loss: 0.5, timestamp: ts }],
+        latestMetrics: { step: 1, loss: 0.5, timestamp: ts },
+        progress: 1,
+        artifactsDir: path.join(runsDir, `term-${i}`),
+        createdAt: ts,
+        updatedAt: ts,
+        finishedAt: ts,
+        logs: [{ timestamp: ts, stream: "stdout", line: "done" }],
+      };
+      await store.saveJob(job, { immediate: false });
+    }
+    for (let i = 0; i < 2; i += 1) {
+      const ts = new Date(baseMs + (210 + i) * 1000).toISOString();
+      await store.saveJob(
+        {
+          jobId: `active-${i}`,
+          recipeId: "train-script",
+          state: "running",
+          params: { entrypoint: "train.py" },
+          metrics: [{ step: 2, loss: 0.4, timestamp: ts }],
+          latestMetrics: { step: 2, loss: 0.4, timestamp: ts },
+          progress: 0.5,
+          artifactsDir: path.join(runsDir, `active-${i}`),
+          createdAt: ts,
+          updatedAt: ts,
+          logs: [{ timestamp: ts, stream: "stdout", line: "running" }],
+        },
+        { immediate: true },
+      );
+    }
+
+    expect(store.countActiveJobs()).toBe(2);
+    expect(store.listJobs()).toHaveLength(202); // 200 terminal + 2 active
+    expect(store.getJob("term-000")).toBeUndefined(); // oldest evicted
+    expect(store.getJob("term-204")).toBeDefined();
+
+    // Summaries omit bulky logs/metrics while keeping counts & latestMetrics; getJob retains full data
+    const summaries = store.listJobSummaries(5);
+    expect(summaries).toHaveLength(5);
+    expect(summaries[0]!.logs).toEqual([]);
+    expect(summaries[0]!.metrics).toEqual([]);
+    expect(summaries[0]!.logCount).toBe(1);
+    expect(summaries[0]!.metricsCount).toBe(1);
+    expect(summaries[0]!.latestMetrics?.step).toBe(2);
+
+    const fullJob = store.getJob("active-1");
+    expect(fullJob?.logs).toHaveLength(1);
+    expect(fullJob?.metrics).toHaveLength(1);
+
+    // Compact JSON persisted (no pretty-print newlines/indentation inside array)
+    const rawDisk = await readFile(path.join(stateDir, "jobs.json"), "utf8");
+    expect(rawDisk.trim().includes("\n  ")).toBe(false);
+
+    // appendCappedMetric caps at 2000 while preserving first and latest points
+    const metrics: JobMetricPoint[] = [];
+    for (let step = 1; step <= 2500; step += 1) {
+      appendCappedMetric(
+        metrics,
+        { step, loss: 1 / step, timestamp: new Date().toISOString() },
+        2000,
+      );
+    }
+    expect(metrics.length).toBeLessThanOrEqual(2000);
+    expect(metrics[0]!.step).toBe(1);
+    expect(metrics[metrics.length - 1]!.step).toBe(2500);
+  });
+
+  it("transitions finished keepAlive jobs to idle auto-stop, caps stacked extendSession at 24h, and reads version from getAppVersion()", async () => {
+    const provider = new MockComputeProvider({
+      initialBalanceCu: 500,
+      simulateTrainingSteps: 2,
+      stepDelayMs: 5,
+    });
+    const { orchestrator } = await buildHarness({ provider });
+
+    try {
+      // Finished keepAlive: true job transitions to defaultServiceIdleSec (600s) and auto-stops past deadline
+      const job = await orchestrator.submitJob(
+        "train-script",
+        { entrypoint: "examples/tiny_train.py" },
+        { keepAlive: true },
+      );
+      const done = await orchestrator.waitForJob(job.jobId);
+      expect(done.state).toBe("completed");
+      const kept = orchestrator.getSession(done.sessionName!);
+      expect(kept).toBeDefined();
+      expect(kept?.idleTimeoutSec).toBe(600);
+      expect(kept?.stage).toBe("idle");
+      expect(kept?.idleDeadlineAt).toBeTruthy();
+
+      const keptDeadlineMs = Date.parse(kept!.idleDeadlineAt!);
+      const stopped = await orchestrator.runIdleCheck(keptDeadlineMs + 5_000);
+      expect(stopped).toEqual([done.sessionName!]);
+      expect(provider.stopCalls).toContain(done.sessionName!);
+
+      // Stacked extendSession() caps deadline at now + 24h (86400s)
+      const svc = await orchestrator.ensureService("voice-tts", { idleTimeoutSec: 600 });
+      let latest = svc;
+      for (let i = 0; i < 30; i += 1) {
+        latest = orchestrator.extendSession(svc.name, 3600)!;
+      }
+      const nowMs = Date.now();
+      const cappedDeadlineMs = Date.parse(latest.idleDeadlineAt!);
+      expect(cappedDeadlineMs - nowMs).toBeLessThanOrEqual(86_400_000 + 2_000);
+      expect(cappedDeadlineMs - nowMs).toBeGreaterThanOrEqual(86_300_000);
+
+      // getStatus() uses package.json version via getAppVersion()
+      const pkg = JSON.parse(
+        await readFile(path.resolve(process.cwd(), "package.json"), "utf8"),
+      ) as { version: string };
+      const status = await orchestrator.getStatus();
+      expect(status.version).toBe(pkg.version);
+    } finally {
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("streams redacted live worker logs via getSessionLogs() with clamping & 404 handling", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    const secretsStore = new SecretsStore(path.join(tmpDir, "config"));
+    await secretsStore.load();
+    await secretsStore.set("MY_CUSTOM_KEY", "TopSecretWorkerToken999");
+
+    const registry = await createDefaultRecipeRegistry({
+      userRecipesDir: path.join(tmpDir, "no-user-recipes"),
+    });
+    const stateStore = new StateStore({ stateDir });
+    await stateStore.init();
+    const orchestrator = new Orchestrator({
+      provider,
+      registry,
+      costGuard: new CostGuard(provider),
+      stateStore,
+      secretsStore,
+      runsDir,
+      outputsDir,
+      healthPollIntervalMs: 25,
+      healthTimeoutMs: 5_000,
+    });
+
+    try {
+      await expect(orchestrator.getSessionLogs("nonexistent")).rejects.toBeInstanceOf(
+        NotFoundError,
+      );
+
+      const session = await orchestrator.ensureService("voice-tts");
+      provider.setMockWorkerLogs(session.name, [
+        "line 1: boot",
+        "line 2: leaked TopSecretWorkerToken999",
+        "line 3: hf_SuperSecretTokenValue123456",
+        "line 4: ready",
+      ]);
+
+      const result = await orchestrator.getSessionLogs(session.name, 2);
+      expect(result.sessionName).toBe(session.name);
+      expect(result.truncated).toBe(true);
+      expect(result.lines).toHaveLength(2);
+      expect(result.lines[0]).not.toContain("SuperSecretTokenValue");
+      expect(result.lines[0]).toContain("hf_[REDACTED]");
+      expect(result.lines[1]).toBe("line 4: ready");
+
+      const full = await orchestrator.getSessionLogs(session.name, 999);
+      expect(full.truncated).toBe(false);
+      expect(full.lines[1]).not.toContain("TopSecretWorkerToken999");
+      expect(full.lines[1]).toContain("[REDACTED]");
+    } finally {
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("persists active sessions to state/sessions.json and re-attaches live healthy services on init()", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    const { orchestrator: orch1 } = await buildHarness({
+      provider,
+      stopOnDaemonExit: false,
+    });
+
+    const booted = await orch1.ensureService("llm-serve", {
+      params: { model: "LiquidAI/LFM2.5-1.2B-Instruct" },
+      idleTimeoutSec: 300,
+    });
+    const extended = orch1.extendSession(booted.name, 600)!;
+    await orch1.shutdown();
+
+    // Verify VM is still alive on provider and session persisted on disk
+    expect((await provider.listSessions()).some((s) => s.name === booted.name)).toBe(true);
+
+    // Boot a brand-new StateStore + Orchestrator against the same stateDir & provider
+    const stateStore2 = new StateStore({ stateDir });
+    await stateStore2.init();
+    // Also seed a stale dead session that no longer exists on provider
+    await stateStore2.saveSession({
+      ...extended,
+      name: "cf-gone-session",
+    });
+
+    const registry2 = await createDefaultRecipeRegistry({
+      userRecipesDir: path.join(tmpDir, "no-user-recipes"),
+    });
+    const orch2 = new Orchestrator({
+      provider,
+      registry: registry2,
+      costGuard: new CostGuard(provider),
+      stateStore: stateStore2,
+      runsDir,
+      outputsDir,
+      healthPollIntervalMs: 25,
+      healthTimeoutMs: 5_000,
+    });
+
+    try {
+      await orch2.init();
+      const restored = orch2.getSession(booted.name);
+      expect(restored).toBeDefined();
+      expect(restored?.status).toBe("ready");
+      expect(restored?.activeModel).toBe("LiquidAI/LFM2.5-1.2B-Instruct");
+      expect(restored?.idleDeadlineAt).toBe(extended.idleDeadlineAt);
+      expect(restored?.configKey).toBe(extended.configKey);
+      // Restored session is tracked (NOT an orphan), and gone session was pruned
+      expect(orch2.getOrphans()).toEqual([]);
+      expect(stateStore2.listPersistedSessions().map((s) => s.name)).toEqual([booted.name]);
+    } finally {
+      await orch2.shutdown();
+    }
+  });
+
+  it("writes /tmp/colab_forge_watchdog_deadline over SSH when extendSession() hits 404 on vLLM", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    // Spin up a mock server that returns 200 on /health but 404 on /_watchdog/touch (like vLLM)
+    const vllmServer = http.createServer((req, res) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"status":"ok"}');
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end('{"detail":"Not Found"}');
+    });
+    const port = await new Promise<number>((resolve) => {
+      vllmServer.listen(0, "127.0.0.1", () => {
+        const addr = vllmServer.address();
+        resolve(typeof addr === "object" && addr ? addr.port : 0);
+      });
+    });
+
+    vi.spyOn(provider, "openTunnel").mockImplementation(async (sessionName, remotePort) => ({
+      sessionName,
+      localHost: "127.0.0.1",
+      localPort: port,
+      remotePort,
+      url: `http://127.0.0.1:${port}`,
+      isOpen: () => true,
+      close: async () => undefined,
+    }));
+
+    const { orchestrator } = await buildHarness({ provider });
+    try {
+      const session = await orchestrator.ensureService("llm-serve");
+      orchestrator.extendSession(session.name, 900);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      expect(provider.deadlineWrites).toHaveLength(1);
+      expect(provider.deadlineWrites[0]?.sessionName).toBe(session.name);
+      expect(provider.deadlineWrites[0]?.script).toContain("/tmp/colab_forge_watchdog_deadline");
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+      await new Promise<void>((resolve) => vllmServer.close(() => resolve()));
+    }
+  });
+
+  it("uploads LoRA adapter for llm-serve, hot-swaps on loraPath change, and acknowledges LoRA in mock chat", async () => {
+    const { provider, orchestrator } = await buildHarness();
+    const adapterDir = path.join(tmpDir, "lora-adapter-dir");
+    await mkdir(adapterDir, { recursive: true });
+    await writeFile(path.join(adapterDir, "adapter_config.json"), '{"peft_type":"LORA"}\n', "utf8");
+
+    try {
+      const base = await orchestrator.ensureService("llm-serve", {
+        params: { model: "LiquidAI/LFM2.5-1.2B-Instruct" },
+      });
+      orchestrator.beginServiceRequest(base.name);
+      orchestrator.endServiceRequest(base.name);
+
+      // Switching to LoRA adapter hot-swaps on same VM and uploads adapter dir
+      const withLora = await orchestrator.ensureService("llm-serve", {
+        params: {
+          model: "LiquidAI/LFM2.5-1.2B-Instruct",
+          loraPath: adapterDir,
+          loraName: "lora-demo",
+        },
+      });
+      expect(withLora.name).toBe(base.name);
+      expect(withLora.configKey).not.toBe(base.configKey);
+      expect(
+        provider.uploadedPaths.some((u) => u.remotePath === "/content/colab-forge/lora/lora-demo"),
+      ).toBe(true);
+
+      const chatRes = await fetch(`${withLora.endpoint}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "lora-demo",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      const chatJson = (await chatRes.json()) as {
+        choices: Array<{ message: { content: string } }>;
+      };
+      expect(chatJson.choices[0]?.message.content).toContain("LoRA: lora-demo");
+
+      // Clearing loraPath back to base model MUST trigger hot-swap to un-adapted model
+      orchestrator.beginServiceRequest(withLora.name);
+      orchestrator.endServiceRequest(withLora.name);
+      const cleared = await orchestrator.ensureService("llm-serve", {
+        params: { model: "LiquidAI/LFM2.5-1.2B-Instruct" },
+      });
+      expect(cleared.name).toBe(base.name);
+      expect(cleared.configKey).toBe(base.configKey);
+
+      const baseChatRes = await fetch(`${cleared.endpoint}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "LiquidAI/LFM2.5-1.2B-Instruct",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      const baseChatJson = (await baseChatRes.json()) as {
+        choices: Array<{ message: { content: string } }>;
+      };
+      expect(baseChatJson.choices[0]?.message.content).not.toContain("LoRA:");
+    } finally {
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("emits mock LoRA adapter artifacts for train-sft-lora jobs and filters blank tqdm lines", async () => {
+    const provider = new MockComputeProvider({
+      initialBalanceCu: 500,
+      simulateTrainingSteps: 2,
+      stepDelayMs: 5,
+    });
+    const origRun = provider.runRemoteScript.bind(provider);
+    vi.spyOn(provider, "runRemoteScript").mockImplementation(async (sessionName, script, opts) => {
+      if (script.includes("colab_forge_sft_lora.py")) {
+        opts?.onStdout?.("   ");
+        opts?.onStdout?.("\t");
+        // Trailing summary event without loss must be ignored by parseSftLoraProgressLine
+        opts?.onStdout?.(JSON.stringify({ event: "step", step: 2, max_steps: 2, epoch: 1.0 }));
+      }
+      return origRun(sessionName, script, opts);
+    });
+
+    const { orchestrator } = await buildHarness({ provider });
+    try {
+      const job = await orchestrator.submitJob("train-sft-lora", {
+        dataset: "yahma/alpaca-cleaned",
+        maxSteps: 2,
+      });
+      const done = await orchestrator.waitForJob(job.jobId);
+      expect(done.state).toBe("completed");
+      // Blank stdout lines filtered out
+      expect((done.logs ?? []).every((l) => l.line.trim().length > 0)).toBe(true);
+      // Every recorded metric point has a finite loss
+      expect(done.metrics.length).toBeGreaterThanOrEqual(2);
+      expect(done.metrics.every((m) => typeof m.loss === "number")).toBe(true);
+
+      const artifacts = await orchestrator.listJobArtifacts(job.jobId);
+      expect(artifacts.isLoraAdapter).toBe(true);
+      expect(artifacts.files.map((f) => f.path)).toContain("output/adapter/adapter_config.json");
+      expect(artifacts.files.map((f) => f.path)).toContain(
+        "output/adapter/adapter_model.safetensors",
+      );
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("retries worker startup up to 3x on SSH 429, retries openTunnel once on TUNNEL_FAILED, and syncs activeModel from /health", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    const healthServer = http.createServer((req, res) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", model: "Tongyi-MAI/Z-Image-Turbo" }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const port = await new Promise<number>((resolve) => {
+      healthServer.listen(0, "127.0.0.1", () => {
+        const addr = healthServer.address();
+        resolve(typeof addr === "object" && addr ? addr.port : 0);
+      });
+    });
+
+    let scriptAttempts = 0;
+    const origRun = provider.runRemoteScript.bind(provider);
+    vi.spyOn(provider, "runRemoteScript").mockImplementation(async (sessionName, script, opts) => {
+      scriptAttempts += 1;
+      if (scriptAttempts <= 3) {
+        return {
+          exitCode: 255,
+          stdout: "",
+          stderr: "[colab] Already-active SSH session (HTTP 429): another colab ssh is connected",
+          durationMs: 1,
+        };
+      }
+      return origRun(sessionName, script, opts);
+    });
+
+    let tunnelAttempts = 0;
+    vi.spyOn(provider, "openTunnel").mockImplementation(async (sessionName, remotePort) => {
+      tunnelAttempts += 1;
+      if (tunnelAttempts === 1) {
+        throw new ProviderError("Timed out waiting for SSH tunnel", {
+          code: "TUNNEL_FAILED",
+          retryable: true,
+        });
+      }
+      return {
+        sessionName,
+        localHost: "127.0.0.1",
+        localPort: port,
+        remotePort,
+        url: `http://127.0.0.1:${port}`,
+        isOpen: () => true,
+        close: async () => undefined,
+      };
+    });
+
+    const { orchestrator } = await buildHarness({ provider });
+    try {
+      const session = await orchestrator.ensureService("image-flux", {
+        gpuPreferences: ["L4"],
+      });
+      expect(scriptAttempts).toBe(4); // 1 initial + 3 retries
+      expect(tunnelAttempts).toBe(2); // 1 initial + 1 retry
+      expect(session.activeModel).toBe("Tongyi-MAI/Z-Image-Turbo");
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+      await new Promise<void>((resolve) => healthServer.close(() => resolve()));
+    }
+  });
+
+  it("waitForHealth fails fast on colab-cli when remote worker PID dies (OOM/crash) with worker log tail", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    Object.defineProperty(provider, "name", { value: "colab-cli", configurable: true });
+
+    // Local server that always returns 503 so /health never succeeds
+    const deadHealthServer = http.createServer((_req, res) => {
+      res.writeHead(503);
+      res.end("not ready");
+    });
+    const port = await new Promise<number>((resolve) => {
+      deadHealthServer.listen(0, "127.0.0.1", () => {
+        const addr = deadHealthServer.address();
+        resolve(typeof addr === "object" && addr ? addr.port : 0);
+      });
+    });
+
+    vi.spyOn(provider, "openTunnel").mockImplementation(async (sessionName, remotePort) => ({
+      sessionName,
+      localHost: "127.0.0.1",
+      localPort: port,
+      remotePort,
+      url: `http://127.0.0.1:${port}`,
+      isOpen: () => true,
+      close: async () => undefined,
+    }));
+
+    const origRun = provider.runRemoteScript.bind(provider);
+    vi.spyOn(provider, "runRemoteScript").mockImplementation(async (sessionName, script, opts) => {
+      if (script.includes("colab_forge_worker.pid") && script.includes("echo DEAD")) {
+        return { exitCode: 0, stdout: "DEAD\n", stderr: "", durationMs: 1 };
+      }
+      if (script.includes("tail -n 35 /tmp/colab_forge_worker.log")) {
+        return {
+          exitCode: 0,
+          stdout: "RuntimeError: Model requires >=20 GB RAM (L4/A100/G4)\n",
+          stderr: "",
+          durationMs: 1,
+        };
+      }
+      return origRun(sessionName, script, opts);
+    });
+
+    const registry = await createDefaultRecipeRegistry({
+      userRecipesDir: path.join(tmpDir, "no-user-recipes"),
+    });
+    const stateStore = new StateStore({ stateDir });
+    await stateStore.init();
+    const orchestrator = new Orchestrator({
+      provider,
+      registry,
+      costGuard: new CostGuard(provider),
+      stateStore,
+      runsDir,
+      outputsDir,
+      healthPollIntervalMs: 15,
+      healthTimeoutMs: 15_000,
+      workerLivenessCheckIntervalMs: 30,
+    });
+
+    try {
+      const t0 = Date.now();
+      const caught = await orchestrator.ensureService("image-flux").catch((e: unknown) => e);
+      expect(caught).toBeInstanceOf(Error);
+      const msg = (caught as Error).message;
+      // Clean extracted RuntimeError headline must appear FIRST, before Technical Log delimiter
+      expect(msg.startsWith("RuntimeError: Model requires >=20 GB RAM (L4/A100/G4)")).toBe(true);
+      expect(msg).toContain(TECHNICAL_LOG_DELIMITER);
+      // Must fail fast well under the 15s healthTimeoutMs (accounts for colab-cli 1.5s pre-tunnel pause)
+      expect(Date.now() - t0).toBeLessThan(5_000);
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+      await new Promise<void>((resolve) => deadHealthServer.close(() => resolve()));
+    }
+  });
+
+  it("filters out undersized T4 before provisioning heavy models and extracts clean 1-line worker errors", async () => {
+    // 1. Pre-provision GPU filtering unit checks
+    expect(
+      filterCompatibleGpuPreferences(["L4", "A100", "G4", "T4"], "Tongyi-MAI/Z-Image-Turbo").gpus,
+    ).toEqual(["L4", "A100", "G4"]);
+    expect(
+      filterCompatibleGpuPreferences(["L4", "A100", "G4", "T4"], "black-forest-labs/FLUX.2-dev")
+        .gpus,
+    ).toEqual(["L4", "A100", "G4"]);
+    expect(
+      filterCompatibleGpuPreferences(["L4", "A100", "G4", "T4"], "stabilityai/sdxl-turbo").gpus,
+    ).toEqual(["L4", "A100", "G4", "T4"]);
+    expect(
+      filterCompatibleGpuPreferences(["G4", "A100", "L4", "T4"], "Qwen/Qwen3-8B").gpus,
+    ).toEqual(["G4", "A100", "L4", "T4"]);
+    expect(
+      filterCompatibleGpuPreferences(["G4", "A100", "L4", "T4"], "Qwen/Qwen2.5-7B-Instruct").gpus,
+    ).toEqual(["G4", "A100", "L4"]);
+
+    // 2. When L4/A100/G4 are all busy for FLUX.2-dev, Orchestrator MUST NOT fall back to T4 and surfaces crisp error
+    const busyProvider = new MockComputeProvider({
+      initialBalanceCu: 500,
+      busyGpus: ["L4", "A100", "G4"],
+    });
+    const { orchestrator } = await buildHarness({ provider: busyProvider });
+    try {
+      await expect(
+        orchestrator.ensureService("image-flux", {
+          params: { model: "black-forest-labs/FLUX.2-dev" },
+        }),
+      ).rejects.toThrow(
+        /No compatible GPU \(L4, A100, G4\) is currently available on Colab for black-forest-labs\/FLUX\.2-dev\. Retry shortly or switch to a T4-compatible model\./,
+      );
+      expect(busyProvider.provisionCalls).toHaveLength(1);
+      expect(busyProvider.provisionCalls[0]?.gpuPreferences).toEqual(["L4", "A100", "G4"]);
+    } finally {
+      await orchestrator.shutdown();
+    }
+
+    // 3. extractCleanWorkerError strips FutureWarning/traceback noise and promotes root cause before delimiter
+    const noisyLog = [
+      "/usr/local/lib/python3.13/site-packages/diffusers/foo.py:10: FutureWarning: deprecated",
+      "warnings.warn('old api')",
+      "[colab-forge] ERROR: Model black-forest-labs/FLUX.2-dev requires >=20 GB RAM (L4/A100/G4).",
+      "Traceback (most recent call last):",
+      '  File "/tmp/colab_forge_image_worker.py", line 42, in <module>',
+      "RuntimeError: Model black-forest-labs/FLUX.2-dev requires >=20 GB RAM (L4/A100/G4).",
+    ].join("\n");
+    const extracted = extractCleanWorkerError(noisyLog, "Generic fallback");
+    expect(
+      extracted.startsWith("Model black-forest-labs/FLUX.2-dev requires >=20 GB RAM (L4/A100/G4)."),
+    ).toBe(true);
+    expect(extracted).toContain(TECHNICAL_LOG_DELIMITER);
+
+    const oomExtracted = extractCleanWorkerError(
+      "torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB",
+      "Generic fallback",
+    );
+    expect(oomExtracted.startsWith("GPU ran out of memory (CUDA OOM).")).toBe(true);
+
+    const gatedExtracted = extractCleanWorkerError(
+      "huggingface_hub.errors.GatedRepoError: 401 Client Error: Cannot access gated repo",
+      "Generic fallback",
+    );
+    expect(gatedExtracted).toMatch(/^This Hugging Face model requires access approval/);
+  });
+
+  it("lists job artifacts, detects LoRA adapters, and safely resolves files while blocking traversal & symlinks", async () => {
+    const { stateStore, orchestrator } = await buildHarness();
+    const jobDir = path.join(runsDir, "job-art-1");
+    const adapterDir = path.join(jobDir, "output", "adapter");
+    await mkdir(adapterDir, { recursive: true });
+    await writeFile(path.join(adapterDir, "adapter_config.json"), '{"peft_type":"LORA"}\n', "utf8");
+    await writeFile(path.join(jobDir, "output", "metrics.json"), '{"loss":0.2}\n', "utf8");
+
+    const outsideSecret = path.join(tmpDir, "outside-secret.txt");
+    await writeFile(outsideSecret, "TOP_SECRET", "utf8");
+    await symlink(outsideSecret, path.join(jobDir, "output", "leak.txt"));
+
+    const now = new Date().toISOString();
+    await stateStore.saveJob({
+      jobId: "job-art-1",
+      recipeId: "train-sft-lora",
+      state: "completed",
+      params: { dataset: "tatsu-lab/alpaca" },
+      metrics: [],
+      artifactsDir: jobDir,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    try {
+      const listed = await orchestrator.listJobArtifacts("job-art-1");
+      expect(listed.jobId).toBe("job-art-1");
+      expect(listed.isLoraAdapter).toBe(true);
+      expect(listed.files.map((f) => f.path)).toEqual([
+        "output/adapter/adapter_config.json",
+        "output/metrics.json",
+      ]);
+
+      const resolved = await orchestrator.resolveJobArtifactFile(
+        "job-art-1",
+        "output/metrics.json",
+      );
+      expect(resolved.fileName).toBe("metrics.json");
+      expect(resolved.sizeBytes).toBeGreaterThan(0);
+      expect(resolved.realPath).toBe(await realpath(path.join(jobDir, "output", "metrics.json")));
+
+      // Traversal & symlink attempts must be refused with 400 InvalidRequestError
+      await expect(
+        orchestrator.resolveJobArtifactFile("job-art-1", "../outside-secret.txt"),
+      ).rejects.toBeInstanceOf(InvalidRequestError);
+      await expect(
+        orchestrator.resolveJobArtifactFile("job-art-1", "output/leak.txt"),
+      ).rejects.toBeInstanceOf(InvalidRequestError);
+      await expect(
+        orchestrator.resolveJobArtifactFile("job-art-1", "/etc/passwd"),
+      ).rejects.toBeInstanceOf(InvalidRequestError);
+      await expect(
+        orchestrator.resolveJobArtifactFile("job-art-1", "output/nope.bin"),
+      ).rejects.toBeInstanceOf(NotFoundError);
+      await expect(orchestrator.listJobArtifacts("unknown-job")).rejects.toBeInstanceOf(
+        NotFoundError,
+      );
+    } finally {
+      await orchestrator.shutdown();
+    }
   });
 });

@@ -53,6 +53,7 @@
     "start": "node dist/src/server.js",
     "test": "vitest run",
     "test:web": "pnpm --filter @colab-forge/web test",
+    "test:e2e": "playwright test",
     "lint": "biome check .",
     "format": "biome format --write .",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
@@ -79,10 +80,12 @@
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
     "@modelcontextprotocol/client": "2.4.0",
+    "@playwright/test": "^1.65.1",
     "@types/express": "^4.17.21",
     "@types/node": "^22.10.0",
     "tsx": "^4.19.0",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
-  }
+  },
+  "packageManager": "pnpm@12.17.0+sha512.b8d223ebec04b580a89ed206daa71d1bccb6a1ee1d52efa95cc3b0db75271561df8f0d8e2c43add39c5ec08018af7a8a95108e7090f95a29f88727b7a40fd53d"
 }

@@ -29,15 +29,22 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const optionRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
     setQuery("");
     setActiveIndex(0);
     const frame = window.requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
-    return () => window.cancelAnimationFrame(frame);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      previousFocusRef.current?.focus?.();
+    };
   }, [open]);
 
   const filtered = useMemo(() => {
@@ -66,12 +73,41 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
     }
   }, [ordered.length, activeIndex]);
 
+  const activeAction = ordered[activeIndex] ?? null;
+  const activeOptionId = activeAction ? `cmd-opt-${activeAction.id}` : undefined;
+
+  // Keep keyboard-selected item scrolled into view
+  useEffect(() => {
+    if (!open || !activeAction) return;
+    const el = optionRefs.current.get(activeAction.id);
+    el?.scrollIntoView?.({ block: "nearest" });
+  }, [open, activeAction]);
+
   useEffect(() => {
     if (!open) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();
+        return;
+      }
+      if (e.key === "Tab" && dialogRef.current) {
+        const focusable = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'input, button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusable.length > 0) {
+          const first = focusable[0]!;
+          const last = focusable[focusable.length - 1]!;
+          if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
         return;
       }
       if (ordered.length === 0) return;
@@ -109,6 +145,7 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
       }}
     >
       <dialog
+        ref={dialogRef}
         open
         className="cmd-dialog"
         aria-modal="true"
@@ -123,6 +160,11 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="cmd-listbox"
+            aria-autocomplete="list"
+            aria-activedescendant={activeOptionId}
             className="cmd-input"
             value={query}
             onChange={(e) => {
@@ -135,7 +177,14 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
           <kbd className="kbd">Esc</kbd>
         </div>
 
-        <div className="cmd-list" aria-label="Commands">
+        <div
+          id="cmd-listbox"
+          // biome-ignore lint/a11y/useSemanticElements: WAI-ARIA combobox popup listbox with rich command rows
+          role="listbox"
+          tabIndex={-1}
+          className="cmd-list"
+          aria-label="Commands"
+        >
           {ordered.length === 0 ? (
             <div className="cmd-empty">No matching commands for “{query}”.</div>
           ) : (
@@ -143,17 +192,29 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
               const items = ordered.filter((a) => a.section === section);
               if (items.length === 0) return null;
               return (
-                <div key={section} className="cmd-group">
-                  <div className="cmd-section">{section}</div>
+                <fieldset key={section} className="cmd-group" aria-label={section}>
+                  <div className="cmd-section" aria-hidden="true">
+                    {section}
+                  </div>
                   {items.map((action) => {
                     const idx = runningIdx++;
                     const isActive = idx === activeIndex;
                     return (
                       <button
                         key={action.id}
+                        id={`cmd-opt-${action.id}`}
+                        ref={(node) => {
+                          if (node) {
+                            optionRefs.current.set(action.id, node);
+                          } else {
+                            optionRefs.current.delete(action.id);
+                          }
+                        }}
                         type="button"
+                        // biome-ignore lint/a11y/useSemanticElements: custom ARIA combobox option button
+                        role="option"
+                        aria-selected={isActive}
                         data-cmd-option="true"
-                        aria-current={isActive ? "true" : undefined}
                         className={`cmd-item ${isActive ? "active" : ""} ${action.danger ? "danger" : ""}`}
                         onMouseEnter={() => setActiveIndex(idx)}
                         onClick={() => {
@@ -172,7 +233,7 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
                       </button>
                     );
                   })}
-                </div>
+                </fieldset>
               );
             })
           )}

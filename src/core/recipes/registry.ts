@@ -3,7 +3,7 @@
 // RecipeRegistry: loads built-in TypeScript recipes and optional user-defined
 // YAML recipes from `~/.config/colab-forge/recipes/*.{yaml,yml}`.
 
-import { readFile, readdir } from "node:fs/promises";
+import { lstat, readFile, readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -65,12 +65,47 @@ export const BUILTIN_RECIPE_IDS: ReadonlySet<string> = new Set(
   BUILTIN_RECIPES.map((recipe) => recipe.spec.id),
 );
 
-const YamlParamDefSchema = z.object({
-  type: z.enum(["string", "number", "boolean"]).default("string"),
-  default: z.union([z.string(), z.number(), z.boolean()]).optional(),
-  required: z.boolean().default(false),
-  description: z.string().optional(),
-});
+import { SECRET_NAME_RE } from "../secrets-store.js";
+
+export const MAX_USER_YAML_RECIPE_BYTES = 256 * 1024;
+
+export function isSafeRemoteOutputDir(dir: string): boolean {
+  if (typeof dir !== "string" || dir.length === 0 || /[\0\r\n]/.test(dir)) {
+    return false;
+  }
+  if (!dir.startsWith("/")) {
+    return false;
+  }
+  if (dir.split("/").includes("..")) {
+    return false;
+  }
+  const normalized = path.posix.normalize(dir);
+  return (
+    normalized === "/content" ||
+    normalized.startsWith("/content/") ||
+    normalized.startsWith("/tmp/")
+  );
+}
+
+const YamlParamDefSchema = z
+  .object({
+    type: z.enum(["string", "number", "boolean"]).default("string"),
+    default: z.union([z.string(), z.number(), z.boolean()]).optional(),
+    required: z.boolean().default(false),
+    description: z.string().optional(),
+  })
+  .refine(
+    (val) => {
+      if (val.default === undefined) return true;
+      if (val.type === "string") return typeof val.default === "string";
+      if (val.type === "number") return typeof val.default === "number";
+      return typeof val.default === "boolean";
+    },
+    {
+      message: "Parameter default value must match its declared type",
+      path: ["default"],
+    },
+  );
 
 export const UserYamlRecipeSchema = z
   .object({
@@ -100,7 +135,15 @@ export const UserYamlRecipeSchema = z
     defaultIdleTimeoutSec: z.number().int().nonnegative().optional(),
     estColdStartSec: z.number().int().positive().optional(),
     endpoints: z.array(z.string().min(1)).optional(),
-    remoteOutputDir: z.string().min(1).optional(),
+    remoteOutputDir: z
+      .string()
+      .min(1)
+      .refine(
+        isSafeRemoteOutputDir,
+        'remoteOutputDir must be under "/content/" or "/tmp/" without ".." traversal',
+      )
+      .optional(),
+    secrets: z.array(z.string().regex(SECRET_NAME_RE)).optional(),
     env: z.record(z.string(), z.string()).optional(),
     params: z.record(z.string(), YamlParamDefSchema).optional(),
     bootstrapScript: z.string().optional(),
@@ -115,7 +158,9 @@ export type UserYamlRecipe = z.infer<typeof UserYamlRecipeSchema>;
 
 function buildYamlParamsSchema(defs: UserYamlRecipe["params"]): z.ZodType<Record<string, unknown>> {
   if (!defs || Object.keys(defs).length === 0) {
-    return z.looseObject({});
+    return z.strictObject({
+      hfToken: z.string().min(1).optional(),
+    });
   }
 
   const shape: Record<string, z.ZodTypeAny> = {};
@@ -144,6 +189,10 @@ function buildYamlParamsSchema(defs: UserYamlRecipe["params"]): z.ZodType<Record
     }
 
     shape[key] = field;
+  }
+
+  if (!Object.prototype.hasOwnProperty.call(shape, "hfToken")) {
+    shape.hfToken = z.string().min(1).optional();
   }
 
   return z.object(shape);
@@ -232,6 +281,8 @@ export function adaptYamlRecipe(raw: UserYamlRecipe): RecipePlugin {
       defaultIdleTimeoutSec,
       ...(raw.estColdStartSec !== undefined ? { estColdStartSec: raw.estColdStartSec } : {}),
       ...(raw.endpoints !== undefined ? { endpoints: raw.endpoints } : {}),
+      ...(raw.secrets && raw.secrets.length > 0 ? { allowedSecrets: raw.secrets } : {}),
+      source: "user-yaml",
       paramsSchema,
     },
     ...(raw.remoteOutputDir !== undefined ? { remoteOutputDir: raw.remoteOutputDir } : {}),
@@ -320,6 +371,33 @@ export class RecipeRegistry {
   }
 
   private async loadUserYamlRecipes(): Promise<void> {
+    try {
+      const dirStat = await lstat(this.userRecipesDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        this.warn(
+          `Refusing to load user recipes from non-directory or symlink path "${this.userRecipesDir}".`,
+        );
+        return;
+      }
+      if (process.platform !== "win32" && (dirStat.mode & 0o002) !== 0) {
+        this.warn(
+          `Refusing to load user recipes from world-writable directory "${this.userRecipesDir}". Run chmod 700 to secure it.`,
+        );
+        return;
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return;
+      }
+      this.warn(
+        `Unable to inspect user recipes directory "${this.userRecipesDir}": ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return;
+    }
+
     let entries: string[];
     try {
       entries = await readdir(this.userRecipesDir);
@@ -340,9 +418,27 @@ export class RecipeRegistry {
       .filter((name) => name.endsWith(".yaml") || name.endsWith(".yml"))
       .sort((a, b) => a.localeCompare(b));
 
+    const seenYamlIds = new Set<string>();
+
     for (const filename of yamlFiles) {
       const fullPath = path.join(this.userRecipesDir, filename);
       try {
+        const fileStat = await lstat(fullPath);
+        if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+          this.warn(`Skipping non-regular or symlink recipe file "${fullPath}".`);
+          continue;
+        }
+        if (process.platform !== "win32" && (fileStat.mode & 0o002) !== 0) {
+          this.warn(`Skipping world-writable recipe file "${fullPath}".`);
+          continue;
+        }
+        if (fileStat.size > MAX_USER_YAML_RECIPE_BYTES) {
+          this.warn(
+            `Skipping oversized recipe YAML "${fullPath}" (${fileStat.size} bytes > ${MAX_USER_YAML_RECIPE_BYTES} bytes).`,
+          );
+          continue;
+        }
+
         const rawText = await readFile(fullPath, "utf8");
         const parsedYaml: unknown = parseYaml(rawText);
 
@@ -361,6 +457,14 @@ export class RecipeRegistry {
           );
           continue;
         }
+
+        if (seenYamlIds.has(result.data.id)) {
+          this.warn(
+            `Skipping duplicate user recipe ID "${result.data.id}" in "${fullPath}" (already loaded from another YAML file).`,
+          );
+          continue;
+        }
+        seenYamlIds.add(result.data.id);
 
         this.register(adaptYamlRecipe(result.data));
       } catch (err) {

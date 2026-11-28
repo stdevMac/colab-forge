@@ -1,7 +1,9 @@
 // recipes/video-gen.ts
 //
-// Built-in service recipe for Lightricks LTX-Video and Wan2.1/Wan2.2 text-to-video
-// generation serving POST /generate (H.264 MP4) on L4/A100/G4/T4 Colab GPUs.
+// Built-in service recipe for Wan2.1/Wan2.2, CogVideoX, LTX-Video/LTX-2, and
+// HunyuanVideo text-to-video generation serving local gateway POST /api/generate/video
+// (remote worker POST /generate, H.264 MP4) with FP8 layerwise casting, VAE tiling/slicing,
+// and CPU offload on L4/A100/G4 Colab GPUs.
 
 import { type GpuTier, defineRecipe, z } from "../src/core/recipe-api.js";
 import {
@@ -16,6 +18,8 @@ import {
 export interface CuratedVideoModel {
   id: string;
   label: string;
+  license: string;
+  gated: boolean;
   minVramGb: number;
   recommendedGpu: GpuTier;
   note: string;
@@ -25,30 +29,20 @@ export const CURATED_VIDEO_MODELS: readonly CuratedVideoModel[] = [
   {
     id: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
     label: "Wan 2.1 T2V 1.3B (Default)",
+    license: "Apache-2.0",
+    gated: false,
     minVramGb: 16,
     recommendedGpu: "L4",
-    note: "Fast, live-verified 1.3B DiT (WanPipeline) with smooth natural motion on L4/A100/G4.",
-  },
-  {
-    id: "Lightricks/LTX-Video",
-    label: "LTX-Video 2B",
-    minVramGb: 18,
-    recommendedGpu: "L4",
-    note: "Crisp 2B DiT text-to-video model (LTXPipeline, 52GB+ RAM recommended: L4/A100/G4).",
+    note: "Live-verified 1.4B DiT (WanPipeline) with smooth natural motion on L4+ (Apache-2.0).",
   },
   {
     id: "Lightricks/LTX-Video-0.9.5",
-    label: "LTX-Video 0.9.5",
-    minVramGb: 18,
+    label: "LTX-Video 0.9.5 (2B)",
+    license: "LTX",
+    gated: false,
+    minVramGb: 16,
     recommendedGpu: "L4",
-    note: "Refined LTX-Video 0.9.5 checkpoint (LTXPipeline) with improved motion coherence.",
-  },
-  {
-    id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
-    label: "Wan 2.2 TI2V 5B",
-    minVramGb: 22,
-    recommendedGpu: "L4",
-    note: "2026 5B TI2V model (WanPipeline) for high-fidelity video on L4/A100/G4.",
+    note: "Live-verified fast 2B video DiT (LTXPipeline) on L4+ (ungated).",
   },
 ];
 
@@ -69,6 +63,7 @@ function buildVideoWorkerPython(
 
   return `import inspect
 import os
+import sys
 import tempfile
 import threading
 from typing import Any, Optional
@@ -84,9 +79,24 @@ from pydantic import BaseModel
 ${watchdogCode}
 
 MODEL_ID = ${JSON.stringify(params.model)}
-IS_WAN = "wan" in MODEL_ID.lower()
 DEFAULT_STEPS = ${params.defaultSteps}
 REMOTE_PORT = ${port}
+
+
+def _detect_pipeline_kind(model_id: str) -> str:
+    lower = (model_id or "").lower()
+    if "wan" in lower:
+        return "wan"
+    if "cogvideox" in lower:
+        return "cogvideox"
+    if "hunyuanvideo" in lower or "hunyuan-video" in lower:
+        return "hunyuan"
+    if "ltx-2" in lower or "ltx2" in lower:
+        return "ltx2"
+    return "ltx"
+
+
+PIPELINE_KIND = _detect_pipeline_kind(MODEL_ID)
 
 app = FastAPI(title="colab-forge video-gen worker")
 register_watchdog_routes(app)
@@ -119,21 +129,15 @@ def _detect_vram_gb() -> float:
     return 0.0
 
 
-def _snap_dim(value: int, low: int = 256, high: int = 768, multiple: int = 32) -> int:
+def _snap_dim(value: int, low: int = 256, high: int = 832, multiple: int = 16) -> int:
     clamped = max(low, min(high, int(value)))
     snapped = int(round(clamped / float(multiple))) * multiple
     return max(low, min(high, snapped))
 
 
-def _snap_ltx_frames(value: int, low: int = 9, high: int = 97) -> int:
+def _snap_mod_frames(value: int, low: int, high: int, step: int) -> int:
     clamped = max(low, min(high, int(value)))
-    snapped = int(round((clamped - 1) / 8.0)) * 8 + 1
-    return max(low, min(high, snapped))
-
-
-def _snap_wan_frames(value: int, low: int = 9, high: int = 81) -> int:
-    clamped = max(low, min(high, int(value)))
-    snapped = int(round((clamped - 1) / 4.0)) * 4 + 1
+    snapped = int(round((clamped - 1) / float(step))) * step + 1
     return max(low, min(high, snapped))
 
 
@@ -176,6 +180,41 @@ def _frame_to_uint8_rgb(frame: Any) -> np.ndarray:
     return arr
 
 
+def _apply_video_memory_opts(pipe: Any, has_cuda: bool, use_bf16: bool) -> Any:
+    vram_gb = _detect_vram_gb()
+    if has_cuda and use_bf16 and 0.0 < vram_gb < 48.0:
+        for attr in ("transformer", "transformer_2"):
+            comp = getattr(pipe, attr, None)
+            if (
+                comp is not None
+                and hasattr(comp, "enable_layerwise_casting")
+                and hasattr(torch, "float8_e4m3fn")
+            ):
+                try:
+                    comp.enable_layerwise_casting(
+                        storage_dtype=torch.float8_e4m3fn,
+                        compute_dtype=torch.bfloat16,
+                    )
+                except Exception:
+                    pass
+
+    if has_cuda:
+        pipe.enable_model_cpu_offload()
+    vae = getattr(pipe, "vae", None)
+    if vae is not None:
+        if hasattr(vae, "enable_tiling"):
+            try:
+                vae.enable_tiling()
+            except Exception:
+                pass
+        if hasattr(vae, "enable_slicing"):
+            try:
+                vae.enable_slicing()
+            except Exception:
+                pass
+    return pipe
+
+
 def _load_pipeline():
     global _pipeline
     if _pipeline is not None:
@@ -196,7 +235,7 @@ def _load_pipeline():
     if hf_token:
         load_kwargs["token"] = hf_token
 
-    if IS_WAN:
+    if PIPELINE_KIND == "wan":
         from diffusers import WanPipeline
 
         wan_kwargs = dict(load_kwargs)
@@ -218,39 +257,45 @@ def _load_pipeline():
             pipe = _from_pretrained_with_dtype(
                 WanPipeline.from_pretrained, MODEL_ID, dtype, load_kwargs
             )
+    elif PIPELINE_KIND == "cogvideox":
+        from diffusers import CogVideoXPipeline
+
+        pipe = _from_pretrained_with_dtype(
+            CogVideoXPipeline.from_pretrained, MODEL_ID, dtype, load_kwargs
+        )
+    elif PIPELINE_KIND == "hunyuan":
+        from diffusers import HunyuanVideoPipeline
+
+        pipe = _from_pretrained_with_dtype(
+            HunyuanVideoPipeline.from_pretrained, MODEL_ID, dtype, load_kwargs
+        )
+    elif PIPELINE_KIND == "ltx2":
+        import diffusers
+
+        ltx2_cls = getattr(diffusers, "LTX2Pipeline", None)
+        if ltx2_cls is not None:
+            pipe = _from_pretrained_with_dtype(
+                ltx2_cls.from_pretrained, MODEL_ID, dtype, load_kwargs
+            )
+        else:
+            print(
+                "[colab-forge] LTX2Pipeline unavailable in installed diffusers; trying DiffusionPipeline",
+                file=sys.stderr,
+                flush=True,
+            )
+            from diffusers import DiffusionPipeline
+
+            pipe = _from_pretrained_with_dtype(
+                DiffusionPipeline.from_pretrained, MODEL_ID, dtype, load_kwargs
+            )
     else:
         from diffusers import LTXPipeline
 
         pipe = _from_pretrained_with_dtype(
             LTXPipeline.from_pretrained, MODEL_ID, dtype, load_kwargs
         )
-        vram_gb = _detect_vram_gb()
-        if has_cuda and use_bf16 and 0.0 < vram_gb < 20.0:
-            transformer = getattr(pipe, "transformer", None)
-            if (
-                transformer is not None
-                and hasattr(transformer, "enable_layerwise_casting")
-                and hasattr(torch, "float8_e4m3fn")
-            ):
-                try:
-                    transformer.enable_layerwise_casting(
-                        storage_dtype=torch.float8_e4m3fn,
-                        compute_dtype=torch.bfloat16,
-                    )
-                except Exception:
-                    pass
 
-    if has_cuda:
-        pipe.enable_model_cpu_offload()
-    try:
-        pipe.vae.enable_tiling()
-    except Exception:
-        pass
-    try:
-        pipe.vae.enable_slicing()
-    except Exception:
-        pass
-
+    pipe = _apply_video_memory_opts(pipe, has_cuda, use_bf16)
     _pipeline = pipe
     touch_heartbeat()
     return _pipeline
@@ -281,7 +326,7 @@ def health():
         "status": "ok",
         "recipe": "video-gen",
         "model": MODEL_ID,
-        "pipeline": "wan" if IS_WAN else "ltx",
+        "pipeline": PIPELINE_KIND,
         "ready": _pipeline is not None,
     }
 
@@ -308,15 +353,25 @@ def generate_video(req: VideoGenerateRequest):
     if not prompt:
         raise HTTPException(status_code=400, detail="prompt must not be empty")
 
-    if IS_WAN:
+    if PIPELINE_KIND == "wan":
         width = _snap_dim(req.width, 256, 832, 16)
         height = _snap_dim(req.height, 256, 832, 16)
-        num_frames = _snap_wan_frames(req.num_frames, 9, 81)
+        num_frames = _snap_mod_frames(req.num_frames, 9, 81, 4)
         default_guidance = 5.0
+    elif PIPELINE_KIND == "cogvideox":
+        width = _snap_dim(req.width, 256, 768, 16)
+        height = _snap_dim(req.height, 256, 768, 16)
+        num_frames = _snap_mod_frames(req.num_frames, 9, 81, 4)
+        default_guidance = 6.0
+    elif PIPELINE_KIND == "hunyuan":
+        width = _snap_dim(req.width, 256, 832, 16)
+        height = _snap_dim(req.height, 256, 832, 16)
+        num_frames = _snap_mod_frames(req.num_frames, 9, 61, 4)
+        default_guidance = 6.0
     else:
         width = _snap_dim(req.width, 256, 768, 32)
         height = _snap_dim(req.height, 256, 768, 32)
-        num_frames = _snap_ltx_frames(req.num_frames, 9, 97)
+        num_frames = _snap_mod_frames(req.num_frames, 9, 97, 8)
         default_guidance = 3.0
 
     steps = max(4, min(50, int(req.num_inference_steps)))
@@ -329,18 +384,26 @@ def generate_video(req: VideoGenerateRequest):
     if req.seed is not None:
         generator = torch.Generator(device="cpu").manual_seed(int(req.seed))
 
+    call_kwargs: dict[str, Any] = {
+        "prompt": prompt,
+        "negative_prompt": req.negative_prompt,
+        "width": width,
+        "height": height,
+        "num_frames": num_frames,
+        "num_inference_steps": steps,
+        "guidance_scale": guidance_scale,
+        "generator": generator,
+    }
+    try:
+        sig = inspect.signature(pipe.__call__).parameters
+        if "negative_prompt" not in sig:
+            call_kwargs.pop("negative_prompt", None)
+    except Exception:
+        pass
+
     try:
         with busy_heartbeat(), _gen_lock, torch.inference_mode():
-            result = pipe(
-                prompt=prompt,
-                negative_prompt=req.negative_prompt,
-                width=width,
-                height=height,
-                num_frames=num_frames,
-                num_inference_steps=steps,
-                guidance_scale=guidance_scale,
-                generator=generator,
-            )
+            result = pipe(**call_kwargs)
     except Exception as err:
         if _is_cuda_oom(err):
             _clear_cuda_cache()
@@ -409,9 +472,9 @@ if __name__ == "__main__":
 export const videoGenRecipe = defineRecipe({
   spec: {
     id: "video-gen",
-    name: "Text-to-Video (LTX-Video / Wan2.1 & Wan2.2)",
+    name: "Text-to-Video (Wan2.1 & 2.2 / CogVideoX / LTX-Video / HunyuanVideo)",
     description:
-      "Serves a FastAPI text-to-video worker supporting Lightricks LTX-Video (LTXPipeline) and Wan2.1/Wan2.2 (WanPipeline) encoding universal H.264 MP4 output on L4/A100/G4/T4 GPUs.",
+      "Serves a FastAPI text-to-video worker (gateway /api/generate/video) supporting Wan2.1/Wan2.2, CogVideoX, Lightricks LTX-Video/LTX-2, and HunyuanVideo with FP8 layerwise casting, VAE tiling/slicing, and universal H.264 MP4 output on L4/A100/G4 GPUs.",
     kind: "service",
     capability: "video",
     gpuPreferences: ["L4", "A100", "G4"],

@@ -1,7 +1,10 @@
 // recipes/embed-serve.ts
 //
 // Built-in service recipe for OpenAI-compatible text embeddings serving
-// POST /v1/embeddings directly via pre-installed transformers + torch on T4/L4 GPUs.
+// POST /v1/embeddings directly via pre-installed transformers + torch with
+// proper CLS pooling (BGE / Snowflake Arctic / GTE), last-token pooling
+// (Qwen3-Embedding), mean pooling (E5 / EmbeddingGemma-2), and optional MRL
+// `dimensions` truncation + L2 re-normalization on T4/L4/A100 GPUs.
 
 import { type GpuTier, defineRecipe, z } from "../src/core/recipe-api.js";
 import {
@@ -16,6 +19,11 @@ import {
 export interface CuratedEmbedModel {
   id: string;
   label: string;
+  license: string;
+  gated: boolean;
+  dimensions: number;
+  pooling: "cls" | "last_token" | "mean";
+  maxContext: number;
   minVramGb: number;
   recommendedGpu: GpuTier;
   note: string;
@@ -24,45 +32,47 @@ export interface CuratedEmbedModel {
 export const CURATED_EMBED_MODELS: readonly CuratedEmbedModel[] = [
   {
     id: "BAAI/bge-small-en-v1.5",
-    label: "BGE Small EN v1.5 (384d)",
-    minVramGb: 4,
+    label: "BGE Small EN v1.5 (384d, Default)",
+    license: "MIT",
+    gated: false,
+    dimensions: 384,
+    pooling: "cls",
+    maxContext: 512,
+    minVramGb: 2,
     recommendedGpu: "T4",
-    note: "Ultra-fast 384-dim English retrieval embeddings (default).",
+    note: "Live-verified 33M 384-dim English retrieval embeddings with CLS pooling (default, MIT).",
   },
   {
     id: "Qwen/Qwen3-Embedding-0.6B",
-    label: "Qwen3 Embedding 0.6B (1024d)",
+    label: "Qwen3 Embedding 0.6B (1024d, 32K)",
+    license: "Apache-2.0",
+    gated: false,
+    dimensions: 1024,
+    pooling: "last_token",
+    maxContext: 32768,
     minVramGb: 4,
     recommendedGpu: "T4",
-    note: "Top-ranked 2026 0.6B multilingual 32K-context embeddings with last-token pooling (ungated).",
+    note: "Live-verified multilingual 32K-context embeddings with MRL & last-token pooling (Apache-2.0).",
   },
   {
-    id: "BAAI/bge-base-en-v1.5",
-    label: "BGE Base EN v1.5 (768d)",
+    id: "Snowflake/snowflake-arctic-embed-l-v2.0",
+    label: "Snowflake Arctic Embed L v2.0 (1024d, 8K)",
+    license: "Apache-2.0",
+    gated: false,
+    dimensions: 1024,
+    pooling: "cls",
+    maxContext: 8192,
     minVramGb: 4,
     recommendedGpu: "T4",
-    note: "Balanced 768-dim English embeddings with strong MTEB performance.",
-  },
-  {
-    id: "BAAI/bge-m3",
-    label: "BGE-M3 Multilingual (1024d)",
-    minVramGb: 6,
-    recommendedGpu: "T4",
-    note: "Multilingual, multi-granularity 8192-token embeddings model.",
-  },
-  {
-    id: "intfloat/multilingual-e5-small",
-    label: "Multilingual E5 Small (384d)",
-    minVramGb: 4,
-    recommendedGpu: "T4",
-    note: "Compact 384-dim embeddings supporting 100+ languages.",
+    note: "Live-verified 568M multilingual 8K-context enterprise RAG model with CLS pooling (Apache-2.0).",
   },
 ];
 
 export const EmbedServeParamsSchema = z.object({
   model: z.string().min(1).default("BAAI/bge-small-en-v1.5"),
   normalize: z.boolean().default(true),
-  maxLength: z.number().int().min(32).max(8192).default(512),
+  maxLength: z.number().int().min(32).max(32768).default(512),
+  dimensions: z.number().int().min(16).max(4096).optional(),
   hfToken: z.string().min(1).optional(),
 });
 
@@ -94,6 +104,7 @@ ${watchdogCode}
 MODEL_ID = ${JSON.stringify(params.model)}
 NORMALIZE = ${params.normalize ? "True" : "False"}
 MAX_LENGTH = ${params.maxLength}
+DEFAULT_DIMENSIONS = ${params.dimensions !== undefined ? String(params.dimensions) : "None"}
 REMOTE_PORT = ${port}
 MAX_BATCH_SIZE = 256
 
@@ -102,7 +113,7 @@ register_watchdog_routes(app)
 
 _tokenizer: Any = None
 _model: Any = None
-_use_last_token_pooling: bool = False
+_pooling_mode: str = "mean"
 _embed_lock = threading.Lock()
 _CAUSAL_EMBED_MODEL_TYPES = frozenset({"qwen3", "qwen2", "llama", "mistral"})
 
@@ -121,6 +132,20 @@ def _clear_cuda_cache() -> None:
             pass
 
 
+def _detect_pooling_mode(model_id: str, model_type: str) -> str:
+    lower = (model_id or "").strip().lower()
+    if model_type in _CAUSAL_EMBED_MODEL_TYPES and "embedding" in lower:
+        return "last_token"
+    if (
+        "snowflake-arctic-embed" in lower
+        or "/bge-" in lower
+        or lower.startswith("bge-")
+        or "gte-multilingual" in lower
+    ):
+        return "cls"
+    return "mean"
+
+
 def _last_token_pool(last_hidden_states: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
     left_padding = bool((attention_mask[:, -1].sum() == attention_mask.shape[0]).item())
     if left_padding:
@@ -133,8 +158,12 @@ def _last_token_pool(last_hidden_states: torch.Tensor, attention_mask: torch.Ten
     ]
 
 
+def _cls_pool(last_hidden_states: torch.Tensor) -> torch.Tensor:
+    return last_hidden_states[:, 0]
+
+
 def _load_model():
-    global _tokenizer, _model, _use_last_token_pooling
+    global _tokenizer, _model, _pooling_mode
     if _tokenizer is not None and _model is not None:
         return _tokenizer, _model
 
@@ -171,10 +200,8 @@ def _load_model():
         model = AutoModel.from_pretrained(MODEL_ID, **{**model_kwargs, alt_key: dtype})
 
     model_type = str(getattr(getattr(model, "config", None), "model_type", "") or "").lower()
-    _use_last_token_pooling = (
-        model_type in _CAUSAL_EMBED_MODEL_TYPES and "embedding" in MODEL_ID.lower()
-    )
-    if _use_last_token_pooling:
+    _pooling_mode = _detect_pooling_mode(MODEL_ID, model_type)
+    if _pooling_mode == "last_token":
         tokenizer.padding_side = "left"
         if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None) is not None:
             tokenizer.pad_token = tokenizer.eos_token
@@ -193,6 +220,7 @@ class EmbeddingsRequest(BaseModel):
     input: Union[str, list[str]]
     model: Optional[str] = None
     encoding_format: str = "float"
+    dimensions: Optional[int] = None
 
 
 @app.on_event("startup")
@@ -208,7 +236,7 @@ def health():
         "status": "ok",
         "recipe": "embed-serve",
         "model": MODEL_ID,
-        "pooling": "last_token" if _use_last_token_pooling else "mean",
+        "pooling": _pooling_mode,
         "ready": _model is not None,
     }
 
@@ -240,6 +268,10 @@ def create_embeddings(req: EmbeddingsRequest):
             detail=f"input batch size {len(texts)} exceeds maximum of {MAX_BATCH_SIZE}",
         )
 
+    target_dims = req.dimensions if req.dimensions is not None else DEFAULT_DIMENSIONS
+    if target_dims is not None and int(target_dims) <= 0:
+        raise HTTPException(status_code=400, detail="dimensions must be a positive integer")
+
     tokenizer, model = _load_model()
     device = next(model.parameters()).device
     encoded = tokenizer(
@@ -256,8 +288,10 @@ def create_embeddings(req: EmbeddingsRequest):
         with busy_heartbeat(), _embed_lock, torch.inference_mode():
             outputs = model(**encoded)
             token_embeddings = outputs.last_hidden_state.float()
-            if _use_last_token_pooling:
+            if _pooling_mode == "last_token":
                 pooled = _last_token_pool(token_embeddings, encoded["attention_mask"])
+            elif _pooling_mode == "cls":
+                pooled = _cls_pool(token_embeddings)
             else:
                 attention_mask = (
                     encoded["attention_mask"]
@@ -268,6 +302,9 @@ def create_embeddings(req: EmbeddingsRequest):
                 sum_embeddings = torch.sum(token_embeddings * attention_mask, dim=1)
                 sum_mask = torch.clamp(attention_mask.sum(dim=1), min=1e-9)
                 pooled = sum_embeddings / sum_mask
+
+            if target_dims is not None and int(target_dims) < int(pooled.shape[1]):
+                pooled = pooled[:, : int(target_dims)]
             if NORMALIZE:
                 pooled = F.normalize(pooled, p=2, dim=1)
             vectors = pooled.cpu().tolist()
@@ -318,7 +355,7 @@ export const embedServeRecipe = defineRecipe({
     id: "embed-serve",
     name: "OpenAI-Compatible Embeddings Server",
     description:
-      "Serves OpenAI-compatible /v1/embeddings using pre-installed transformers + torch with attention-masked mean pooling (BERT/XLM-R) or last-token pooling (Qwen3-Embedding) and L2 normalization on T4/L4 GPUs.",
+      "Serves OpenAI-compatible /v1/embeddings using pre-installed transformers + torch with CLS pooling (BGE/Arctic/GTE), last-token pooling (Qwen3-Embedding), mean pooling (E5/EmbeddingGemma-2), MRL dimensions truncation, and L2 normalization on T4/L4/A100 GPUs.",
     kind: "service",
     capability: "embeddings",
     gpuPreferences: ["T4", "L4"],

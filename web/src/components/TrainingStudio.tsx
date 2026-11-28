@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  type ActiveLoraAdapter,
   type GpuTier,
+  type JobArtifactsResponse,
   type JobLogEntry,
   type JobMetricPoint,
   type JobRecord,
@@ -8,16 +10,45 @@ import {
   type PreflightDatasetResult,
   cancelJob,
   fetchJob,
+  fetchJobArtifacts,
+  jobArtifactDownloadUrl,
   preflightDataset,
   submitJob,
 } from "../api";
-import { CheckIcon, CopyIcon, PlayIcon } from "./Icons";
+import { ErrorBanner } from "./ErrorBanner";
+import { ForgeSelect, type ForgeSelectOption } from "./ForgeSelect";
+import { CheckIcon, CopyIcon, DownloadIcon, MessageIcon, PlayIcon } from "./Icons";
 import { LossChart } from "./LossChart";
+import { useToast } from "./Toast";
+import { CUSTOM_MODEL_SENTINEL, SFT_BASE_MODELS, modelToSelectOption } from "./genai/ModelCatalog";
+import { ModelFormulaStrip } from "./genai/ModelFormulaStrip";
+
+const LORA_MODEL_SELECT_OPTIONS: readonly ForgeSelectOption[] = [
+  ...SFT_BASE_MODELS.map((m) => modelToSelectOption(m)),
+  {
+    value: CUSTOM_MODEL_SENTINEL,
+    label: "Custom Hugging Face repo…",
+    description: "Enter any causal LM org/repo-name (untested)",
+    group: "Custom / Untested",
+    badge: "Custom",
+    tag: "Custom / Untested",
+    tagTone: "warn",
+    keywords: "custom huggingface repo model untested",
+  },
+];
 
 interface TrainingStudioProps {
   jobs: JobRecord[];
   onRefresh: () => Promise<void>;
   initialJobId?: string | null;
+  onTestLoraInChat?: (adapter: ActiveLoraAdapter) => void;
+}
+
+function formatArtifactBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 const VALID_GPUS: readonly GpuTier[] = ["CPU", "T4", "L4", "A100", "G4", "H100"];
@@ -27,13 +58,9 @@ const GPU_SELECTOR_OPTIONS: Array<{ tier: GpuTier; vram: string; rate: string }>
   { tier: "A100", vram: "40 GB", rate: "8.16/hr" },
   { tier: "G4", vram: "96 GB", rate: "10.05/hr" },
 ];
-const MODEL_PRESETS = [
-  { label: "Qwen2.5 0.5B", id: "Qwen/Qwen2.5-0.5B-Instruct" },
-  { label: "Qwen2.5 3B", id: "Qwen/Qwen2.5-3B-Instruct" },
-  { label: "Qwen2.5 7B", id: "Qwen/Qwen2.5-7B-Instruct" },
-  { label: "Llama 3.2 3B", id: "meta-llama/Llama-3.2-3B-Instruct" },
-];
 const SAMPLE_DATASET_PATH = "examples/sample_sft.jsonl";
+const MAX_CONSOLE_LOGS = 500;
+const DUPLICATE_TIMESTAMP_WINDOW_MS = 2500;
 
 function parseGpus(text: string): GpuTier[] | undefined {
   const list = text
@@ -64,31 +91,92 @@ function resolveArtifactPath(job: JobRecord): string {
   return job.artifactsDir?.trim() || `./runs/${job.jobId}/`;
 }
 
-function logKey(entry: JobLogEntry): string {
-  return `${entry.timestamp}|${entry.stream}|${entry.line}`;
-}
-
-function dedupeLogs(existing: JobLogEntry[], incoming: JobLogEntry[]): JobLogEntry[] {
-  const seen = new Set(existing.map(logKey));
-  const merged = [...existing];
-  for (const item of incoming) {
-    const key = logKey(item);
-    if (!seen.has(key)) {
-      seen.add(key);
-      merged.push(item);
+/**
+ * Normalized content key for O(1) SSE + fetchJob log deduplication.
+ * Structured JSON step/completed events get a canonical event key so minor timestamp skew
+ * between `job.logs` persistence and SSE emission never duplicates step lines.
+ */
+export function normalizedLogContentKey(entry: JobLogEntry): {
+  key: string;
+  singleton: boolean;
+} {
+  const trimmed = entry.line.trim();
+  if (trimmed.startsWith("{") && trimmed.includes('"event"')) {
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if (obj.event === "step" && typeof obj.step === "number") {
+        return { key: `evt:step:${obj.step}`, singleton: true };
+      }
+      if (obj.event === "completed") {
+        return { key: "evt:completed", singleton: true };
+      }
+    } catch {
+      // fall through
     }
   }
-  return merged.slice(-500);
+  return { key: `${entry.stream}|${trimmed}`, singleton: false };
 }
 
-/** Clean noisy tqdm carriage-return bars & format JSON step lines for human readability. */
-function formatDisplayLog(entry: JobLogEntry, cleanMode: boolean): { text: string; tone: string } {
-  const raw = entry.line;
-  if (!cleanMode) {
-    return { text: raw, tone: entry.stream };
+class LogDeduper {
+  private exactKeys = new Set<string>();
+  private singletonKeys = new Set<string>();
+  private recentByContent = new Map<string, number[]>();
+
+  reset(): void {
+    this.exactKeys.clear();
+    this.singletonKeys.clear();
+    this.recentByContent.clear();
   }
 
-  // Pretty-print structured JSON progress lines
+  /** Returns true if the entry is new and should be appended; false if duplicate. */
+  accept(entry: JobLogEntry): boolean {
+    const exact = `${entry.timestamp}|${entry.stream}|${entry.line}`;
+    if (this.exactKeys.has(exact)) return false;
+
+    const { key, singleton } = normalizedLogContentKey(entry);
+    if (singleton) {
+      if (this.singletonKeys.has(key)) return false;
+      this.singletonKeys.add(key);
+      this.exactKeys.add(exact);
+      return true;
+    }
+
+    const tsMs = Date.parse(entry.timestamp);
+    if (Number.isFinite(tsMs)) {
+      const prevTimes = this.recentByContent.get(key);
+      if (prevTimes) {
+        for (let i = prevTimes.length - 1; i >= 0; i--) {
+          if (Math.abs(tsMs - prevTimes[i]!) <= DUPLICATE_TIMESTAMP_WINDOW_MS) {
+            this.exactKeys.add(exact);
+            return false;
+          }
+        }
+        prevTimes.push(tsMs);
+        if (prevTimes.length > 8) prevTimes.shift();
+      } else {
+        this.recentByContent.set(key, [tsMs]);
+      }
+    }
+
+    this.exactKeys.add(exact);
+    return true;
+  }
+}
+
+interface FormattedLogLine {
+  id: string;
+  raw: string;
+  stream: JobLogEntry["stream"];
+  cleanText: string;
+  cleanTone: string;
+}
+
+/** Clean noisy tqdm carriage-return bars & format JSON step lines once per log arrival. */
+function formatDisplayLogOnce(entry: JobLogEntry, seq: number): FormattedLogLine {
+  const raw = entry.line;
+  let cleanText = raw;
+  let cleanTone: string = entry.stream;
+
   if (raw.trimStart().startsWith("{") && raw.includes('"event"')) {
     try {
       const obj = JSON.parse(raw) as Record<string, unknown>;
@@ -97,27 +185,31 @@ function formatDisplayLog(entry: JobLogEntry, cleanMode: boolean): { text: strin
         if (typeof obj.loss === "number") parts.push(`loss=${obj.loss.toFixed(4)}`);
         if (typeof obj.lr === "number") parts.push(`lr=${obj.lr.toExponential(1)}`);
         if (typeof obj.gpu_mem_gb === "number") parts.push(`VRAM=${obj.gpu_mem_gb.toFixed(2)} GB`);
-        return { text: `▸ ${parts.join("  ·  ")}`, tone: "metric" };
-      }
-      if (obj.event === "completed") {
-        return { text: "✓ Training completed — syncing output artifacts", tone: "ok" };
+        cleanText = `▸ ${parts.join("  ·  ")}`;
+        cleanTone = "metric";
+      } else if (obj.event === "completed") {
+        cleanText = "✓ Training completed — syncing output artifacts";
+        cleanTone = "ok";
       }
     } catch {
       // fall through
     }
-  }
-
-  // Collapse repeated tqdm \r progress bar segments to the final segment
-  if (raw.includes("it/s]") || raw.includes("s/it]") || raw.includes("█")) {
+  } else if (raw.includes("it/s]") || raw.includes("s/it]") || raw.includes("█")) {
     const segments = raw
       .split(/\r|(?=\d+%\|)/)
       .map((s) => s.trim())
       .filter(Boolean);
-    const last = segments[segments.length - 1] ?? raw;
-    return { text: last, tone: "muted" };
+    cleanText = segments[segments.length - 1] ?? raw;
+    cleanTone = "muted";
   }
 
-  return { text: raw, tone: entry.stream };
+  return {
+    id: `${entry.timestamp}-${seq}`,
+    raw,
+    stream: entry.stream,
+    cleanText,
+    cleanTone,
+  };
 }
 
 function extractErrorHeadline(rawError: string): string {
@@ -134,18 +226,241 @@ function extractErrorHeadline(rawError: string): string {
   return (lines[lines.length - 1] ?? rawError).slice(0, 180);
 }
 
-export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudioProps) {
+const LogConsoleCard = memo(function LogConsoleCard({
+  logs,
+  cleanLogs,
+  onToggleClean,
+  copiedKey,
+  onCopyLogs,
+}: {
+  logs: FormattedLogLine[];
+  cleanLogs: boolean;
+  onToggleClean: () => void;
+  copiedKey: string | null;
+  onCopyLogs: () => void;
+}) {
+  const consoleRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (logs.length === 0) return;
+    const el = consoleRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [logs.length]);
+
+  return (
+    <div className="log-section">
+      <div className="chart-meta">
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <strong>Live SSE Log Stream</strong>
+          <span className="chart-steps-pill">{logs.length} lines</span>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <button type="button" className="btn btn-xs" onClick={onToggleClean}>
+            {cleanLogs ? "Raw logs" : "Clean view"}
+          </button>
+          {logs.length > 0 && (
+            <button type="button" className="btn btn-xs" onClick={onCopyLogs}>
+              {copiedKey === "all-logs" ? (
+                <>
+                  <CheckIcon size={12} />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  <CopyIcon size={12} />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="log-console" ref={consoleRef} aria-live="polite">
+        {logs.length === 0 ? (
+          <div className="log-empty">No log output yet.</div>
+        ) : (
+          logs.map((item) => (
+            <div key={item.id} className={`log-line ${cleanLogs ? item.cleanTone : item.stream}`}>
+              {cleanLogs ? item.cleanText : item.raw}
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+});
+
+const JobHistoryTable = memo(function JobHistoryTable({
+  jobs,
+  activeJobId,
+  cancellingJobId,
+  copiedKey,
+  onSelectJob,
+  onCopyPath,
+  onCancelJob,
+}: {
+  jobs: JobRecord[];
+  activeJobId: string | null;
+  cancellingJobId: string | null;
+  copiedKey: string | null;
+  onSelectJob: (jobId: string) => void;
+  onCopyPath: (copyKey: string, path: string) => void;
+  onCancelJob: (jobId: string) => void;
+}) {
+  return (
+    <section className="card">
+      <div className="card-header">
+        <div>
+          <h3 className="card-title">Job History</h3>
+          <p className="card-sub">
+            Click any run to inspect its loss curve, cleaned logs, and local checkpoints.
+          </p>
+        </div>
+        <span className="badge">{jobs.length} total</span>
+      </div>
+
+      {jobs.length === 0 ? (
+        <div className="empty-mini">No training jobs yet. Launch your first run above.</div>
+      ) : (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Job ID</th>
+                <th>Recipe</th>
+                <th>State</th>
+                <th>GPU</th>
+                <th className="nowrap">Final Loss</th>
+                <th>Artifacts</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {jobs.map((job) => {
+                const lastLoss =
+                  job.latestMetrics?.loss ??
+                  [...(job.metrics ?? [])].reverse().find((m) => typeof m.loss === "number")?.loss;
+                const artifactPath = resolveArtifactPath(job);
+                const copyKey = `row-artifact-${job.jobId}`;
+                const isSelected = job.jobId === activeJobId;
+                return (
+                  <tr
+                    key={job.jobId}
+                    tabIndex={0}
+                    className={isSelected ? "selected" : ""}
+                    onClick={() => onSelectJob(job.jobId)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectJob(job.jobId);
+                      }
+                    }}
+                  >
+                    <td className="nowrap">
+                      <code className="job-id-code" title={job.jobId}>
+                        {job.jobId.length > 14 ? `${job.jobId.slice(0, 12)}…` : job.jobId}
+                      </code>
+                    </td>
+                    <td className="nowrap">
+                      <span className="recipe-pill">{job.recipeId}</span>
+                    </td>
+                    <td className="nowrap">
+                      <span className={`badge ${stateBadgeClass(job.state)}`}>{job.state}</span>
+                    </td>
+                    <td className="nowrap">
+                      {job.gpu ? <span className="gpu-tag sm">{job.gpu}</span> : "—"}
+                    </td>
+                    <td className="nowrap mono-dim">
+                      {typeof lastLoss === "number" ? lastLoss.toFixed(4) : "—"}
+                    </td>
+                    <td>
+                      <div className="artifact-cell">
+                        <span className="mono-ellipsis" title={artifactPath}>
+                          {artifactPath}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          aria-label={`Copy path for ${job.jobId}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onCopyPath(copyKey, artifactPath);
+                          }}
+                        >
+                          {copiedKey === copyKey ? "Copied!" : "Copy"}
+                        </button>
+                      </div>
+                    </td>
+                    <td className="nowrap">
+                      {!isTerminal(job.state) ? (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-xs"
+                          disabled={cancellingJobId === job.jobId}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onCancelJob(job.jobId);
+                          }}
+                        >
+                          {cancellingJobId === job.jobId ? "Cancelling…" : "Cancel"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className={`btn btn-xs ${isSelected ? "btn-ghost-active" : "btn-ghost"}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectJob(job.jobId);
+                          }}
+                        >
+                          {isSelected ? "Inspecting" : "Inspect"}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+});
+
+export function TrainingStudio({
+  jobs,
+  onRefresh,
+  initialJobId,
+  onTestLoraInChat,
+}: TrainingStudioProps) {
+  const { pushToast } = useToast();
   const [mode, setMode] = useState<"train-sft-lora" | "train-script">("train-sft-lora");
 
   // LoRA form state
-  const [model, setModel] = useState("Qwen/Qwen2.5-3B-Instruct");
+  const [modelSelect, setModelSelect] = useState<string>(SFT_BASE_MODELS[0].id);
+  const [customModel, setCustomModel] = useState("");
   const [dataset, setDataset] = useState("yahma/alpaca-cleaned");
+  const [textField, setTextField] = useState("");
   const [loraGpu, setLoraGpu] = useState("L4,A100,G4,T4");
   const [maxSteps, setMaxSteps] = useState("50");
   const [loraR, setLoraR] = useState("16");
   const [learningRate, setLearningRate] = useState("2e-4");
   const [batchSize, setBatchSize] = useState("2");
   const [use4bit, setUse4bit] = useState(true);
+  const [useRslora, setUseRslora] = useState(false);
+  const [neftuneNoiseAlpha, setNeftuneNoiseAlpha] = useState("");
+
+  const effectiveModel =
+    modelSelect === CUSTOM_MODEL_SENTINEL
+      ? customModel.trim() || SFT_BASE_MODELS[0].id
+      : modelSelect;
+  const selectedLoraFormula =
+    modelSelect === CUSTOM_MODEL_SENTINEL
+      ? null
+      : (SFT_BASE_MODELS.find((m) => m.id === modelSelect) ?? SFT_BASE_MODELS[0]);
 
   // Pre-flight dataset validation state
   const [preflightLoading, setPreflightLoading] = useState(false);
@@ -161,9 +476,11 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
 
   // Selected / streaming job state
   const [selectedJobId, setSelectedJobId] = useState<string | null>(initialJobId ?? null);
-  const [liveLogs, setLiveLogs] = useState<JobLogEntry[]>([]);
+  const [liveLogs, setLiveLogs] = useState<FormattedLogLine[]>([]);
   const [liveMetrics, setLiveMetrics] = useState<JobMetricPoint[]>([]);
   const [liveJobDetail, setLiveJobDetail] = useState<JobRecord | null>(null);
+  const [jobArtifacts, setJobArtifacts] = useState<JobArtifactsResponse | null>(null);
+  const [loadingArtifacts, setLoadingArtifacts] = useState(false);
   const [cleanLogs, setCleanLogs] = useState(true);
   const [errorExpanded, setErrorExpanded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -171,7 +488,18 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const consoleRef = useRef<HTMLDivElement | null>(null);
+  const deduperRef = useRef<LogDeduper>(new LogDeduper());
+  const logSeqRef = useRef(0);
+  const pendingLogsRef = useRef<FormattedLogLine[]>([]);
+  const logRafRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (logRafRef.current !== null) window.cancelAnimationFrame(logRafRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (initialJobId) {
@@ -193,7 +521,35 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
     return fromList;
   }, [jobs, activeJobId, liveJobDetail, liveMetrics]);
 
-  const runPreflightCheck = useCallback(async (targetDataset: string) => {
+  // Fetch local checkpoints & artifacts when inspecting a completed job
+  const selectedJobState = selectedJob?.state;
+  const selectedJobKey = selectedJob?.jobId ?? null;
+  useEffect(() => {
+    if (!selectedJobKey || selectedJobState !== "completed") {
+      setJobArtifacts(null);
+      setLoadingArtifacts(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingArtifacts(true);
+    void fetchJobArtifacts(selectedJobKey)
+      .then((res) => {
+        if (!cancelled) {
+          setJobArtifacts(res && Array.isArray(res.files) ? res : null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setJobArtifacts(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingArtifacts(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedJobKey, selectedJobState]);
+
+  const runPreflightCheck = useCallback(async (targetDataset: string, targetTextField?: string) => {
     const trimmed = targetDataset.trim();
     if (!trimmed) {
       setPreflightResult(null);
@@ -201,7 +557,7 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
     }
     setPreflightLoading(true);
     try {
-      const res = await preflightDataset(trimmed);
+      const res = await preflightDataset(trimmed, targetTextField?.trim() || undefined);
       setPreflightResult(res);
     } catch {
       setPreflightResult(null);
@@ -214,22 +570,34 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
     setDataset(SAMPLE_DATASET_PATH);
     setMaxSteps("10");
     setError(null);
-    void runPreflightCheck(SAMPLE_DATASET_PATH);
+    void runPreflightCheck(SAMPLE_DATASET_PATH, textField);
   }
 
-  async function copyText(key: string, value: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey(null), 1600);
-    } catch {
-      // Clipboard API unavailable
-    }
-  }
+  const copyText = useCallback(
+    async (key: string, value: string) => {
+      try {
+        await navigator.clipboard.writeText(value);
+        setCopiedKey(key);
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1600);
+        pushToast("Copied to clipboard", "ok", 2200);
+      } catch {
+        // Clipboard API unavailable
+      }
+    },
+    [pushToast],
+  );
 
-  // Connect EventSource when activeJobId changes (with strict log deduplication)
+  // Connect EventSource when activeJobId changes (O(1) dedupe + rAF batching + no initial replay storm)
   useEffect(() => {
     setErrorExpanded(false);
+    deduperRef.current.reset();
+    pendingLogsRef.current = [];
+    if (logRafRef.current !== null) {
+      window.cancelAnimationFrame(logRafRef.current);
+      logRafRef.current = null;
+    }
+
     if (!activeJobId) {
       setLiveLogs([]);
       setLiveMetrics([]);
@@ -239,16 +607,67 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
 
     let cancelled = false;
     let reachedTerminal = false;
+    let lastKnownState: string | null = null;
+    let sawInitialSseState = false;
     setLiveLogs([]);
     setLiveMetrics([]);
+
+    const flushPendingLogs = () => {
+      logRafRef.current = null;
+      if (cancelled || pendingLogsRef.current.length === 0) return;
+      const batch = pendingLogsRef.current;
+      pendingLogsRef.current = [];
+      setLiveLogs((prev) => {
+        const next = prev.length === 0 ? batch : [...prev, ...batch];
+        return next.length > MAX_CONSOLE_LOGS ? next.slice(-MAX_CONSOLE_LOGS) : next;
+      });
+    };
+
+    const enqueueLogs = (entries: JobLogEntry[], immediate = false) => {
+      const accepted: FormattedLogLine[] = [];
+      for (const entry of entries) {
+        if (deduperRef.current.accept(entry)) {
+          accepted.push(formatDisplayLogOnce(entry, ++logSeqRef.current));
+        }
+      }
+      if (accepted.length === 0) return;
+
+      if (immediate) {
+        if (pendingLogsRef.current.length > 0) {
+          accepted.unshift(...pendingLogsRef.current);
+          pendingLogsRef.current = [];
+        }
+        if (logRafRef.current !== null) {
+          window.cancelAnimationFrame(logRafRef.current);
+          logRafRef.current = null;
+        }
+        setLiveLogs((prev) => {
+          const next = prev.length === 0 ? accepted : [...prev, ...accepted];
+          return next.length > MAX_CONSOLE_LOGS ? next.slice(-MAX_CONSOLE_LOGS) : next;
+        });
+        return;
+      }
+
+      pendingLogsRef.current.push(...accepted);
+      if (logRafRef.current === null) {
+        if (typeof window.requestAnimationFrame === "function") {
+          logRafRef.current = window.requestAnimationFrame(flushPendingLogs);
+        } else {
+          flushPendingLogs();
+        }
+      }
+    };
 
     void fetchJob(activeJobId)
       .then((detail) => {
         if (cancelled) return;
+        lastKnownState = detail.state;
         reachedTerminal = isTerminal(detail.state);
         setLiveJobDetail(detail);
-        setLiveLogs((prev) => dedupeLogs(prev, detail.logs ?? []));
-        setLiveMetrics((prev) => (prev.length >= detail.metrics.length ? prev : detail.metrics));
+        enqueueLogs(detail.logs ?? [], true);
+        setLiveMetrics((prev) =>
+          prev.length >= (detail.metrics?.length ?? 0) ? prev : (detail.metrics ?? []),
+        );
       })
       .catch(() => {
         // SSE will still deliver updates if job exists
@@ -271,14 +690,14 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
 
         if (evt.type === "log") {
           const entry: JobLogEntry = {
-            timestamp: evt.timestamp,
+            timestamp: typeof payload?.timestamp === "string" ? payload.timestamp : evt.timestamp,
             stream:
               payload?.stream === "stderr" || payload?.stream === "system"
                 ? payload.stream
                 : "stdout",
             line: typeof payload?.line === "string" ? payload.line : String(evt.data ?? ""),
           };
-          setLiveLogs((prev) => dedupeLogs(prev, [entry]));
+          enqueueLogs([entry], false);
         } else if (evt.type === "metric" && payload && typeof payload.step === "number") {
           const point: JobMetricPoint = {
             step: payload.step,
@@ -286,7 +705,7 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
             loss: typeof payload.loss === "number" ? payload.loss : undefined,
             lr: typeof payload.lr === "number" ? payload.lr : undefined,
             gpuMemGb: typeof payload.gpuMemGb === "number" ? payload.gpuMemGb : undefined,
-            timestamp: evt.timestamp,
+            timestamp: typeof payload.timestamp === "string" ? payload.timestamp : evt.timestamp,
           };
           setLiveMetrics((prev) => {
             const idx = prev.findIndex((p) => p.step === point.step);
@@ -297,21 +716,35 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
             }
             return [...prev, point];
           });
-        } else if (evt.type === "state" || evt.type === "done" || evt.type === "error") {
+        } else if (evt.type === "state") {
+          const incomingState = typeof payload?.state === "string" ? payload.state : null;
+          // Skip redundant fetchJob + onRefresh on the initial SSE replay state event
+          if (!sawInitialSseState) {
+            sawInitialSseState = true;
+            if (incomingState) lastKnownState = incomingState;
+            return;
+          }
+          if (incomingState && incomingState !== lastKnownState) {
+            lastKnownState = incomingState;
+            setLiveJobDetail((prev) =>
+              prev ? { ...prev, state: incomingState as JobRecord["state"] } : prev,
+            );
+            void onRefresh();
+          }
+        } else if (evt.type === "done" || evt.type === "error") {
+          reachedTerminal = true;
+          flushPendingLogs();
           void fetchJob(activeJobId)
             .then((detail) => {
               if (!cancelled) {
-                reachedTerminal = isTerminal(detail.state);
                 setLiveJobDetail(detail);
+                enqueueLogs(detail.logs ?? [], true);
                 if (detail.metrics.length > 0) setLiveMetrics(detail.metrics);
               }
             })
             .catch(() => {});
           void onRefresh();
-          if (evt.type === "done" || evt.type === "error") {
-            reachedTerminal = true;
-            es.close();
-          }
+          es.close();
         }
       } catch {
         // ignore malformed SSE chunk
@@ -326,23 +759,22 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
 
     return () => {
       cancelled = true;
+      if (logRafRef.current !== null) {
+        window.cancelAnimationFrame(logRafRef.current);
+        logRafRef.current = null;
+      }
       es.close();
     };
   }, [activeJobId, onRefresh]);
-
-  useEffect(() => {
-    if (liveLogs.length === 0) return;
-    const el = consoleRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [liveLogs.length]);
 
   async function handleLaunch(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
     setSubmitting(true);
     try {
+      const parsedNeftune = neftuneNoiseAlpha.trim()
+        ? Number.parseFloat(neftuneNoiseAlpha.trim())
+        : undefined;
       const payload =
         mode === "train-sft-lora"
           ? {
@@ -350,13 +782,20 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
               gpuPreferences: parseGpus(loraGpu),
               keepAlive,
               params: {
-                model: model.trim(),
+                model: effectiveModel,
                 dataset: dataset.trim(),
+                ...(textField.trim() ? { textField: textField.trim() } : {}),
                 maxSteps: Number.parseInt(maxSteps, 10) || 50,
                 loraR: Number.parseInt(loraR, 10) || 16,
                 learningRate: Number.parseFloat(learningRate) || 2e-4,
                 batchSize: Number.parseInt(batchSize, 10) || 2,
                 use4bit,
+                ...(useRslora ? { useRslora: true } : {}),
+                ...(parsedNeftune !== undefined &&
+                Number.isFinite(parsedNeftune) &&
+                parsedNeftune > 0
+                  ? { neftuneNoiseAlpha: parsedNeftune }
+                  : {}),
               },
             }
           : {
@@ -373,26 +812,43 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
 
       const created = await submitJob(payload);
       setSelectedJobId(created.jobId);
+      pushToast(`Submitted ${created.recipeId} (${created.jobId.slice(0, 10)})`, "ok");
       await onRefresh();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      pushToast(msg, "error");
     } finally {
       setSubmitting(false);
     }
   }
 
-  async function handleCancel(jobId: string) {
-    setCancellingJobId(jobId);
-    setError(null);
-    try {
-      await cancelJob(jobId);
-      await onRefresh();
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setCancellingJobId(null);
-    }
-  }
+  const handleCancel = useCallback(
+    async (jobId: string) => {
+      setCancellingJobId(jobId);
+      setError(null);
+      try {
+        await cancelJob(jobId);
+        pushToast(`Cancelled job ${jobId.slice(0, 10)}`, "info");
+        await onRefresh();
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setError(msg);
+        pushToast(msg, "error");
+      } finally {
+        setCancellingJobId(null);
+      }
+    },
+    [onRefresh, pushToast],
+  );
+
+  const handleCopyAllLogs = useCallback(() => {
+    void copyText("all-logs", liveLogs.map((l) => l.raw).join("\n"));
+  }, [copyText, liveLogs]);
+
+  const handleToggleClean = useCallback(() => {
+    setCleanLogs((prev) => !prev);
+  }, []);
 
   const selectedArtifactPath = selectedJob ? resolveArtifactPath(selectedJob) : null;
   const activeGpuCsv = mode === "train-sft-lora" ? loraGpu : scriptGpu;
@@ -404,13 +860,15 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
         {/* Launch Form Card */}
         <section className="card">
           <div className="card-header">
-            <div>
+            <div className="card-header-text">
               <h2 className="card-title">Launch Training Job</h2>
               <p className="card-sub">Downloads checkpoints locally and stops the VM on exit.</p>
             </div>
             <div className="segmented" role="tablist" aria-label="Training recipe">
               <button
                 type="button"
+                role="tab"
+                aria-selected={mode === "train-sft-lora"}
                 className={mode === "train-sft-lora" ? "active" : ""}
                 onClick={() => setMode("train-sft-lora")}
               >
@@ -418,6 +876,8 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={mode === "train-script"}
                 className={mode === "train-script" ? "active" : ""}
                 onClick={() => setMode("train-script")}
               >
@@ -426,41 +886,38 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
             </div>
           </div>
 
-          {error && (
-            <div className="banner error" style={{ marginBottom: 12 }}>
-              {error}
-            </div>
-          )}
+          <ErrorBanner error={error} style={{ marginBottom: 12 }} />
 
           <form className="form-stack" onSubmit={(e) => void handleLaunch(e)}>
             {mode === "train-sft-lora" ? (
               <>
                 <div className="field">
-                  <label htmlFor="lora-model">Base Hugging Face Model</label>
-                  <input
-                    id="lora-model"
-                    className="input"
-                    value={model}
-                    onChange={(e) => setModel(e.target.value)}
-                    required
+                  <label htmlFor="lora-model-select">Base Hugging Face Model</label>
+                  <ForgeSelect
+                    id="lora-model-select"
+                    value={modelSelect}
+                    onChange={setModelSelect}
+                    options={LORA_MODEL_SELECT_OPTIONS}
+                    ariaLabel="Base Hugging Face model"
+                    searchPlaceholder="Search Qwen, Gemma 4, Mistral, Llama…"
                   />
-                  <div className="preset-row">
-                    {MODEL_PRESETS.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        className={`preset-chip ${model === p.id ? "active" : ""}`}
-                        onClick={() => setModel(p.id)}
-                      >
-                        {p.label}
-                      </button>
-                    ))}
-                  </div>
+                  {selectedLoraFormula && <ModelFormulaStrip model={selectedLoraFormula} />}
+                  {modelSelect === CUSTOM_MODEL_SENTINEL && (
+                    <input
+                      id="lora-model"
+                      className="input"
+                      value={customModel}
+                      onChange={(e) => setCustomModel(e.target.value)}
+                      placeholder="org/repo-name (e.g. Qwen/Qwen3-8B)"
+                      aria-label="Custom Hugging Face base model"
+                      required
+                    />
+                  )}
                 </div>
 
                 <div className="field">
                   <div className="field-label-row">
-                    <label htmlFor="lora-dataset">Dataset (HF ID or local .jsonl path)</label>
+                    <label htmlFor="lora-dataset">Dataset (HF ID or local .jsonl / .csv)</label>
                     <button
                       type="button"
                       className="btn btn-xs"
@@ -479,14 +936,14 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
                         setDataset(e.target.value);
                         setPreflightResult(null);
                       }}
-                      onBlur={() => void runPreflightCheck(dataset)}
+                      onBlur={() => void runPreflightCheck(dataset, textField)}
                       required
                     />
                     <button
                       type="button"
                       className="btn btn-sm"
                       disabled={preflightLoading || !dataset.trim()}
-                      onClick={() => void runPreflightCheck(dataset)}
+                      onClick={() => void runPreflightCheck(dataset, textField)}
                     >
                       {preflightLoading ? "Checking…" : "Check"}
                     </button>
@@ -515,6 +972,17 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
                       )}
                     </div>
                   )}
+                </div>
+
+                <div className="field">
+                  <label htmlFor="lora-text-field">Custom Text Column (optional)</label>
+                  <input
+                    id="lora-text-field"
+                    className="input input-compact"
+                    value={textField}
+                    onChange={(e) => setTextField(e.target.value)}
+                    placeholder="Auto-detect messages / prompt / text"
+                  />
                 </div>
 
                 <div className="form-row">
@@ -565,18 +1033,23 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
                 </div>
 
                 <div className="field">
-                  <label htmlFor="lora-gpu">GPU Fallback Chain (click to toggle)</label>
+                  <label htmlFor="lora-gpu">GPU Fallback Priority (click in order)</label>
                   <div className="gpu-selector-grid">
                     {GPU_SELECTOR_OPTIONS.map((opt) => {
-                      const active = selectedGpuList.includes(opt.tier);
+                      const rank = selectedGpuList.indexOf(opt.tier);
+                      const active = rank >= 0;
                       return (
                         <button
                           key={opt.tier}
                           type="button"
+                          aria-pressed={active}
                           className={`gpu-select-chip ${active ? "active" : ""}`}
                           onClick={() => setLoraGpu((prev) => toggleGpuInCsv(prev, opt.tier))}
                         >
-                          <strong>{opt.tier}</strong>
+                          <span className="gpu-chip-head">
+                            {active && <span className="gpu-priority-badge">#{rank + 1}</span>}
+                            <strong>{opt.tier}</strong>
+                          </span>
                           <span>
                             {opt.vram} · {opt.rate}
                           </span>
@@ -590,6 +1063,7 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
                     value={loraGpu}
                     onChange={(e) => setLoraGpu(e.target.value)}
                     placeholder="L4,A100,G4,T4"
+                    aria-label="Custom GPU fallback order"
                   />
                 </div>
 
@@ -601,6 +1075,38 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
                   />
                   <span>Enable 4-bit QLoRA quantization (fits larger models on L4/T4)</span>
                 </label>
+
+                <details className="training-advanced-box">
+                  <summary>Advanced Hyperparameters (rsLoRA &amp; NEFTune)</summary>
+                  <div className="training-advanced-body">
+                    <label className="checkbox-row" htmlFor="lora-rslora">
+                      <input
+                        id="lora-rslora"
+                        type="checkbox"
+                        checked={useRslora}
+                        onChange={(e) => setUseRslora(e.target.checked)}
+                      />
+                      <span>
+                        Enable <strong>rsLoRA</strong> (Rank-Stabilized LoRA scaling for higher
+                        ranks)
+                      </span>
+                    </label>
+                    <div className="field">
+                      <label htmlFor="lora-neftune">NEFTune Noise Alpha (optional)</label>
+                      <input
+                        id="lora-neftune"
+                        className="input input-compact"
+                        type="number"
+                        min={0}
+                        max={50}
+                        step="0.5"
+                        value={neftuneNoiseAlpha}
+                        onChange={(e) => setNeftuneNoiseAlpha(e.target.value)}
+                        placeholder="Off (recommended: 5 for instruction SFT)"
+                      />
+                    </div>
+                  </div>
+                </details>
               </>
             ) : (
               <>
@@ -636,18 +1142,23 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="script-gpu">GPU Fallback Chain</label>
+                  <label htmlFor="script-gpu">GPU Fallback Priority (click in order)</label>
                   <div className="gpu-selector-grid">
                     {GPU_SELECTOR_OPTIONS.map((opt) => {
-                      const active = selectedGpuList.includes(opt.tier);
+                      const rank = selectedGpuList.indexOf(opt.tier);
+                      const active = rank >= 0;
                       return (
                         <button
                           key={opt.tier}
                           type="button"
+                          aria-pressed={active}
                           className={`gpu-select-chip ${active ? "active" : ""}`}
                           onClick={() => setScriptGpu((prev) => toggleGpuInCsv(prev, opt.tier))}
                         >
-                          <strong>{opt.tier}</strong>
+                          <span className="gpu-chip-head">
+                            {active && <span className="gpu-priority-badge">#{rank + 1}</span>}
+                            <strong>{opt.tier}</strong>
+                          </span>
                           <span>
                             {opt.vram} · {opt.rate}
                           </span>
@@ -660,6 +1171,7 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
                     className="input input-compact"
                     value={scriptGpu}
                     onChange={(e) => setScriptGpu(e.target.value)}
+                    aria-label="Custom GPU fallback order"
                   />
                 </div>
                 <div className="field">
@@ -686,7 +1198,13 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
 
             <button type="submit" className="btn btn-primary" disabled={submitting}>
               <PlayIcon size={13} />
-              <span>{submitting ? "Submitting Job…" : `Launch ${mode}`}</span>
+              <span>
+                {submitting
+                  ? "Submitting Job…"
+                  : mode === "train-sft-lora"
+                    ? "Start LoRA Fine-Tuning"
+                    : "Run Python Script"}
+              </span>
             </button>
           </form>
         </section>
@@ -694,7 +1212,7 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
         {/* Live Telemetry & Logs Card */}
         <section className="card monitor-card">
           <div className="card-header" style={{ marginBottom: 0 }}>
-            <div style={{ minWidth: 0, flex: 1 }}>
+            <div className="card-header-text">
               <div className="monitor-title-row">
                 <h2 className="card-title">
                   {selectedJob ? `Job ${selectedJob.jobId}` : "Live Training Monitor"}
@@ -739,7 +1257,6 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
             )}
           </div>
 
-          {/* Capped collapsible error drawer (never blows out layout!) */}
           {selectedJob?.error && (
             <div className="error-drawer">
               <div className="error-drawer-head">
@@ -769,169 +1286,96 @@ export function TrainingStudio({ jobs, onRefresh, initialJobId }: TrainingStudio
 
           <LossChart metrics={selectedJob?.metrics ?? liveMetrics} jobState={selectedJob?.state} />
 
-          <div className="log-section">
-            <div className="chart-meta">
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <strong>Live SSE Log Stream</strong>
-                <span className="chart-steps-pill">{liveLogs.length} lines</span>
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <button
-                  type="button"
-                  className="btn btn-xs"
-                  onClick={() => setCleanLogs((prev) => !prev)}
-                >
-                  {cleanLogs ? "Raw logs" : "Clean view"}
-                </button>
-                {liveLogs.length > 0 && (
+          <LogConsoleCard
+            logs={liveLogs}
+            cleanLogs={cleanLogs}
+            onToggleClean={handleToggleClean}
+            copiedKey={copiedKey}
+            onCopyLogs={handleCopyAllLogs}
+          />
+
+          {/* Artifacts & Checkpoints Browser (completed jobs) */}
+          {selectedJob?.state === "completed" && (
+            <div className="artifacts-panel">
+              <div className="artifacts-panel-head">
+                <div>
+                  <div className="artifacts-panel-title">
+                    <strong>Artifacts &amp; Checkpoints</strong>
+                    {jobArtifacts && (
+                      <span className="chart-steps-pill">
+                        {jobArtifacts.files.length} file{jobArtifacts.files.length === 1 ? "" : "s"}
+                      </span>
+                    )}
+                    {jobArtifacts?.isLoraAdapter && <span className="badge ok">LoRA Adapter</span>}
+                  </div>
+                  <span className="card-sub">
+                    Downloaded locally and ready to inspect, export, or load directly in Chat.
+                  </span>
+                </div>
+
+                {jobArtifacts?.isLoraAdapter && onTestLoraInChat && (
                   <button
                     type="button"
-                    className="btn btn-xs"
-                    onClick={() =>
-                      void copyText("all-logs", liveLogs.map((l) => l.line).join("\n"))
-                    }
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      const rawBase = selectedJob.params?.baseModel ?? selectedJob.params?.model;
+                      const baseModel =
+                        typeof rawBase === "string" && rawBase.trim().length > 0
+                          ? rawBase.trim()
+                          : undefined;
+                      const suffix = selectedJob.jobId.replace(/[^a-zA-Z0-9._-]/g, "").slice(-6);
+                      onTestLoraInChat({
+                        loraPath: jobArtifacts.artifactsDir,
+                        loraName: `lora-${suffix || "adapter"}`,
+                        baseModel,
+                      });
+                    }}
                   >
-                    {copiedKey === "all-logs" ? (
-                      <>
-                        <CheckIcon size={12} />
-                        <span>Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <CopyIcon size={12} />
-                        <span>Copy</span>
-                      </>
-                    )}
+                    <MessageIcon size={13} />
+                    <span>Test LoRA in Chat →</span>
                   </button>
                 )}
               </div>
-            </div>
-            <div className="log-console" ref={consoleRef} aria-live="polite">
-              {liveLogs.length === 0 ? (
-                <div className="log-empty">No log output yet.</div>
+
+              {loadingArtifacts ? (
+                <div className="empty-mini">Scanning local artifacts…</div>
+              ) : !jobArtifacts || jobArtifacts.files.length === 0 ? (
+                <div className="empty-mini">No downloadable artifact files found yet.</div>
               ) : (
-                liveLogs.map((entry, idx) => {
-                  const formatted = formatDisplayLog(entry, cleanLogs);
-                  return (
-                    <div key={`${entry.timestamp}-${idx}`} className={`log-line ${formatted.tone}`}>
-                      {formatted.text}
+                <div className="artifacts-file-list">
+                  {jobArtifacts.files.map((file) => (
+                    <div className="artifact-file-row" key={file.path}>
+                      <code className="mono-ellipsis" title={file.path}>
+                        {file.path}
+                      </code>
+                      <span className="mono-dim">{formatArtifactBytes(file.sizeBytes)}</span>
+                      <a
+                        href={jobArtifactDownloadUrl(selectedJob.jobId, file.path)}
+                        download={file.path.split("/").pop() || file.path}
+                        className="btn btn-xs"
+                        aria-label={`Download ${file.path}`}
+                      >
+                        <DownloadIcon size={12} />
+                        <span>Download</span>
+                      </a>
                     </div>
-                  );
-                })
+                  ))}
+                </div>
               )}
             </div>
-          </div>
+          )}
         </section>
       </div>
 
-      {/* Job History Table */}
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h3 className="card-title">Job History</h3>
-            <p className="card-sub">
-              Click any run to inspect its loss curve, cleaned logs, and local checkpoints.
-            </p>
-          </div>
-          <span className="badge">{jobs.length} total</span>
-        </div>
-
-        {jobs.length === 0 ? (
-          <div className="empty-mini">No training jobs yet. Launch your first run above.</div>
-        ) : (
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Job ID</th>
-                  <th>Recipe</th>
-                  <th>State</th>
-                  <th>GPU</th>
-                  <th className="nowrap">Final Loss</th>
-                  <th>Artifacts</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {jobs.map((job) => {
-                  const lastLoss =
-                    job.latestMetrics?.loss ??
-                    [...job.metrics].reverse().find((m) => typeof m.loss === "number")?.loss;
-                  const artifactPath = resolveArtifactPath(job);
-                  const copyKey = `row-artifact-${job.jobId}`;
-                  return (
-                    <tr
-                      key={job.jobId}
-                      tabIndex={0}
-                      className={job.jobId === activeJobId ? "selected" : ""}
-                      onClick={() => setSelectedJobId(job.jobId)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          setSelectedJobId(job.jobId);
-                        }
-                      }}
-                    >
-                      <td className="nowrap">
-                        <code className="job-id-code" title={job.jobId}>
-                          {job.jobId.length > 14 ? `${job.jobId.slice(0, 12)}…` : job.jobId}
-                        </code>
-                      </td>
-                      <td className="nowrap">
-                        <span className="recipe-pill">{job.recipeId}</span>
-                      </td>
-                      <td className="nowrap">
-                        <span className={`badge ${stateBadgeClass(job.state)}`}>{job.state}</span>
-                      </td>
-                      <td className="nowrap">
-                        {job.gpu ? <span className="gpu-tag sm">{job.gpu}</span> : "—"}
-                      </td>
-                      <td className="nowrap mono-dim">
-                        {typeof lastLoss === "number" ? lastLoss.toFixed(4) : "—"}
-                      </td>
-                      <td>
-                        <div className="artifact-cell">
-                          <span className="mono-ellipsis" title={artifactPath}>
-                            {artifactPath}
-                          </span>
-                          <button
-                            type="button"
-                            className="btn btn-xs"
-                            aria-label={`Copy path for ${job.jobId}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void copyText(copyKey, artifactPath);
-                            }}
-                          >
-                            {copiedKey === copyKey ? "Copied!" : "Copy"}
-                          </button>
-                        </div>
-                      </td>
-                      <td className="nowrap">
-                        {!isTerminal(job.state) ? (
-                          <button
-                            type="button"
-                            className="btn btn-danger btn-xs"
-                            disabled={cancellingJobId === job.jobId}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleCancel(job.jobId);
-                            }}
-                          >
-                            {cancellingJobId === job.jobId ? "Cancelling…" : "Cancel"}
-                          </button>
-                        ) : (
-                          <span className="card-sub">Inspect</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+      <JobHistoryTable
+        jobs={jobs}
+        activeJobId={activeJobId}
+        cancellingJobId={cancellingJobId}
+        copiedKey={copiedKey}
+        onSelectJob={setSelectedJobId}
+        onCopyPath={(k, p) => void copyText(k, p)}
+        onCancelJob={(id) => void handleCancel(id)}
+      />
     </div>
   );
 }

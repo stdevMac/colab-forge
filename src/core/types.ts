@@ -237,6 +237,8 @@ export const JobRecordSchema = z.object({
   estimatedCuSpent: z.number().nonnegative().optional(),
   error: z.string().optional(),
   logs: z.array(JobLogEntrySchema).optional(),
+  logCount: z.number().int().nonnegative().optional(),
+  metricsCount: z.number().int().nonnegative().optional(),
 });
 export type JobRecord = z.infer<typeof JobRecordSchema>;
 
@@ -244,10 +246,15 @@ export type JobRecord = z.infer<typeof JobRecordSchema>;
 // Cost Policy
 // ---------------------------------------------------------------------------
 
+export const MAX_BALANCE_FLOOR_CU = 100_000;
+export const MIN_SESSION_CU = 0.1;
+export const MAX_SESSION_CU = 1_000;
+export const MAX_SERVICE_IDLE_SEC = 86_400;
+
 export const CostPolicySchema = z.object({
-  balanceFloorCu: z.number().nonnegative(),
-  maxSessionCu: z.number().positive(),
-  defaultServiceIdleSec: z.number().int().nonnegative(),
+  balanceFloorCu: z.number().min(0).max(MAX_BALANCE_FLOOR_CU),
+  maxSessionCu: z.number().min(MIN_SESSION_CU).max(MAX_SESSION_CU),
+  defaultServiceIdleSec: z.number().int().min(0).max(MAX_SERVICE_IDLE_SEC),
   stopOnDaemonExit: z.boolean(),
 });
 export type CostPolicy = z.infer<typeof CostPolicySchema>;

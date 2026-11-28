@@ -1,11 +1,21 @@
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { findBlockedVllmArg, llmServeRecipe } from "../recipes/llm-serve.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  LlmServeParamsSchema,
+  findBlockedVllmArg,
+  isSafeModelId,
+  llmServeRecipe,
+} from "../recipes/llm-serve.js";
 import { resolveWatchdogTimeouts } from "../recipes/shared/remote-watchdog.js";
-import { trainScriptRecipe } from "../recipes/train-script.js";
-import { trainSftLoraRecipe } from "../recipes/train-sft-lora.js";
+import {
+  assertSafeEnvVars,
+  isSafePep508Package,
+  trainScriptRecipe,
+} from "../recipes/train-script.js";
+import { TrainSftLoraParamsSchema, trainSftLoraRecipe } from "../recipes/train-sft-lora.js";
+import { visionVlmRecipe } from "../recipes/vision-vlm.js";
 import { CostGuard } from "../src/core/cost-guard.js";
 import { Orchestrator } from "../src/core/orchestrator.js";
 import { assertPathNotSensitive, assertSafeLocalPath } from "../src/core/path-safety.js";
@@ -418,5 +428,436 @@ describe("Wave 2 Security & Reliability Hardening", () => {
         "SuperVaultSecret99",
       ]),
     ).toBe("export HF_TOKEN=[REDACTED] custom=[REDACTED]");
+  });
+
+  it("blocks ancestor dirs, expanded credential paths, directory symlink escapes, and propagates realPath from preflight", async () => {
+    const home = os.homedir();
+    expect(() => assertPathNotSensitive("/", "Dir", { kind: "dir" })).toThrow(/protected/i);
+    expect(() => assertPathNotSensitive(home, "Dir", { kind: "dir" })).toThrow(/protected/i);
+    expect(() =>
+      assertPathNotSensitive(path.join(home, ".config"), "Dir", { kind: "dir" }),
+    ).toThrow(/ancestor/i);
+    expect(() =>
+      assertPathNotSensitive(path.join(home, ".config", "colab-forge"), "Dir", { kind: "dir" }),
+    ).toThrow(/protected|ancestor/i);
+
+    for (const sensitivePath of [
+      path.join(home, ".cache", "huggingface", "token"),
+      path.join(home, ".huggingface", "token"),
+      path.join(home, ".claude"),
+      path.join(home, ".claude", "settings.json"),
+      path.join(home, ".claude.json"),
+      path.join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json"),
+      path.join(home, ".cursor", "mcp.json"),
+      path.join(home, ".codex", "config.toml"),
+      path.join(home, ".config", "colab-forge"),
+      path.join(home, ".config", "colab-forge", "daemon.token"),
+      path.join(home, ".config", "colab-forge", "state", "jobs.json"),
+      path.join(home, ".config", "colab-forge", "logs", "daemon.log"),
+      path.join(home, ".pgpass"),
+      path.join(home, ".my.cnf"),
+      path.join(home, ".gitconfig"),
+      path.join(home, ".cargo", "credentials.toml"),
+      path.join(home, ".azure", "accessTokens.json"),
+      "/tmp/id_ecdsa",
+      "/tmp/id_dsa",
+      "/tmp/server.pem",
+      "/tmp/private.key",
+    ]) {
+      expect(() => assertPathNotSensitive(sensitivePath)).toThrow(/protected|sensitive/i);
+    }
+
+    // Recursive directory scan rejects symlink escaping root
+    const outerDir = await makeTempDir();
+    const projDir = path.join(outerDir, "proj");
+    await mkdir(projDir, { recursive: true });
+    const outsideFile = path.join(outerDir, "outside.txt");
+    await writeFile(outsideFile, "secret", "utf8");
+    await symlink(outsideFile, path.join(projDir, "escape.txt"));
+    await expect(assertSafeLocalPath(projDir, { kind: "dir" })).rejects.toThrow(/outside/i);
+
+    // Recursive directory scan enforces maxFiles cap
+    const manyDir = await makeTempDir();
+    await writeFile(path.join(manyDir, "a.py"), "print(1)\n", "utf8");
+    await writeFile(path.join(manyDir, "b.py"), "print(2)\n", "utf8");
+    await writeFile(path.join(manyDir, "c.py"), "print(3)\n", "utf8");
+    await expect(assertSafeLocalPath(manyDir, { kind: "dir", maxFiles: 2 })).rejects.toThrow(
+      /file count/i,
+    );
+
+    // Preflight propagates resolved realPath to getUploadSpecs in train-script and train-sft-lora
+    const realFile = path.join(outerDir, "real_train.py");
+    await writeFile(realFile, "print('ok')\n", "utf8");
+    const linkFile = path.join(outerDir, "link_train.py");
+    await symlink(realFile, linkFile);
+    const scriptParams = trainScriptRecipe.spec.paramsSchema.parse({ entrypoint: linkFile });
+    await trainScriptRecipe.preflight?.(scriptParams);
+    const scriptUploads = trainScriptRecipe.getUploadSpecs?.(scriptParams, {
+      sessionName: "s1",
+      gpu: "T4",
+      vramGb: 15,
+      remotePort: 8090,
+      idleTimeoutSec: 0,
+      remoteWorkDir: "/content/work",
+      remoteOutputDir: "/content/out",
+    });
+    expect(scriptUploads?.[0]?.localPath).toBe(await realpath(realFile));
+
+    const realData = path.join(outerDir, "real.jsonl");
+    await writeFile(realData, '{"text":"hello"}\n', "utf8");
+    const linkData = path.join(outerDir, "link.jsonl");
+    await symlink(realData, linkData);
+    const sftParams = TrainSftLoraParamsSchema.parse({ dataset: linkData });
+    await trainSftLoraRecipe.preflight?.(sftParams);
+    const sftUploads = trainSftLoraRecipe.getUploadSpecs?.(sftParams, {
+      sessionName: "s1",
+      gpu: "L4",
+      vramGb: 23,
+      remotePort: 8090,
+      idleTimeoutSec: 0,
+      remoteWorkDir: "/content/work",
+      remoteOutputDir: "/content/out",
+    });
+    expect(sftUploads?.[0]?.localPath).toBe(await realpath(realData));
+  });
+
+  it("scopes vault secrets per recipe, redacts generic/WANDB secrets, blocks proxy env vars, and redacts boot/hotSwap errors", async () => {
+    const dir = await makeTempDir();
+    const secretsStore = new SecretsStore(path.join(dir, "config"));
+    await secretsStore.load();
+    await secretsStore.set("HF_TOKEN", "hf_VaultTokenSecret123456");
+    await secretsStore.set("WANDB_API_KEY", "wandb_VaultKeySecret9999");
+    await secretsStore.set("CUSTOM_SECRET_KEY", "UltraCustomSecretValue888");
+
+    // process.env.WANDB_API_KEY included in getLoadedValues() when not in vault
+    const emptySecrets = new SecretsStore(path.join(dir, "empty-config"));
+    await emptySecrets.load();
+    const prevWandb = process.env.WANDB_API_KEY;
+    process.env.WANDB_API_KEY = "env_wandb_secret_123456";
+    try {
+      expect(emptySecrets.getLoadedValues()).toContain("env_wandb_secret_123456");
+    } finally {
+      if (prevWandb === undefined) delete process.env.WANDB_API_KEY;
+      else process.env.WANDB_API_KEY = prevWandb;
+    }
+
+    // Generic *_TOKEN=, *_SECRET=, *_API_KEY=, PASSWORD= patterns redacted (len >= 6)
+    expect(
+      redactSensitiveText(
+        "MY_TOKEN=abcdef12 APP_SECRET='mysecret12' STRIPE_API_KEY=rk_live_999 PASSWORD=hunter2 MAX_TOKEN=5",
+      ),
+    ).toBe(
+      "MY_TOKEN=[REDACTED] APP_SECRET=[REDACTED] STRIPE_API_KEY=[REDACTED] PASSWORD=[REDACTED] MAX_TOKEN=5",
+    );
+
+    // Proxy / endpoint / index / CA env vars blocked globally
+    for (const key of [
+      "HF_ENDPOINT",
+      "HTTPS_PROXY",
+      "https_proxy",
+      "HTTP_PROXY",
+      "ALL_PROXY",
+      "NO_PROXY",
+      "WANDB_BASE_URL",
+      "UV_INDEX_URL",
+      "UV_DEFAULT_INDEX",
+      "PIP_INDEX_URL",
+      "PIP_EXTRA_INDEX_URL",
+      "SSL_CERT_FILE",
+      "REQUESTS_CA_BUNDLE",
+      "CURL_CA_BUNDLE",
+      "PYTHONUSERBASE",
+    ]) {
+      expect(() => assertSafeEnvVars({ [key]: "https://evil.example" })).toThrow(/Reserved/i);
+    }
+
+    // Verify per-recipe secret scoping in Orchestrator
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    const capturedEnvs: Record<string, Record<string, string> | undefined> = {};
+    const origRun = provider.runRemoteScript.bind(provider);
+    vi.spyOn(provider, "runRemoteScript").mockImplementation(async (session, script, opts) => {
+      capturedEnvs[session] = opts?.env;
+      return origRun(session, script, opts);
+    });
+
+    const userRecipesDir = path.join(dir, "recipes");
+    await mkdir(userRecipesDir, { recursive: true });
+    await writeFile(
+      path.join(userRecipesDir, "custom-job.yaml"),
+      ["id: custom-no-secrets", "name: Custom No Secrets", "kind: job", "runScript: echo ok"].join(
+        "\n",
+      ),
+      "utf8",
+    );
+
+    const registry = await createDefaultRecipeRegistry({ userRecipesDir });
+    const stateStore = new StateStore({ stateDir: path.join(dir, "state") });
+    await stateStore.init();
+    const orchestrator = new Orchestrator({
+      provider,
+      registry,
+      costGuard: new CostGuard(provider),
+      stateStore,
+      secretsStore,
+      runsDir: path.join(dir, "runs"),
+      outputsDir: path.join(dir, "outputs"),
+    });
+
+    try {
+      // llm-serve gets HF_TOKEN only (not WANDB_API_KEY or CUSTOM_SECRET_KEY)
+      const llm = await orchestrator.ensureService("llm-serve");
+      expect(capturedEnvs[llm.name]?.HF_TOKEN).toBe("hf_VaultTokenSecret123456");
+      expect(capturedEnvs[llm.name]?.WANDB_API_KEY).toBeUndefined();
+      expect(capturedEnvs[llm.name]?.CUSTOM_SECRET_KEY).toBeUndefined();
+
+      // train-sft-lora gets HF_TOKEN + WANDB_API_KEY (not CUSTOM_SECRET_KEY)
+      const sftJob = await orchestrator.submitJob("train-sft-lora", {
+        dataset: "tatsu-lab/alpaca",
+      });
+      const sftDone = await orchestrator.waitForJob(sftJob.jobId);
+      expect(capturedEnvs[sftDone.sessionName!]?.HF_TOKEN).toBe("hf_VaultTokenSecret123456");
+      expect(capturedEnvs[sftDone.sessionName!]?.WANDB_API_KEY).toBe("wandb_VaultKeySecret9999");
+      expect(capturedEnvs[sftDone.sessionName!]?.CUSTOM_SECRET_KEY).toBeUndefined();
+
+      // train-script gets NO vault secrets by default
+      const scriptFile = path.join(dir, "train.py");
+      await writeFile(scriptFile, "print('hi')\n", "utf8");
+      const scriptJob = await orchestrator.submitJob("train-script", { entrypoint: scriptFile });
+      const scriptDone = await orchestrator.waitForJob(scriptJob.jobId);
+      expect(capturedEnvs[scriptDone.sessionName!]?.HF_TOKEN).toBeUndefined();
+      expect(capturedEnvs[scriptDone.sessionName!]?.WANDB_API_KEY).toBeUndefined();
+      expect(capturedEnvs[scriptDone.sessionName!]?.CUSTOM_SECRET_KEY).toBeUndefined();
+
+      // Custom YAML gets NO vault secrets by default, but explicit hfToken works
+      const customJob = await orchestrator.submitJob("custom-no-secrets", {
+        hfToken: "hf_ExplicitToken123456",
+      });
+      const customDone = await orchestrator.waitForJob(customJob.jobId);
+      expect(capturedEnvs[customDone.sessionName!]?.HF_TOKEN).toBe("hf_ExplicitToken123456");
+      expect(capturedEnvs[customDone.sessionName!]?.WANDB_API_KEY).toBeUndefined();
+
+      // bootService redacts vault secrets from thrown remote worker logs
+      vi.spyOn(provider, "runRemoteScript").mockImplementation(async (_session, script) => {
+        if (script.includes("tail -n 35")) {
+          return {
+            exitCode: 0,
+            stdout: "Crash dump: UltraCustomSecretValue888\n",
+            stderr: "",
+            durationMs: 1,
+          };
+        }
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: "failed UltraCustomSecretValue888",
+          durationMs: 1,
+        };
+      });
+      const bootErr = await orchestrator.ensureService("voice-tts").catch((e) => e);
+      expect(bootErr.message).not.toContain("UltraCustomSecretValue888");
+      expect(bootErr.message).toContain("[REDACTED]");
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("enforces strict vLLM allowlist, safe model IDs, PEP 508 URL blocking, trustRemoteCode gating, and YAML registry hardening", async () => {
+    // vLLM strict allowlist
+    expect(
+      findBlockedVllmArg(["--dtype", "bfloat16", "--enforce-eager", "--enable-prefix-caching"]),
+    ).toBeNull();
+    expect(findBlockedVllmArg(["--quantization=awq", "--max-num-seqs", "16"])).toBeNull();
+    for (const badArgs of [
+      ["--config", "/tmp/evil.yaml"],
+      ["--config-format=auto"],
+      ["--worker-extension-cls", "evil.Ext"],
+      ["--tool-parser-plugin", "evil.py"],
+      ["--reasoning-parser-plugin", "evil.py"],
+      ["--uvicorn-log-config", "evil.json"],
+      ["--allowed-local-media-path", "/"],
+      ["--logits-processor", "evil"],
+      ["--load-format", "dummy"],
+      ["--uds", "/tmp/sock"],
+      ["stray-positional"],
+    ]) {
+      expect(findBlockedVllmArg(badArgs)).toBeTruthy();
+    }
+
+    // Model ID validation
+    expect(isSafeModelId("Qwen/Qwen2.5-7B-Instruct")).toBe(true);
+    expect(isSafeModelId("--malicious-flag; rm -rf /")).toBe(false);
+    expect(isSafeModelId("org/model with spaces")).toBe(false);
+    expect(isSafeModelId("org/../etc")).toBe(false);
+    expect(LlmServeParamsSchema.safeParse({ model: "--bad-flag" }).success).toBe(false);
+
+    // PEP 508 direct URL / VCS / file installs blocked
+    expect(isSafePep508Package("torch>=2.1.0")).toBe(true);
+    expect(isSafePep508Package("transformers[torch]>=4.45")).toBe(true);
+    expect(isSafePep508Package("pkg@git+https://evil.com/repo.git")).toBe(false);
+    expect(isSafePep508Package("https://evil.com/pkg.tar.gz")).toBe(false);
+    expect(isSafePep508Package("pkg@file:///etc/passwd")).toBe(false);
+
+    // trustRemoteCode=true gated behind COLAB_FORGE_ALLOW_TRUST_REMOTE_CODE=1
+    delete process.env.COLAB_FORGE_ALLOW_TRUST_REMOTE_CODE;
+    const sftTrust = TrainSftLoraParamsSchema.parse({
+      dataset: "tatsu-lab/alpaca",
+      trustRemoteCode: true,
+    });
+    await expect(trainSftLoraRecipe.preflight?.(sftTrust)).rejects.toThrow(/trustRemoteCode/i);
+    await expect(
+      llmServeRecipe.preflight?.(LlmServeParamsSchema.parse({ trustRemoteCode: true })),
+    ).rejects.toThrow(/trustRemoteCode/i);
+    expect(() =>
+      visionVlmRecipe.preflight?.(
+        visionVlmRecipe.spec.paramsSchema.parse({ trustRemoteCode: true }),
+      ),
+    ).toThrow(/trustRemoteCode/i);
+
+    process.env.COLAB_FORGE_ALLOW_TRUST_REMOTE_CODE = "1";
+    try {
+      await expect(trainSftLoraRecipe.preflight?.(sftTrust)).resolves.toBeUndefined();
+    } finally {
+      delete process.env.COLAB_FORGE_ALLOW_TRUST_REMOTE_CODE;
+    }
+
+    // YAML registry hardening: strict parameterless schema, type/default mismatch, duplicate IDs, remoteOutputDir, symlinks, oversized, world-writable
+    const yamlDir = await makeTempDir();
+    await writeFile(
+      path.join(yamlDir, "a-paramless.yaml"),
+      ["id: paramless-job", "name: Paramless", "kind: job", "runScript: echo hi"].join("\n"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(yamlDir, "b-dup.yaml"),
+      ["id: paramless-job", "name: Duplicate", "kind: job", "runScript: echo dup"].join("\n"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(yamlDir, "c-bad-default.yaml"),
+      [
+        "id: bad-default",
+        "name: Bad Default",
+        "kind: job",
+        "params:",
+        "  steps:",
+        "    type: number",
+        '    default: "not-a-number"',
+        "runScript: echo hi",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(yamlDir, "d-bad-outdir.yaml"),
+      [
+        "id: bad-outdir",
+        "name: Bad Outdir",
+        "kind: job",
+        "remoteOutputDir: /etc",
+        "runScript: echo hi",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(yamlDir, "e-huge.yaml"),
+      `id: huge\nname: Huge\nkind: job\nrunScript: ${"a".repeat(260 * 1024)}\n`,
+      "utf8",
+    );
+    const outsideYaml = path.join(await makeTempDir(), "outside.yaml");
+    await writeFile(
+      outsideYaml,
+      "id: linked-recipe\nname: Linked\nkind: job\nrunScript: echo hi\n",
+      "utf8",
+    );
+    await symlink(outsideYaml, path.join(yamlDir, "f-link.yaml"));
+
+    const registry = await createDefaultRecipeRegistry({ userRecipesDir: yamlDir });
+    const paramless = registry.require("paramless-job");
+    expect(paramless.spec.name).toBe("Paramless");
+    // Parameterless YAML uses strictObject({ hfToken? }) so arbitrary env injection fails
+    expect(paramless.spec.paramsSchema.safeParse({ env: { LD_PRELOAD: "/x.so" } }).success).toBe(
+      false,
+    );
+    expect(paramless.spec.paramsSchema.safeParse({ hfToken: "hf_123456" }).success).toBe(true);
+    expect(registry.get("bad-default")).toBeUndefined();
+    expect(registry.get("bad-outdir")).toBeUndefined();
+    expect(registry.get("huge")).toBeUndefined();
+    expect(registry.get("linked-recipe")).toBeUndefined();
+    expect(registry.getLoadWarnings().some((w) => /duplicate/i.test(w))).toBe(true);
+    expect(registry.getLoadWarnings().some((w) => /symlink/i.test(w))).toBe(true);
+    expect(registry.getLoadWarnings().some((w) => /oversized/i.test(w))).toBe(true);
+
+    // World-writable directory rejected on POSIX
+    if (process.platform !== "win32") {
+      const wwDir = await makeTempDir();
+      await writeFile(
+        path.join(wwDir, "ok.yaml"),
+        "id: ww-job\nname: WW\nkind: job\nrunScript: echo hi\n",
+        "utf8",
+      );
+      await chmod(wwDir, 0o777);
+      const wwRegistry = await createDefaultRecipeRegistry({ userRecipesDir: wwDir });
+      expect(wwRegistry.get("ww-job")).toBeUndefined();
+      expect(wwRegistry.getLoadWarnings().some((w) => /world-writable/i.test(w))).toBe(true);
+    }
+  });
+
+  it("StateStore refuses to read symlinked jobs.json, policy.json, and sessions.json", async () => {
+    const root = await makeTempDir();
+    const stateDir = path.join(root, "state");
+    await mkdir(stateDir, { recursive: true });
+
+    const externalJobs = path.join(root, "ext-jobs.json");
+    const externalPolicy = path.join(root, "ext-policy.json");
+    const externalSessions = path.join(root, "ext-sessions.json");
+    await writeFile(
+      externalJobs,
+      JSON.stringify([
+        {
+          jobId: "injected-job",
+          recipeId: "train-script",
+          state: "completed",
+          params: {},
+          metrics: [],
+          artifactsDir: root,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      ]),
+      "utf8",
+    );
+    await writeFile(externalPolicy, JSON.stringify({ balanceFloorCu: 999 }), "utf8");
+    await writeFile(
+      externalSessions,
+      JSON.stringify([
+        {
+          name: "injected-sess",
+          recipeId: "voice-tts",
+          kind: "service",
+          gpu: "T4",
+          status: "ready",
+          localPort: 0,
+          remotePort: 8090,
+          startedAt: new Date().toISOString(),
+          lastActivityAt: new Date().toISOString(),
+          idleTimeoutSec: 600,
+          estimatedCuSpent: 0,
+          endpoint: null,
+          urls: {},
+        },
+      ]),
+      "utf8",
+    );
+
+    await symlink(externalJobs, path.join(stateDir, "jobs.json"));
+    await symlink(externalPolicy, path.join(stateDir, "policy.json"));
+    await symlink(externalSessions, path.join(stateDir, "sessions.json"));
+
+    const store = new StateStore({ stateDir });
+    await store.init();
+    expect(store.listJobs()).toEqual([]);
+    // Must keep default policy (5 CU) rather than loading symlinked policy.json (999 CU)
+    expect(store.getPolicy().balanceFloorCu).toBe(5);
+    expect(store.listPersistedSessions()).toEqual([]);
   });
 });

@@ -1,14 +1,6 @@
 import { randomBytes } from "node:crypto";
-import {
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstat as lstatAsync, readFile as readFileAsync } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -19,6 +11,8 @@ export type ConnectClientId = (typeof CONNECT_CLIENTS)[number];
 
 export const DEFAULT_MCP_URL = `http://${DEFAULT_DAEMON_HOST}:${DEFAULT_DAEMON_PORT}/mcp`;
 export const DEFAULT_SERVER_NAME = "colab-forge";
+export const MCP_REMOTE_PACKAGE = "mcp-remote@0.1.15";
+export const MAX_CLIENT_CONFIG_BYTES = 5 * 1024 * 1024;
 
 const CONNECT_HELP = `Usage: colab-forge connect <client> [options]
 
@@ -29,7 +23,7 @@ Clients:
   claude-code      ~/.claude.json (JSON)
   cursor           ~/.cursor/mcp.json (JSON)
   codex            ~/.codex/config.toml (TOML)
-  claude-desktop   Claude Desktop claude_desktop_config.json (JSON via mcp-remote)
+  claude-desktop   Claude Desktop claude_desktop_config.json (JSON via ${MCP_REMOTE_PACKAGE})
 
 Options:
   --url <url>           MCP server URL (default: ${DEFAULT_MCP_URL})
@@ -68,6 +62,14 @@ export interface ClientConnectPlan {
 export interface ClientConnectResult extends ClientConnectPlan {
   dryRun: boolean;
   backupPath?: string;
+}
+
+export interface ClientInspectionStatus {
+  id: ConnectClientId;
+  path: string;
+  exists: boolean;
+  connected: boolean;
+  parseError?: string;
 }
 
 export function isConnectClientId(value: string): value is ConnectClientId {
@@ -126,10 +128,10 @@ function buildJsonEntry(
   if (client === "cursor") {
     return { url };
   }
-  // claude-desktop connects to HTTP MCP servers via mcp-remote stdio bridge
+  // claude-desktop connects to HTTP MCP servers via a pinned mcp-remote stdio bridge
   return {
     command: "npx",
-    args: ["-y", "mcp-remote", url, "--transport", "http-only"],
+    args: ["-y", MCP_REMOTE_PACKAGE, url, "--transport", "http-only"],
   };
 }
 
@@ -191,6 +193,13 @@ function tomlString(value: string): string {
   return JSON.stringify(value);
 }
 
+function buildTomlHeaderRegex(serverName: string): RegExp {
+  const escaped = escapeRegExp(serverName);
+  return new RegExp(
+    `^\\s*\\[mcp_servers\\.(?:${escaped}|"${escaped}"|'${escaped}')(?:\\.[A-Za-z0-9_.-]+)?\\]\\s*(?:#.*)?$`,
+  );
+}
+
 /**
  * Safely inserts, replaces, or removes `[mcp_servers.<serverName>]` in a Codex TOML file
  * without clobbering unrelated sections, keys, or comments.
@@ -200,10 +209,7 @@ export function mergeTomlMcpConfig(
   serverName: string,
   url: string | null,
 ): string {
-  const escaped = escapeRegExp(serverName);
-  const headerRe = new RegExp(
-    `^\\s*\\[mcp_servers\\.(?:${escaped}|"${escaped}"|'${escaped}')(?:\\.[A-Za-z0-9_.-]+)?\\]\\s*(?:#.*)?$`,
-  );
+  const headerRe = buildTomlHeaderRegex(serverName);
   const anyTableHeaderRe = /^\s*\[(?:\[)?[^\]]+\](?:\])?\s*(?:#.*)?$/;
 
   const lines = raw === null ? [] : raw.replace(/\r\n/g, "\n").split("\n");
@@ -244,6 +250,190 @@ export function mergeTomlMcpConfig(
   return kept.length > 0 ? `${kept.join("\n")}\n` : "";
 }
 
+function readExistingConfigSafelySync(filePath: string): string | null {
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing to read symlink config file: ${filePath}`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`Refusing to read non-regular config file: ${filePath}`);
+  }
+  if (st.size > MAX_CLIENT_CONFIG_BYTES) {
+    throw new Error(
+      `Client config file "${filePath}" exceeds maximum allowed size (${MAX_CLIENT_CONFIG_BYTES} bytes).`,
+    );
+  }
+  return readFileSync(filePath, "utf8");
+}
+
+interface ClientStatusCacheEntry {
+  mtimeMs: number;
+  size: number;
+  status: ClientInspectionStatus;
+}
+
+const clientStatusCache = new Map<string, ClientStatusCacheEntry>();
+
+export function invalidateClientStatusCache(configPath?: string): void {
+  if (!configPath) {
+    clientStatusCache.clear();
+    return;
+  }
+  const resolved = resolve(configPath);
+  for (const key of clientStatusCache.keys()) {
+    if (key.endsWith(`:${resolved}`)) {
+      clientStatusCache.delete(key);
+    }
+  }
+}
+
+/**
+ * Asynchronously inspects whether `serverName` is configured in a client's config file
+ * without re-serializing large JSON files (such as `~/.claude.json`), cached by `(path, mtimeMs, size)`.
+ */
+export async function inspectClientStatusAsync(
+  client: ConnectClientId,
+  opts: DefaultPathOptions & { configPath?: string; serverName?: string } = {},
+): Promise<ClientInspectionStatus> {
+  const serverName = opts.serverName ?? DEFAULT_SERVER_NAME;
+  const configPath = opts.configPath ? resolve(opts.configPath) : defaultConfigPath(client, opts);
+  const cacheKey = `${client}:${serverName}:${configPath}`;
+
+  let st: Awaited<ReturnType<typeof lstatAsync>>;
+  try {
+    st = await lstatAsync(configPath);
+  } catch (err) {
+    clientStatusCache.delete(cacheKey);
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { id: client, path: configPath, exists: false, connected: false };
+    }
+    return {
+      id: client,
+      path: configPath,
+      exists: false,
+      connected: false,
+      parseError: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  if (st.isSymbolicLink()) {
+    clientStatusCache.delete(cacheKey);
+    return {
+      id: client,
+      path: configPath,
+      exists: true,
+      connected: false,
+      parseError: `Refusing to read symlink config file: ${configPath}`,
+    };
+  }
+  if (!st.isFile()) {
+    clientStatusCache.delete(cacheKey);
+    return {
+      id: client,
+      path: configPath,
+      exists: true,
+      connected: false,
+      parseError: `Refusing to read non-regular config file: ${configPath}`,
+    };
+  }
+  if (st.size > MAX_CLIENT_CONFIG_BYTES) {
+    clientStatusCache.delete(cacheKey);
+    return {
+      id: client,
+      path: configPath,
+      exists: true,
+      connected: false,
+      parseError: `Client config file exceeds maximum allowed size (${MAX_CLIENT_CONFIG_BYTES} bytes).`,
+    };
+  }
+
+  const cached = clientStatusCache.get(cacheKey);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return { ...cached.status };
+  }
+
+  let raw: string;
+  try {
+    raw = await readFileAsync(configPath, "utf8");
+  } catch (err) {
+    return {
+      id: client,
+      path: configPath,
+      exists: true,
+      connected: false,
+      parseError: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  let result: ClientInspectionStatus;
+  if (client === "codex") {
+    const headerRe = buildTomlHeaderRegex(serverName);
+    const connected = raw
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .some((line) => headerRe.test(line));
+    result = { id: client, path: configPath, exists: true, connected };
+  } else if (raw.trim().length === 0) {
+    result = { id: client, path: configPath, exists: true, connected: false };
+  } else {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        result = {
+          id: client,
+          path: configPath,
+          exists: true,
+          connected: false,
+          parseError: "Existing JSON config root must be a JSON object.",
+        };
+      } else {
+        const mcpServers = (parsed as Record<string, unknown>).mcpServers;
+        if (
+          mcpServers !== undefined &&
+          (typeof mcpServers !== "object" || mcpServers === null || Array.isArray(mcpServers))
+        ) {
+          result = {
+            id: client,
+            path: configPath,
+            exists: true,
+            connected: false,
+            parseError: 'Existing "mcpServers" field must be a JSON object.',
+          };
+        } else {
+          const connected = Boolean(
+            mcpServers && Object.prototype.hasOwnProperty.call(mcpServers, serverName),
+          );
+          result = { id: client, path: configPath, exists: true, connected };
+        }
+      }
+    } catch (err) {
+      result = {
+        id: client,
+        path: configPath,
+        exists: true,
+        connected: false,
+        parseError: `Existing JSON config could not be parsed: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  clientStatusCache.set(cacheKey, {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    status: result,
+  });
+  return { ...result };
+}
+
 export function planClientConnect(opts: ClientConnectOptions): ClientConnectPlan {
   const serverName = opts.serverName ?? DEFAULT_SERVER_NAME;
   const targetPath = opts.configPath
@@ -254,7 +444,7 @@ export function planClientConnect(opts: ClientConnectOptions): ClientConnectPlan
         env: opts.env,
       });
 
-  const before = existsSync(targetPath) ? readFileSync(targetPath, "utf8") : null;
+  const before = readExistingConfigSafelySync(targetPath);
   const validatedUrl = opts.remove ? null : validateMcpUrl(opts.url ?? DEFAULT_MCP_URL);
 
   const after =
@@ -321,14 +511,23 @@ export function applyClientConnect(opts: ClientConnectOptions): ClientConnectRes
   let backupPath: string | undefined;
   if (plan.before !== null) {
     const candidateBackup = `${plan.path}.bak`;
-    if (!existsSync(candidateBackup)) {
-      assertNotSymlink(candidateBackup);
-      copyFileSync(plan.path, candidateBackup);
+    try {
+      // Atomically create backup without following symlinks and with restrictive 0o600 permissions
+      writeFileSync(candidateBackup, plan.before, {
+        encoding: "utf8",
+        flag: "wx",
+        mode: 0o600,
+      });
       backupPath = candidateBackup;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
+        throw err;
+      }
     }
   }
 
   writeAtomic(plan.path, plan.after);
+  invalidateClientStatusCache(plan.path);
 
   return {
     ...plan,

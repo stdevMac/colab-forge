@@ -21,6 +21,9 @@ import {
   runVisionAnalysis,
   transcribeAudioViaOrchestrator,
 } from "./openai-proxy.js";
+import { getAppVersion } from "./version.js";
+
+const MAX_EXTEND_SECONDS = 3600;
 
 function expandHomePath(rawPath: string): string {
   if (rawPath === "~") return os.homedir();
@@ -30,15 +33,19 @@ function expandHomePath(rawPath: string): string {
   return rawPath;
 }
 
-function sanitizeJobForMcp(job: JobRecord, includeLogs = true): JobRecord {
+function sanitizeJobForMcp(
+  job: JobRecord,
+  includeLogs = true,
+  extraSecrets?: Iterable<string>,
+): JobRecord {
   return {
     ...job,
-    params: redactSensitiveParams(job.params),
-    ...(job.error ? { error: redactSensitiveText(job.error) } : {}),
+    params: redactSensitiveParams(job.params, extraSecrets),
+    ...(job.error ? { error: redactSensitiveText(job.error, extraSecrets) } : {}),
     logs: includeLogs
       ? (job.logs ?? []).slice(-50).map((entry) => ({
           ...entry,
-          line: redactSensitiveText(entry.line),
+          line: redactSensitiveText(entry.line, extraSecrets),
         }))
       : undefined,
   };
@@ -59,19 +66,22 @@ const SERVER_INSTRUCTIONS =
   "Training jobs download checkpoints locally and automatically stop their VM upon completion. " +
   "Stop unused sessions with stop_session or stop_all_sessions when finished.";
 
-function okResult(payload: unknown) {
+function okResult(payload: unknown, compact = false) {
   return {
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify(payload, null, 2),
+        text: compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2),
       },
     ],
   };
 }
 
-function errResult(err: unknown) {
-  const message = redactSensitiveText(err instanceof Error ? err.message : String(err));
+function errResult(err: unknown, extraSecrets?: Iterable<string>) {
+  const message = redactSensitiveText(
+    err instanceof Error ? err.message : String(err),
+    extraSecrets,
+  );
   let code = "TOOL_ERROR";
   if (err instanceof CostGuardError) code = err.code;
   else if (err instanceof ProviderError) code = err.code;
@@ -94,25 +104,36 @@ function errResult(err: unknown) {
   };
 }
 
-async function runTool<T>(fn: () => Promise<T> | T) {
-  try {
-    const result = await fn();
-    return okResult(result);
-  } catch (err) {
-    return errResult(err);
+function assertTrustRemoteCodeOptIn(trustRemoteCode?: boolean): void {
+  if (trustRemoteCode === true && process.env.COLAB_FORGE_ALLOW_TRUST_REMOTE_CODE !== "1") {
+    const err = new Error(
+      "trustRemoteCode=true is disabled by default. Set COLAB_FORGE_ALLOW_TRUST_REMOTE_CODE=1 on the daemon to allow executing remote Hugging Face model code.",
+    ) as Error & { code?: string };
+    err.code = "TRUST_REMOTE_CODE_DISABLED";
+    throw err;
   }
 }
 
 export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions = {}): McpServer {
+  const version = opts.version ?? getAppVersion();
   const server = new McpServer(
     {
       name: "colab-forge",
-      version: opts.version ?? "0.1.0",
+      version,
     },
     {
       instructions: SERVER_INSTRUCTIONS,
     },
   );
+
+  async function runTool<T>(fn: () => Promise<T> | T, compact = false) {
+    try {
+      const result = await fn();
+      return okResult(result, compact);
+    } catch (err) {
+      return errResult(err, orchestrator.secretsStore.getLoadedValues());
+    }
+  }
 
   server.registerTool(
     "colab_status",
@@ -124,12 +145,13 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
     async () =>
       runTool(async () => {
         const status = await orchestrator.getStatus({
-          version: opts.version,
+          version,
           port: opts.port,
         });
+        const extraSecrets = orchestrator.secretsStore.getLoadedValues();
         return {
           ...status,
-          jobs: status.jobs.map((job) => sanitizeJobForMcp(job, false)),
+          jobs: status.jobs.map((job) => sanitizeJobForMcp(job, false, extraSecrets)),
         };
       }),
   );
@@ -158,34 +180,44 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
     {
       description:
         "Start an asynchronous QLoRA/LoRA fine-tuning job (train-sft-lora). Downloads the trained adapter locally and automatically stops the GPU VM when done.",
-      inputSchema: z
-        .object({
-          model: z.string().optional().describe("Hugging Face causal LM repo ID."),
-          baseModel: z.string().optional().describe("Alias for model."),
-          dataset: z
-            .string()
-            .optional()
-            .describe("Local .jsonl/.json/.csv path or Hugging Face dataset ID."),
-          datasetPath: z.string().optional().describe("Alias for dataset (local path)."),
-          datasetId: z.string().optional().describe("Alias for dataset (HF dataset ID)."),
-          maxSteps: z.number().int().positive().optional(),
-          epochs: z.number().positive().optional(),
-          learningRate: z.number().positive().optional(),
-          loraR: z.number().int().positive().optional(),
-          loraAlpha: z.number().int().positive().optional(),
-          batchSize: z.number().int().positive().optional(),
-          gradAccum: z.number().int().positive().optional(),
-          use4bit: z.boolean().optional(),
-          maxSeqLen: z.number().int().positive().optional(),
-          hfToken: z.string().optional(),
-          pushToHub: z.string().optional(),
-          gpuPreferences: z.array(GpuTierSchema).optional(),
-          keepAlive: z.boolean().optional(),
-        })
-        .passthrough(),
+      inputSchema: z.object({
+        model: z.string().min(1).optional().describe("Hugging Face causal LM repo ID."),
+        baseModel: z.string().min(1).optional().describe("Alias for model."),
+        dataset: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Local .jsonl/.json/.csv path or Hugging Face dataset ID."),
+        datasetPath: z.string().min(1).optional().describe("Alias for dataset (local path)."),
+        datasetId: z.string().min(1).optional().describe("Alias for dataset (HF dataset ID)."),
+        textField: z.string().min(1).optional().describe("Custom text column name in dataset."),
+        maxSteps: z.number().int().positive().optional(),
+        epochs: z.number().positive().optional(),
+        learningRate: z.number().positive().optional(),
+        loraR: z.number().int().positive().optional(),
+        loraAlpha: z.number().int().positive().optional(),
+        batchSize: z.number().int().positive().optional(),
+        gradAccum: z.number().int().positive().optional(),
+        use4bit: z.boolean().optional(),
+        useRslora: z.boolean().optional(),
+        neftuneNoiseAlpha: z.number().min(0).max(20).optional(),
+        maxSeqLen: z.number().int().positive().optional(),
+        trustRemoteCode: z
+          .boolean()
+          .optional()
+          .describe("Requires COLAB_FORGE_ALLOW_TRUST_REMOTE_CODE=1 on the daemon."),
+        hfToken: z.string().min(1).optional(),
+        resumeFromCheckpoint: z.union([z.boolean(), z.string().min(1)]).optional(),
+        saveCheckpoints: z.boolean().optional(),
+        pushToHub: z.union([z.boolean(), z.string().min(1)]).optional(),
+        hubModelId: z.string().min(1).optional(),
+        gpuPreferences: z.array(GpuTierSchema).optional(),
+        keepAlive: z.boolean().optional(),
+      }),
     },
     async (args) =>
       runTool(async () => {
+        assertTrustRemoteCodeOptIn(args.trustRemoteCode);
         const {
           gpuPreferences,
           keepAlive,
@@ -207,7 +239,9 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
           gpuPreferences,
           keepAlive,
         });
-        return { job: sanitizeJobForMcp(job, false) };
+        return {
+          job: sanitizeJobForMcp(job, false, orchestrator.secretsStore.getLoadedValues()),
+        };
       }),
   );
 
@@ -216,28 +250,35 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
     {
       description:
         "Upload a local Python training script or project folder and run it on a Colab GPU (train-script). Downloads /content/output locally and auto-stops the VM.",
-      inputSchema: z
-        .object({
-          entrypoint: z
-            .string()
-            .optional()
-            .describe("Local path to Python script or relative path inside projectDir."),
-          scriptPath: z.string().optional().describe("Alias for entrypoint."),
-          projectDir: z.string().optional().describe("Optional local project folder to upload."),
-          dataDir: z.string().optional().describe("Optional local dataset file or directory."),
-          dataPath: z.string().optional().describe("Alias for dataDir."),
-          requirementsFile: z.string().optional().describe("Optional local requirements.txt path."),
-          requirementsPath: z.string().optional().describe("Alias for requirementsFile."),
-          args: z.array(z.string()).optional().describe("CLI arguments passed to the script."),
-          packages: z
-            .array(z.string())
-            .optional()
-            .describe("Extra Python packages to install via uv."),
-          env: z.record(z.string(), z.string()).optional(),
-          gpuPreferences: z.array(GpuTierSchema).optional(),
-          keepAlive: z.boolean().optional(),
-        })
-        .passthrough(),
+      inputSchema: z.object({
+        entrypoint: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Local path to Python script or relative path inside projectDir."),
+        scriptPath: z.string().min(1).optional().describe("Alias for entrypoint."),
+        projectDir: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional local project folder to upload."),
+        dataDir: z.string().min(1).optional().describe("Optional local dataset file or directory."),
+        dataPath: z.string().min(1).optional().describe("Alias for dataDir."),
+        requirementsFile: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional local requirements.txt path."),
+        requirementsPath: z.string().min(1).optional().describe("Alias for requirementsFile."),
+        args: z.array(z.string()).optional().describe("CLI arguments passed to the script."),
+        packages: z
+          .array(z.string())
+          .optional()
+          .describe("Extra Python packages to install via uv."),
+        env: z.record(z.string(), z.string()).optional(),
+        gpuPreferences: z.array(GpuTierSchema).optional(),
+        keepAlive: z.boolean().optional(),
+      }),
     },
     async (args) =>
       runTool(async () => {
@@ -268,7 +309,9 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
           gpuPreferences,
           keepAlive,
         });
-        return { job: sanitizeJobForMcp(job, false) };
+        return {
+          job: sanitizeJobForMcp(job, false, orchestrator.secretsStore.getLoadedValues()),
+        };
       }),
   );
 
@@ -293,7 +336,7 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
         }
         const showLogs = includeLogs ?? true;
         return {
-          job: sanitizeJobForMcp(job, showLogs),
+          job: sanitizeJobForMcp(job, showLogs, orchestrator.secretsStore.getLoadedValues()),
         };
       }),
   );
@@ -312,7 +355,9 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
         if (!job) {
           throw new Error(`Job "${jobId}" not found.`);
         }
-        return { job: sanitizeJobForMcp(job, false) };
+        return {
+          job: sanitizeJobForMcp(job, false, orchestrator.secretsStore.getLoadedValues()),
+        };
       }),
   );
 
@@ -459,6 +504,10 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
         model: z.string().optional(),
         temperature: z.number().optional(),
         max_tokens: z.number().int().positive().optional(),
+        reasoning_effort: z
+          .enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+          .optional(),
+        backend: z.enum(["auto", "vllm", "tensorfold", "transformers"]).optional(),
         gpuPreferences: z.array(GpuTierSchema).optional(),
       }),
     },
@@ -608,6 +657,13 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
           .union([z.string().min(1), z.array(z.string()).min(1)])
           .describe("Single text string or non-empty array of strings to embed."),
         model: z.string().optional().describe("Optional embedding model override."),
+        dimensions: z
+          .number()
+          .int()
+          .min(16)
+          .max(8192)
+          .optional()
+          .describe("Optional Matryoshka (MRL) output embedding dimension truncation."),
         gpu: GpuTierSchema.optional().describe("Optional preferred GPU tier."),
       }),
     },
@@ -623,7 +679,7 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
           data,
           usage: result.usage,
         };
-      }),
+      }, true),
   );
 
   server.registerTool(
@@ -636,8 +692,9 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
           .number()
           .int()
           .positive()
+          .max(MAX_EXTEND_SECONDS)
           .optional()
-          .describe("Seconds to add (default 600)."),
+          .describe(`Seconds to add (default 600, max ${MAX_EXTEND_SECONDS}).`),
       }),
     },
     async ({ name, extraSeconds }) =>

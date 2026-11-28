@@ -150,6 +150,10 @@ export function redactSensitiveText(text: string, extraSecrets?: Iterable<string
       "$1=[REDACTED]",
     )
     .replace(
+      /\b((?:[A-Za-z0-9_]+_)?(?:TOKEN|SECRET|API_KEY|PASSWORD))=['"]?([^\s'"]{6,})['"]?/gi,
+      "$1=[REDACTED]",
+    )
+    .replace(
       /(--(?:[a-z0-9-]+-)?(?:token|secret|password|passwd|api[-_]?key|auth[-_]?key|access[-_]?key|private[-_]?key))=['"]?([^\s'"]+)['"]?/gi,
       "$1=[REDACTED]",
     );
@@ -252,6 +256,9 @@ export class SecretsStore {
     if (!this.entries.has("HF_TOKEN") && process.env.HF_TOKEN?.trim()) {
       values.push(process.env.HF_TOKEN.trim());
     }
+    if (!this.entries.has("WANDB_API_KEY") && process.env.WANDB_API_KEY?.trim()) {
+      values.push(process.env.WANDB_API_KEY.trim());
+    }
     return values;
   }
 
@@ -267,9 +274,12 @@ export class SecretsStore {
     for (const [name, entry] of this.entries.entries()) {
       result[name] = entry.value;
     }
-    // Include process.env HF_TOKEN fallback if not explicitly overridden in vault
+    // Include process.env fallbacks for known secrets if not explicitly overridden in vault
     if (!result.HF_TOKEN && process.env.HF_TOKEN?.trim()) {
       result.HF_TOKEN = process.env.HF_TOKEN.trim();
+    }
+    if (!result.WANDB_API_KEY && process.env.WANDB_API_KEY?.trim()) {
+      result.WANDB_API_KEY = process.env.WANDB_API_KEY.trim();
     }
     return result;
   }

@@ -122,5 +122,7 @@ export interface ComputeProvider {
     localPort?: number,
     opts?: TunnelOptions,
   ): Promise<TunnelHandle>;
+  /** Registers a pre-existing live remote session (e.g. restored across daemon restart). */
+  adoptSession?(sessionName: string, gpu: GpuTier): void;
   dispose?(): Promise<void> | void;
 }

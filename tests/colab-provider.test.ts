@@ -1,17 +1,34 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import {
+  chmod,
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { ProviderError } from "../src/providers/base.js";
 import {
   ColabCliProvider,
+  DEFAULT_SSH_CONTROL_DIR,
   type ExecCallOptions,
   type ExecResult,
+  attachLineReader,
+  buildControlSocketPath,
   buildProvisionArgs,
   classifyColabError,
+  copyVerifiedTree,
   ensureEd25519Key,
   parseColabStatusOutput,
   parseColabUsageOutput,
+  runPipedProcesses,
+  sanitizeExtractedTree,
   stripRichBoxBorders,
 } from "../src/providers/colab-cli.js";
 import { MockComputeProvider } from "../src/providers/mock.js";
@@ -243,6 +260,26 @@ describe("buildProvisionArgs", () => {
       "s5",
       "--high-mem",
     ]);
+  });
+
+  it("rejects invalid GPU tiers in buildProvisionArgs and newlines in colabBin/configDir", () => {
+    expect(() =>
+      buildProvisionArgs("s1", "EVIL_GPU --flag" as never, { configPath: "/tmp/sessions.json" }),
+    ).toThrow(ProviderError);
+
+    expect(
+      () =>
+        new ColabCliProvider({
+          colabBin: "/usr/bin/colab\nProxyCommand=evil",
+        }),
+    ).toThrow(ProviderError);
+
+    expect(
+      () =>
+        new ColabCliProvider({
+          configDir: "/tmp/bad\nconfig",
+        }),
+    ).toThrow(ProviderError);
   });
 });
 
@@ -545,4 +582,355 @@ describe("MockComputeProvider", () => {
 
     await provider.stop("abort-sess");
   });
+
+  it("handles POST /v1/audio/transcriptions in JSON, text, and multipart modes", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    await provider.provision("stt-sess", ["T4"]);
+    const tunnel = await provider.openTunnel("stt-sess", 8090);
+
+    try {
+      const jsonRes = await fetch(`${tunnel.url}/v1/audio/transcriptions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ audio_base64: "AAAA", language: "es" }),
+      });
+      expect(jsonRes.status).toBe(200);
+      expect(await jsonRes.json()).toEqual({
+        text: "Mock transcription from Colab Forge GPU.",
+        language: "es",
+        duration: 1.5,
+      });
+
+      const textRes = await fetch(`${tunnel.url}/v1/audio/transcriptions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ audio_base64: "AAAA", response_format: "text" }),
+      });
+      expect(textRes.status).toBe(200);
+      expect(textRes.headers.get("content-type")).toContain("text/plain");
+      expect(await textRes.text()).toBe("Mock transcription from Colab Forge GPU.");
+
+      const form = new FormData();
+      form.append("file", new Blob([Buffer.from("RIFF")], { type: "audio/wav" }), "clip.wav");
+      form.append("language", "fr");
+      const mpRes = await fetch(`${tunnel.url}/v1/audio/transcriptions`, {
+        method: "POST",
+        body: form,
+      });
+      expect(mpRes.status).toBe(200);
+      const mpBody = (await mpRes.json()) as { text: string; language: string };
+      expect(mpBody.text).toContain("Mock transcription");
+      expect(mpBody.language).toBe("fr");
+    } finally {
+      await provider.stop("stt-sess");
+    }
+  });
+});
+
+describe("ColabCliProvider stream, archive & transfer hardening", () => {
+  it("attachLineReader splits on \\r tqdm updates and enforces 64 KiB line cap", () => {
+    const stream = new PassThrough();
+    const lines: string[] = [];
+    attachLineReader(stream, (line) => lines.push(line), 64);
+
+    stream.write("step 1\rstep 2\r\nstep 3\n");
+    stream.write(`${"A".repeat(120)}\nafter\n`);
+    stream.end();
+
+    expect(lines[0]).toBe("step 1");
+    expect(lines[1]).toBe("step 2");
+    expect(lines[2]).toBe("step 3");
+    expect(lines[3]).toBe("A".repeat(64));
+    expect(lines[4]).toBe("after");
+  });
+
+  it("sanitizeExtractedTree rejects hardlinks and copyVerifiedTree refuses symlink destinations", async () => {
+    const staging = await makeTempDir("colab-forge-stage-");
+    const fileA = path.join(staging, "a.txt");
+    const fileB = path.join(staging, "b.txt");
+    await writeFile(fileA, "hello", "utf8");
+    await link(fileA, fileB);
+
+    await expect(sanitizeExtractedTree(staging)).rejects.toThrow(/hardlink/i);
+
+    const src = await makeTempDir("colab-forge-src-");
+    const dst = await makeTempDir("colab-forge-dst-");
+    const outside = path.join(await makeTempDir("colab-forge-out-"), "secret.txt");
+    await writeFile(outside, "untouched", "utf8");
+    await writeFile(path.join(src, "model.pt"), "weights", "utf8");
+    await symlink(outside, path.join(dst, "model.pt"));
+
+    await expect(copyVerifiedTree(src, dst)).rejects.toThrow(/symlink/i);
+    expect(await readFile(outside, "utf8")).toBe("untouched");
+  });
+
+  it("runPipedProcesses enforces maxBytes cap, decompressed gzip tar-bomb cap, and AbortSignal cancellation", async () => {
+    await expect(
+      runPipedProcesses(
+        { command: process.execPath, args: ["-e", "process.stdout.write('x'.repeat(4096))"] },
+        { command: process.execPath, args: ["-e", "process.stdin.resume()"] },
+        { maxBytes: 512 },
+      ),
+    ).rejects.toThrow(/maximum allowed size/i);
+
+    // Gzip tar-bomb: <200 bytes compressed expands to 64 KiB decompressed -> rejected by gunzip maxBytes!
+    await expect(
+      runPipedProcesses(
+        {
+          command: process.execPath,
+          args: [
+            "-e",
+            "const z = require('node:zlib'); process.stdout.write(z.gzipSync(Buffer.alloc(65536)));",
+          ],
+        },
+        { command: process.execPath, args: ["-e", "process.stdin.resume()"] },
+        { gunzip: true, maxBytes: 1024 },
+      ),
+    ).rejects.toThrow(/decompressed size/i);
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 30);
+    await expect(
+      runPipedProcesses(
+        { command: process.execPath, args: ["-e", "setTimeout(() => {}, 5000)"] },
+        { command: process.execPath, args: ["-e", "process.stdin.resume()"] },
+        { signal: ac.signal },
+      ),
+    ).rejects.toMatchObject({ code: "CANCELLED" });
+  });
+
+  it("uploadPath re-validates assertSafeLocalPath and blocks sensitive paths before tarring", async () => {
+    const tmpDir = await makeTempDir();
+    const envFile = path.join(tmpDir, ".env");
+    await writeFile(envFile, "SECRET=123\n", "utf8");
+
+    const provider = new ColabCliProvider({
+      configDir: tmpDir,
+      enableCaffeinate: false,
+    });
+
+    await expect(provider.uploadPath("sess-1", envFile, "/content/work/.env")).rejects.toThrow(
+      /sensitive/i,
+    );
+    await expect(provider.uploadPath("sess-1", os.homedir(), "/content/work")).rejects.toThrow(
+      /protected|ancestor/i,
+    );
+  });
+
+  it("enables OpenSSH ControlMaster multiplexing with short <80-char ControlPath and cleans up on stop()", async () => {
+    const tmpDir = await makeTempDir();
+    const calls: Array<{ command: string; args: string[] }> = [];
+
+    const provider = new ColabCliProvider({
+      configDir: tmpDir,
+      colabBin: "/usr/local/bin/colab",
+      sshBin: "/usr/bin/ssh",
+      enableCaffeinate: false,
+      execFn: async (command, args) => {
+        calls.push({ command, args });
+        return { exitCode: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+
+    const sockPath = buildControlSocketPath("cf-llm-serve-12345678", tmpDir);
+    expect(sockPath.length).toBeLessThan(80);
+    expect(sockPath).toMatch(/cf-ssh-[0-9a-f]{12}\.sock$/);
+
+    await provider.runRemoteScript("cf-llm-serve-12345678", "echo hi\n");
+    const sshCall = calls.find((c) => c.command === "/usr/bin/ssh");
+    expect(sshCall).toBeDefined();
+    expect(sshCall!.args).toContain("ControlMaster=auto");
+    expect(sshCall!.args).toContain("ControlPersist=120s");
+    const controlPathArg = sshCall!.args.find((a) => a.startsWith("ControlPath="));
+    expect(controlPathArg).toBeDefined();
+    expect(controlPathArg!.slice("ControlPath=".length).length).toBeLessThan(80);
+
+    await provider.stop("cf-llm-serve-12345678");
+    const exitCall = calls.find(
+      (c) =>
+        c.command === "/usr/bin/ssh" &&
+        c.args.includes("-O") &&
+        c.args.includes("exit") &&
+        c.args.some((a) => a.startsWith("ControlPath=")),
+    );
+    expect(exitCall).toBeDefined();
+  });
+
+  it("uses per-UID SSH control dir by default and throws ProviderError on symlinked controlDir without fallback", async () => {
+    if (process.platform !== "win32" && typeof process.getuid === "function") {
+      expect(DEFAULT_SSH_CONTROL_DIR).toBe(`/tmp/cf-ssh-${process.getuid()}`);
+    }
+
+    const tmpDir = await makeTempDir();
+    const realTarget = path.join(tmpDir, "real-target");
+    await mkdir(realTarget, { recursive: true });
+    const symlinkControlDir = path.join(tmpDir, "symlink-cf-ssh");
+    await symlink(realTarget, symlinkControlDir);
+
+    const provider = new ColabCliProvider({
+      configDir: tmpDir,
+      controlDir: symlinkControlDir,
+      enableCaffeinate: false,
+      execFn: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    });
+
+    await expect(provider.runRemoteScript("sess-sym", "echo hi\n")).rejects.toMatchObject({
+      name: "ProviderError",
+      code: "SSH_FAILED",
+      retryable: false,
+    });
+  });
+
+  it("stopOrphan unassigns untracked [?] Colab assignments via synthetic config and throws if still active", async () => {
+    const tmpDir = await makeTempDir();
+    const endpoint = "gpu-l4-s-ass1b0-1wvmhs0f0hcdo";
+    let unassigned = false;
+    let syntheticConfigContent: Record<string, unknown> | null = null;
+
+    const provider = new ColabCliProvider({
+      configDir: tmpDir,
+      enableCaffeinate: false,
+      execFn: async (_cmd, args) => {
+        if (args.includes("sessions")) {
+          return {
+            exitCode: 0,
+            stdout: unassigned
+              ? "[colab] No active sessions found on server.\n"
+              : `[?] ${endpoint} | GPU: L4 | STANDARD\n`,
+            stderr: "",
+          };
+        }
+        const configIdx = args.indexOf("--config");
+        const configPath = configIdx >= 0 ? args[configIdx + 1] : undefined;
+        if (args.includes("stop") && configPath && configPath.includes("cf-orphan-stop-")) {
+          syntheticConfigContent = JSON.parse(await readFile(configPath, "utf8")) as Record<
+            string,
+            unknown
+          >;
+          unassigned = true;
+          return { exitCode: 0, stdout: "[colab] Session terminated.\n", stderr: "" };
+        }
+        // Standard `colab stop -s <ep>` prints not found with exit 0 for untracked assignments
+        return { exitCode: 0, stdout: `[colab] Session '${endpoint}' not found.\n`, stderr: "" };
+      },
+    });
+
+    await provider.stopOrphan(endpoint);
+    expect(unassigned).toBe(true);
+    expect(syntheticConfigContent).not.toBeNull();
+    const firstEntry = Object.values(syntheticConfigContent!)[0] as { endpoint?: string };
+    expect(firstEntry.endpoint).toBe(endpoint);
+
+    // If the assignment STILL remains active on server after stop, stopOrphan MUST throw
+    const stuckProvider = new ColabCliProvider({
+      configDir: tmpDir,
+      enableCaffeinate: false,
+      execFn: async (_cmd, args) => {
+        if (args.includes("sessions")) {
+          return {
+            exitCode: 0,
+            stdout: `[?] ${endpoint} | GPU: L4 | STANDARD\n`,
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: `[colab] Session '${endpoint}' not found.\n`, stderr: "" };
+      },
+    });
+
+    await expect(stuckProvider.stopOrphan(endpoint)).rejects.toMatchObject({
+      name: "ProviderError",
+      code: "UNKNOWN",
+    });
+  });
+
+  it("includes captured SSH stderr in TUNNEL_FAILED timeout errors", async () => {
+    if (process.platform === "win32") return;
+    const tmpDir = await makeTempDir();
+    const fakeSsh = path.join(tmpDir, "fake-ssh.sh");
+    await writeFile(
+      fakeSsh,
+      "#!/bin/sh\necho 'ssh: connect to host colab: HTTP 429 proxy busy' >&2\nexec sleep 10\n",
+      "utf8",
+    );
+    await chmod(fakeSsh, 0o755);
+
+    const provider = new ColabCliProvider({
+      configDir: tmpDir,
+      sshBin: fakeSsh,
+      enableCaffeinate: false,
+      tunnelReadyTimeoutMs: 2_500,
+      execFn: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    });
+    provider.adoptSession("cf-tunnel-test", "L4");
+
+    await expect(provider.openTunnel("cf-tunnel-test", 8095)).rejects.toThrow(
+      /Timed out waiting for SSH tunnel.*HTTP 429 proxy busy/i,
+    );
+    await provider.dispose();
+  }, 10_000);
+
+  it("openTunnel avoids -N with ControlMaster, uses -T with foreground keepalive, and runs -O cancel -L on close", async () => {
+    if (process.platform === "win32") return;
+    const tmpDir = await makeTempDir();
+    const argsFile = path.join(tmpDir, "ssh-args.json");
+    const fakeSsh = path.join(tmpDir, "fake-tunnel-ssh.mjs");
+    await writeFile(
+      fakeSsh,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        'import net from "node:net";',
+        "const args = process.argv.slice(2);",
+        `fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(args), "utf8");`,
+        'const lIdx = args.indexOf("-L");',
+        'const spec = lIdx >= 0 ? args[lIdx + 1] : "";',
+        'const localPort = Number.parseInt(spec.split(":")[1] || "0", 10);',
+        "const server = net.createServer((sock) => sock.end());",
+        'server.listen(localPort, "127.0.0.1");',
+        'process.on("SIGTERM", () => server.close(() => process.exit(0)));',
+      ].join("\n"),
+      "utf8",
+    );
+    await chmod(fakeSsh, 0o755);
+
+    const execCalls: Array<{ command: string; args: string[] }> = [];
+    const provider = new ColabCliProvider({
+      configDir: tmpDir,
+      sshBin: fakeSsh,
+      enableCaffeinate: false,
+      tunnelReadyTimeoutMs: 5_000,
+      execFn: async (command, args) => {
+        execCalls.push({ command, args });
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    provider.adoptSession("cf-mux-keepalive", "T4");
+
+    const tunnel = await provider.openTunnel("cf-mux-keepalive", 8090);
+    try {
+      const capturedArgs = JSON.parse(await readFile(argsFile, "utf8")) as string[];
+      expect(capturedArgs).not.toContain("-N");
+      expect(capturedArgs).toContain("-T");
+      expect(capturedArgs).toContain("ControlMaster=auto");
+      expect(capturedArgs).toContain("ControlPersist=120s");
+      expect(capturedArgs).toContain(`127.0.0.1:${tunnel.localPort}:127.0.0.1:8090`);
+      expect(capturedArgs.some((a) => a.includes("while sleep 3600"))).toBe(true);
+    } finally {
+      await tunnel.close();
+      await provider.dispose();
+    }
+
+    const cancelCall = execCalls.find(
+      (c) =>
+        c.args.includes("-O") &&
+        c.args.includes("cancel") &&
+        c.args.includes("-L") &&
+        c.args.includes(`127.0.0.1:${tunnel.localPort}:127.0.0.1:8090`) &&
+        c.args.includes("-S"),
+    );
+    expect(cancelCall).toBeDefined();
+
+    const exitCall = execCalls.find((c) => c.args.includes("-O") && c.args.includes("exit"));
+    expect(exitCall).toBeDefined();
+  }, 10_000);
 });

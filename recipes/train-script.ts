@@ -15,7 +15,8 @@ import {
 } from "../src/core/recipe-api.js";
 import { buildColabPreamble, shellQuote } from "./shared/remote-watchdog.js";
 
-export const SAFE_PEP508_PACKAGE_RE = /^[A-Za-z0-9][A-Za-z0-9._\-[\],=<>!~+@/:]*$/;
+export const SAFE_PEP508_PACKAGE_RE =
+  /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[[A-Za-z0-9._,-]+\])?(?:(?:===|==|!=|<=|>=|~=|<|>)[A-Za-z0-9._*+-]+(?:,(?:===|==|!=|<=|>=|~=|<|>)[A-Za-z0-9._*+-]+)*)?$/;
 const VALID_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export const RESERVED_TRAIN_ENV_KEYS = new Set([
@@ -26,9 +27,23 @@ export const RESERVED_TRAIN_ENV_KEYS = new Set([
   "PYTHONPATH",
   "PYTHONHOME",
   "PYTHONSTARTUP",
+  "PYTHONUSERBASE",
   "BASH_ENV",
   "ENV",
   "IFS",
+  "HF_ENDPOINT",
+  "HTTPS_PROXY",
+  "HTTP_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "WANDB_BASE_URL",
+  "UV_INDEX_URL",
+  "UV_DEFAULT_INDEX",
+  "PIP_INDEX_URL",
+  "PIP_EXTRA_INDEX_URL",
+  "SSL_CERT_FILE",
+  "REQUESTS_CA_BUNDLE",
+  "CURL_CA_BUNDLE",
   "COLAB_FORGE_OUTPUT_DIR",
   "COLAB_FORGE_DATA_DIR",
 ]);
@@ -43,9 +58,9 @@ export function assertSafeEnvVars(env?: Record<string, string>): void {
         `Invalid environment variable name "${key}". Keys must match /^[A-Za-z_][A-Za-z0-9_]*$/.`,
       );
     }
-    if (RESERVED_TRAIN_ENV_KEYS.has(key)) {
+    if (RESERVED_TRAIN_ENV_KEYS.has(key) || RESERVED_TRAIN_ENV_KEYS.has(key.toUpperCase())) {
       throw new PreflightValidationError(
-        `Reserved environment variable "${key}" cannot be overridden in train-script params.env.`,
+        `Reserved environment variable "${key}" cannot be overridden in params.env.`,
       );
     }
     if (typeof value !== "string" || value.includes("\0")) {
@@ -59,6 +74,9 @@ export function isSafePep508Package(pkg: string): boolean {
     typeof pkg === "string" &&
     pkg.length > 0 &&
     !pkg.startsWith("-") &&
+    !pkg.includes("@") &&
+    !pkg.includes(":") &&
+    !pkg.includes("/") &&
     SAFE_PEP508_PACKAGE_RE.test(pkg)
   );
 }
@@ -252,6 +270,15 @@ export function parseScriptProgressLine(
   return result;
 }
 
+interface ResolvedTrainScriptPaths {
+  projectDir?: string;
+  entrypoint?: string;
+  dataDir?: string;
+  requirementsFile?: string;
+}
+
+const resolvedTrainScriptPaths = new WeakMap<object, ResolvedTrainScriptPaths>();
+
 export const trainScriptRecipe = defineRecipe({
   spec: {
     id: "train-script",
@@ -272,6 +299,8 @@ export const trainScriptRecipe = defineRecipe({
   async preflight(params): Promise<void> {
     assertSafePackages(params.packages);
     assertSafeEnvVars(params.env);
+
+    const resolved: ResolvedTrainScriptPaths = {};
 
     const projectDir = params.projectDir !== undefined ? params.projectDir.trim() : undefined;
     if (params.projectDir !== undefined && !projectDir) {
@@ -294,12 +323,15 @@ export const trainScriptRecipe = defineRecipe({
           `Entrypoint script "${params.entrypoint}" resolves outside project directory "${params.projectDir}".`,
         );
       }
+      resolved.projectDir = safeProject.realPath;
+      resolved.entrypoint = safeEntry.realPath;
     } else {
       resolveEntrypointRelativePath(params);
-      await assertSafeLocalPath(expandHomePath(params.entrypoint), {
+      const safeEntry = await assertSafeLocalPath(expandHomePath(params.entrypoint), {
         kind: "file",
         label: "Entrypoint script",
       });
+      resolved.entrypoint = safeEntry.realPath;
     }
 
     if (params.dataDir !== undefined) {
@@ -307,10 +339,11 @@ export const trainScriptRecipe = defineRecipe({
       if (!trimmedData) {
         throw new PreflightValidationError("Data directory path must not be blank.");
       }
-      await assertSafeLocalPath(expandHomePath(trimmedData), {
+      const safeData = await assertSafeLocalPath(expandHomePath(trimmedData), {
         kind: "dir",
         label: "Data directory",
       });
+      resolved.dataDir = safeData.realPath;
     }
 
     if (params.requirementsFile !== undefined) {
@@ -318,24 +351,31 @@ export const trainScriptRecipe = defineRecipe({
       if (!trimmedReq) {
         throw new PreflightValidationError("Requirements file path must not be blank.");
       }
-      await assertSafeLocalPath(expandHomePath(trimmedReq), {
+      const safeReq = await assertSafeLocalPath(expandHomePath(trimmedReq), {
         kind: "file",
         maxBytes: 10 * 1024 * 1024,
         label: "Requirements file",
       });
+      resolved.requirementsFile = safeReq.realPath;
     }
+
+    resolvedTrainScriptPaths.set(params, resolved);
   },
 
   getUploadSpecs(params, ctx): RecipeUploadSpec[] {
     const workDir = ctx.remoteWorkDir.replace(/\/+$/, "");
     const specs: RecipeUploadSpec[] = [];
+    const preflighted = resolvedTrainScriptPaths.get(params);
 
-    const projectDir = params.projectDir?.trim() ? expandHomePath(params.projectDir) : undefined;
-    const entrypoint = expandHomePath(params.entrypoint);
-    const dataDir = params.dataDir?.trim() ? expandHomePath(params.dataDir) : undefined;
-    const requirementsFile = params.requirementsFile?.trim()
-      ? expandHomePath(params.requirementsFile)
-      : undefined;
+    const projectDir =
+      preflighted?.projectDir ??
+      (params.projectDir?.trim() ? expandHomePath(params.projectDir) : undefined);
+    const entrypoint = preflighted?.entrypoint ?? expandHomePath(params.entrypoint);
+    const dataDir =
+      preflighted?.dataDir ?? (params.dataDir?.trim() ? expandHomePath(params.dataDir) : undefined);
+    const requirementsFile =
+      preflighted?.requirementsFile ??
+      (params.requirementsFile?.trim() ? expandHomePath(params.requirementsFile) : undefined);
 
     if (projectDir) {
       specs.push({

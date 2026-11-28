@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type ClientStatusItem,
   type DoctorResponse,
@@ -12,6 +12,7 @@ import {
   saveSecret,
 } from "../api";
 import { CheckIcon, CopyIcon, KeyIcon, PlugIcon, RefreshIcon, ShieldIcon } from "./Icons";
+import { useToast } from "./Toast";
 
 type SnippetClient = "claude-code" | "cursor" | "codex" | "antigravity";
 
@@ -49,6 +50,7 @@ function mergeSecrets(remote: SecretMetadata[]): SecretMetadata[] {
 }
 
 export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
+  const { pushToast } = useToast();
   const [canonicalMcpUrl, setCanonicalMcpUrl] = useState<string | null>(null);
   const fallbackOrigin =
     typeof window !== "undefined" && window.location.origin.startsWith("http")
@@ -80,6 +82,14 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
   const [addingCustom, setAddingCustom] = useState(false);
   const [customKeyName, setCustomKeyName] = useState("");
   const [customKeyValue, setCustomKeyValue] = useState("");
+
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const loadDoctor = useCallback(async () => {
     setLoadingDoctor(true);
@@ -126,7 +136,9 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey(null), 1600);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1600);
+      pushToast("Copied to clipboard", "ok", 2200);
     } catch {
       // Clipboard API unavailable
     }
@@ -140,13 +152,15 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
         ? await disconnectClientApi(item.id)
         : await connectClientApi(item.id);
       setClients(res.clients);
-      setClientNotice(
-        item.connected
-          ? `Removed colab-forge from ${item.label} (${res.path}).`
-          : `Connected ${item.label} in ${res.path}${res.backupPath ? " (backup saved)" : ""}. Restart client to load tools.`,
-      );
+      const notice = item.connected
+        ? `Removed colab-forge from ${item.label} (${res.path}).`
+        : `Connected ${item.label} in ${res.path}${res.backupPath ? " (backup saved)" : ""}. Restart client to load tools.`;
+      setClientNotice(notice);
+      pushToast(item.connected ? `Disconnected ${item.label}` : `Connected ${item.label}`, "ok");
     } catch (err: unknown) {
-      setClientNotice(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setClientNotice(msg);
+      pushToast(msg, "error");
     } finally {
       setBusyClient(null);
     }
@@ -171,11 +185,11 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
         tone: "info",
         text: `Saved ${saved.name} locally${saved.preview ? ` (${saved.preview})` : ""}.`,
       });
+      pushToast(`Saved secret ${saved.name}`, "ok");
     } catch (err: unknown) {
-      setSecretNotice({
-        tone: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      const msg = err instanceof Error ? err.message : String(err);
+      setSecretNotice({ tone: "error", text: msg });
+      pushToast(msg, "error");
     } finally {
       setBusySecret(null);
     }
@@ -198,11 +212,11 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
       );
       setSecretDrafts((prev) => ({ ...prev, [name]: "" }));
       setSecretNotice({ tone: "info", text: `Cleared ${name} from local secrets vault.` });
+      pushToast(`Cleared secret ${name}`, "info");
     } catch (err: unknown) {
-      setSecretNotice({
-        tone: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      const msg = err instanceof Error ? err.message : String(err);
+      setSecretNotice({ tone: "error", text: msg });
+      pushToast(msg, "error");
     } finally {
       setBusySecret(null);
     }
@@ -281,7 +295,7 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
       {clients.length > 0 && (
         <section className="card">
           <div className="card-header">
-            <div>
+            <div className="card-header-text">
               <h2 className="card-title">One-Click MCP Client Connect</h2>
               <p className="card-sub">
                 Writes only the <code>colab-forge</code> entry and automatically backs up your
@@ -335,7 +349,7 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
       {/* Local Secrets Vault */}
       <section className="card">
         <div className="card-header">
-          <div>
+          <div className="card-header-text">
             <h2 className="card-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <KeyIcon size={15} />
               <span>Local Secrets Vault</span>
@@ -344,7 +358,7 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
               Manage API tokens injected automatically into remote Colab GPU recipes.
             </p>
           </div>
-          <div style={{ display: "flex", gap: 6 }}>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
             <button
               type="button"
               className="btn btn-xs"
@@ -374,7 +388,7 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
             <input
               type="text"
               className="input input-compact"
-              placeholder="ENV_VAR_NAME (e.g. OPENAI_API_KEY)"
+              placeholder="e.g. OPENAI_API_KEY"
               value={customKeyName}
               onChange={(e) => setCustomKeyName(e.target.value)}
               aria-label="Custom secret name"
@@ -469,14 +483,14 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
         {/* Endpoints & Manual Snippets */}
         <section className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div className="card-header" style={{ marginBottom: 0 }}>
-            <div>
+            <div className="card-header-text">
               <h2 className="card-title">Local Endpoints &amp; Snippets</h2>
               <p className="card-sub">Loopback-only endpoints served from this machine.</p>
             </div>
           </div>
 
           <div className="field">
-            <label htmlFor="mcp-url-box">MCP Streamable HTTP Endpoint</label>
+            <span className="field-caption">MCP Streamable HTTP Endpoint</span>
             <div className="copy-row" id="mcp-url-box">
               <code>{mcpUrl}</code>
               <button
@@ -500,7 +514,7 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
           </div>
 
           <div className="field">
-            <label htmlFor="openai-url-box">OpenAI-Compatible Base URL</label>
+            <span className="field-caption">OpenAI-Compatible Base URL</span>
             <div className="copy-row" id="openai-url-box">
               <code>{openaiBaseUrl}</code>
               <button
@@ -528,6 +542,8 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
               <button
                 key={id}
                 type="button"
+                role="tab"
+                aria-selected={clientTab === id}
                 className={clientTab === id ? "active" : ""}
                 onClick={() => setClientTab(id)}
               >
@@ -554,7 +570,7 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
 
           {activeSnippet.cli && (
             <div className="field">
-              <label htmlFor="cli-cmd">Or auto-configure from your terminal</label>
+              <span className="field-caption">Or auto-configure from your terminal</span>
               <div className="copy-row" id="cli-cmd">
                 <code className="nowrap-scroll">{activeSnippet.cli}</code>
                 <button
@@ -572,7 +588,7 @@ export function ConnectSetup({ refreshTrigger = 0 }: ConnectSetupProps) {
         {/* Doctor Onboarding Checklist */}
         <section className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div className="card-header" style={{ marginBottom: 0 }}>
-            <div>
+            <div className="card-header-text">
               <h2 className="card-title">Environment &amp; Doctor Checklist</h2>
               <p className="card-sub">Live diagnostic check against your local Colab setup.</p>
             </div>

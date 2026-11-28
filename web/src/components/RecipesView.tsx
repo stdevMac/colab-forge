@@ -7,9 +7,11 @@ import {
   stopSession,
 } from "../api";
 import { ColdStartProgress, isSessionWaking } from "./ColdStartProgress";
+import { CustomRecipeDrawer } from "./CustomRecipeDrawer";
 import type { GenAiSubTab } from "./GenAiStudio";
 import {
   AudioWaveIcon,
+  EmbedIcon,
   EyeIcon,
   FlameIcon,
   ImageIcon,
@@ -19,15 +21,34 @@ import {
   MusicIcon,
   PlayIcon,
   RefreshIcon,
+  SlidersIcon,
   StopIcon,
   VideoIcon,
 } from "./Icons";
+import { useToast } from "./Toast";
 import type { StudioTab } from "./TopBar";
 
 interface RecipesViewProps {
   sessions: SessionRecord[];
   onRefresh: () => Promise<void>;
-  onNavigate: (tab: StudioTab, opts?: { genAiTab?: GenAiSubTab }) => void;
+  onNavigate: (tab: StudioTab, opts?: { genAiTab?: GenAiSubTab; jobId?: string }) => void;
+}
+
+const BUILTIN_RECIPE_IDS = new Set([
+  "train-sft-lora",
+  "train-script",
+  "image-flux",
+  "voice-tts",
+  "whisper-stt",
+  "llm-serve",
+  "music-gen",
+  "video-gen",
+  "vision-vlm",
+  "embed-serve",
+]);
+
+function isCustomRecipe(recipe: SerializedRecipeSpec): boolean {
+  return recipe.source === "user-yaml" || !BUILTIN_RECIPE_IDS.has(recipe.id);
 }
 
 function recipeIcon(capability: string) {
@@ -46,6 +67,8 @@ function recipeIcon(capability: string) {
       return <AudioWaveIcon size={18} />;
     case "stt":
       return <MicIcon size={18} />;
+    case "embeddings":
+      return <EmbedIcon size={18} />;
     case "llm":
       return <MessageIcon size={18} />;
     default:
@@ -56,23 +79,25 @@ function recipeIcon(capability: string) {
 function recipeTone(capability: string): string {
   switch (capability) {
     case "training":
-      return "tone-indigo";
+      return "tone-ember";
     case "image":
-      return "tone-cyan";
+      return "tone-copper";
     case "music":
-      return "tone-violet";
+      return "tone-stone";
     case "video":
-      return "tone-amber";
+      return "tone-ember";
     case "vision":
-      return "tone-cyan";
+      return "tone-slate";
     case "tts":
-      return "tone-emerald";
+      return "tone-sage";
     case "stt":
-      return "tone-amber";
+      return "tone-stone";
+    case "embeddings":
+      return "tone-sage";
     case "llm":
-      return "tone-violet";
+      return "tone-slate";
     default:
-      return "tone-indigo";
+      return "tone-stone";
   }
 }
 
@@ -92,17 +117,21 @@ function recipeFormulaHint(capability: string): string | null {
       return "Kokoro-82M · Ungated · 24 kHz WAV";
     case "stt":
       return "Faster-Whisper · Ungated · Auto-lang";
+    case "embeddings":
+      return "BGE-Small · Qwen3-Embedding · BGE-M3";
     default:
       return null;
   }
 }
 
 export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProps) {
+  const { pushToast } = useToast();
   const [recipes, setRecipes] = useState<SerializedRecipeSpec[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<"all" | "job" | "service">("all");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [configuringRecipe, setConfiguringRecipe] = useState<SerializedRecipeSpec | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -127,10 +156,13 @@ export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProp
     setBusyId(recipeId);
     setError(null);
     try {
-      await startServiceSession(recipeId);
+      const session = await startServiceSession(recipeId);
+      pushToast(`Warmed ${recipeId} on ${session.gpu}`, "ok");
       await onRefresh();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      pushToast(msg, "error");
     } finally {
       setBusyId(null);
     }
@@ -141,9 +173,12 @@ export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProp
     setError(null);
     try {
       await stopSession(sessionName);
+      pushToast(`Stopped ${recipeId}`, "info");
       await onRefresh();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      pushToast(msg, "error");
     } finally {
       setBusyId(null);
     }
@@ -161,6 +196,7 @@ export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProp
       vision: "vision",
       tts: "tts",
       stt: "stt",
+      embeddings: "embeddings",
       llm: "chat",
     };
     onNavigate("genai", { genAiTab: map[recipe.capability] ?? "image" });
@@ -189,6 +225,8 @@ export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProp
               <button
                 key={val}
                 type="button"
+                role="tab"
+                aria-selected={filter === val}
                 className={filter === val ? "active" : ""}
                 onClick={() => setFilter(val)}
               >
@@ -227,6 +265,7 @@ export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProp
               (s) => s.recipeId === recipe.id && s.status !== "stopped" && s.status !== "error",
             );
             const busy = busyId === recipe.id;
+            const custom = isCustomRecipe(recipe);
 
             return (
               <article
@@ -240,13 +279,16 @@ export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProp
                   <div className="recipe-card-head">
                     <div className="recipe-card-name-row">
                       <h3 className="card-title">{recipe.name}</h3>
-                      <span className={`badge ${activeSession ? "ok" : ""}`}>
-                        {activeSession
-                          ? `Warm · ${activeSession.gpu}`
-                          : recipe.kind === "job"
-                            ? "Job"
-                            : "Cold"}
-                      </span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        {custom && <span className="badge accent">Custom YAML</span>}
+                        <span className={`badge ${activeSession ? "ok" : ""}`}>
+                          {activeSession
+                            ? `Warm · ${activeSession.gpu}`
+                            : recipe.kind === "job"
+                              ? "Job"
+                              : "Cold"}
+                        </span>
+                      </div>
                     </div>
                     <code className="recipe-id">{recipe.id}</code>
                   </div>
@@ -267,14 +309,14 @@ export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProp
                   </div>
                   <div className="spec-row">
                     <span className="spec-label">Est. Cost</span>
-                    <span className="mono-dim">
+                    <span className="spec-val mono-dim">
                       {recipe.estCuPerHrRange.min.toFixed(2)}–
                       {recipe.estCuPerHrRange.max.toFixed(2)} CU/hr · ≥{recipe.minVramGb} GB VRAM
                     </span>
                   </div>
                   <div className="spec-row">
                     <span className="spec-label">Auto-Stop</span>
-                    <span className="mono-dim">
+                    <span className="spec-val mono-dim">
                       {recipe.defaultIdleTimeoutSec <= 0
                         ? "Immediate on finish"
                         : `${Math.round(recipe.defaultIdleTimeoutSec / 60)}m idle`}
@@ -283,7 +325,9 @@ export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProp
                   {recipeFormulaHint(recipe.capability) && (
                     <div className="spec-row">
                       <span className="spec-label">Models</span>
-                      <span className="mono-dim">{recipeFormulaHint(recipe.capability)}</span>
+                      <span className="spec-val mono-dim">
+                        {recipeFormulaHint(recipe.capability)}
+                      </span>
                     </div>
                   )}
                 </div>
@@ -298,9 +342,24 @@ export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProp
                 )}
 
                 <div className="recipe-card-footer">
-                  <button type="button" className="btn btn-sm" onClick={() => openInStudio(recipe)}>
-                    Open in Studio
-                  </button>
+                  {custom ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => setConfiguringRecipe(recipe)}
+                    >
+                      <SlidersIcon size={13} />
+                      <span>Configure &amp; Run</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => openInStudio(recipe)}
+                    >
+                      Open in Studio
+                    </button>
+                  )}
 
                   {recipe.kind === "service" &&
                     (activeSession ? (
@@ -316,7 +375,7 @@ export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProp
                     ) : (
                       <button
                         type="button"
-                        className="btn btn-primary btn-sm"
+                        className={`btn ${custom ? "" : "btn-primary"} btn-sm`}
                         disabled={busy}
                         onClick={() => void handleWarm(recipe.id)}
                       >
@@ -330,6 +389,19 @@ export function RecipesView({ sessions, onRefresh, onNavigate }: RecipesViewProp
           })}
         </div>
       )}
+
+      <CustomRecipeDrawer
+        recipe={configuringRecipe}
+        onClose={() => setConfiguringRecipe(null)}
+        onLaunched={({ kind, jobId }) => {
+          void onRefresh();
+          if (kind === "job") {
+            onNavigate("training", { jobId });
+          } else {
+            onNavigate("overview");
+          }
+        }}
+      />
     </div>
   );
 }

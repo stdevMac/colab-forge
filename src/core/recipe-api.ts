@@ -63,6 +63,8 @@ export interface RecipeSpec<TParams extends z.ZodTypeAny = z.ZodTypeAny> {
   paramsSchema: TParams;
   estColdStartSec?: number;
   endpoints?: string[];
+  allowedSecrets?: string[];
+  source?: "builtin" | "user-yaml";
 }
 
 export interface RecipeUploadSpec {
@@ -104,6 +106,7 @@ export interface SerializedRecipeSpec {
   defaultIdleTimeoutSec: number;
   estColdStartSec?: number;
   endpoints?: string[];
+  source?: "builtin" | "user-yaml";
   estCuPerHrRange: { min: number; max: number };
   paramsJsonSchema: Record<string, unknown>;
 }
@@ -164,6 +167,9 @@ export function serializeRecipeSpec(spec: RecipeSpec): SerializedRecipeSpec {
   }
   if (spec.endpoints !== undefined) {
     serialized.endpoints = [...spec.endpoints];
+  }
+  if (spec.source !== undefined) {
+    serialized.source = spec.source;
   }
 
   return serialized;

@@ -10,12 +10,13 @@
 //! configs underneath `<abs-dir>` so automated or manual tests never touch real user files.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PORT: u16 = 7860;
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppPaths {
@@ -99,10 +100,81 @@ impl Default for AppConfig {
     }
 }
 
+fn refuse_symlink_file(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing symlink config file: {}", path.display()),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("expected regular config file: {}", path.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn refuse_symlink_dir(dir: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing symlink config directory: {}", dir.display()),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("expected config directory: {}", dir.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    if let Some(dir) = path.parent() {
+        refuse_symlink_dir(dir).ok()?;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.is_file() || opened_meta.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((opened_meta.len() as usize).min(64 * 1024));
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
 impl AppConfig {
     pub fn load(path: &Path) -> Self {
-        let mut cfg: Self = fs::read(path)
-            .ok()
+        let mut cfg: Self = read_regular_file_capped(path, MAX_CONFIG_BYTES)
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         if cfg.port == 0 {
@@ -112,11 +184,16 @@ impl AppConfig {
     }
 
     /// Atomic write (random owner-only temp file + rename), mode `0600` on Unix.
+    /// Refuses symlinked config files or parent directories.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let dir = path
             .parent()
             .ok_or_else(|| std::io::Error::other("config path has no parent directory"))?;
+        refuse_symlink_dir(dir)?;
         fs::create_dir_all(dir)?;
+        refuse_symlink_dir(dir)?;
+        refuse_symlink_file(path)?;
+
         let body = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         let (tmp, mut file) = create_temp(dir)?;
         let write_res = file
@@ -124,7 +201,10 @@ impl AppConfig {
             .and_then(|()| file.write_all(b"\n"))
             .and_then(|()| file.sync_all());
         drop(file);
-        if let Err(err) = write_res.and_then(|()| fs::rename(&tmp, path)) {
+        let commit_res = write_res
+            .and_then(|()| refuse_symlink_file(path))
+            .and_then(|()| fs::rename(&tmp, path));
+        if let Err(err) = commit_res {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
@@ -152,7 +232,7 @@ fn create_temp(dir: &Path) -> std::io::Result<(PathBuf, fs::File)> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         match opts.open(&tmp) {
             Ok(file) => return Ok((tmp, file)),
@@ -256,5 +336,45 @@ mod tests {
         assert_eq!(isolated.log_dir, PathBuf::from("/tmp/cf-sandbox/logs"));
         assert_eq!(isolated.clients_home, PathBuf::from("/tmp/cf-sandbox/home"));
         assert_eq!(isolated.test_home, Some(PathBuf::from("/tmp/cf-sandbox")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_and_save_refuse_symlink_config_and_parent() {
+        let dir = temp_dir("symlink");
+        let target = dir.join("real.json");
+        fs::write(&target, r#"{"port":9999,"autostart":true}"#).unwrap();
+
+        let link = dir.join("desktop.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // load() refuses symlink and returns defaults
+        assert_eq!(AppConfig::load(&link), AppConfig::default());
+
+        // save() refuses symlink and leaves target untouched
+        let err = AppConfig {
+            port: 8888,
+            ..AppConfig::default()
+        }
+        .save(&link)
+        .expect_err("saving to symlink must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            r#"{"port":9999,"autostart":true}"#
+        );
+
+        // save() refuses symlinked parent directory
+        let real_dir = dir.join("real-dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = dir.join("link-dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let err = AppConfig::default()
+            .save(&link_dir.join("desktop.json"))
+            .expect_err("saving into symlink dir must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!real_dir.join("desktop.json").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

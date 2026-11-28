@@ -1,6 +1,7 @@
 import { parseArgs } from "node:util";
 import { StateStore } from "../core/state-store.js";
 import { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, type JobRecord } from "../core/types.js";
+import { getDaemonAuthHeaders } from "./auth.js";
 
 const JOBS_HELP = `Usage:
   colab-forge jobs list [--limit N] [--port ${DEFAULT_DAEMON_PORT}] [--base-url URL] [--json]
@@ -44,8 +45,13 @@ async function fetchDaemonJson<T>(
   | { reachable: false }
 > {
   try {
+    const headers = {
+      ...getDaemonAuthHeaders(url),
+      ...(init?.headers as Record<string, string> | undefined),
+    };
     const res = await fetch(url, {
       ...init,
+      headers,
       signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) {

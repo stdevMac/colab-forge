@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +9,9 @@ import {
 } from "../recipes/embed-serve.js";
 import {
   CURATED_IMAGE_MODELS,
+  DEFAULT_FLUX_KLEIN_MODEL,
   DEFAULT_FLUX_MODEL,
+  DEFAULT_SANA_SPRINT_MODEL,
   DEFAULT_SDXL_TURBO_MODEL,
   DEFAULT_Z_IMAGE_MODEL,
   ImageFluxParamsSchema,
@@ -30,7 +32,9 @@ import {
 } from "../recipes/shared/remote-watchdog.js";
 import { TrainScriptParamsSchema, trainScriptRecipe } from "../recipes/train-script.js";
 import {
+  CURATED_SFT_MODELS,
   TrainSftLoraParamsSchema,
+  parseSftLoraProgressLine,
   trainSftLoraRecipe,
   validateJsonlDataset,
 } from "../recipes/train-sft-lora.js";
@@ -44,8 +48,17 @@ import {
   VisionVlmParamsSchema,
   visionVlmRecipe,
 } from "../recipes/vision-vlm.js";
-import { VoiceTtsParamsSchema, voiceTtsRecipe } from "../recipes/voice-tts.js";
-import { WhisperSttParamsSchema, whisperSttRecipe } from "../recipes/whisper-stt.js";
+import {
+  CURATED_KOKORO_VOICES,
+  CURATED_TTS_MODELS,
+  VoiceTtsParamsSchema,
+  voiceTtsRecipe,
+} from "../recipes/voice-tts.js";
+import {
+  CURATED_STT_MODELS,
+  WhisperSttParamsSchema,
+  whisperSttRecipe,
+} from "../recipes/whisper-stt.js";
 import { CostGuard } from "../src/core/cost-guard.js";
 import { Orchestrator } from "../src/core/orchestrator.js";
 import { PreflightValidationError, type RecipeBuildContext } from "../src/core/recipe-api.js";
@@ -100,9 +113,13 @@ describe("remote-watchdog", () => {
     expect(py).toContain("_wd_os._exit(0)");
   });
 
-  it("supports custom grace seconds", () => {
+  it("supports custom grace seconds and deadline extension via /tmp/colab_forge_watchdog_deadline", () => {
     const py = buildRemoteWatchdogPython(120, 60);
     expect(py).toContain("WATCHDOG_MAX_IDLE_SEC = 180");
+    expect(py).toContain("/tmp/colab_forge_watchdog_deadline");
+    expect(py).toContain("def extend_watchdog(");
+    expect(py).toContain("extraSeconds");
+    expect(py).toContain("extendUntilEpochSec");
   });
 });
 
@@ -288,11 +305,11 @@ describe("built-in recipes", () => {
     expect(run).toContain('host="127.0.0.1"');
   });
 
-  it("image-flux selects FLUX.1-schnell when vramGb >= 20 and falls back cleanly to sdxl-turbo", () => {
+  it("image-flux selects ungated Z-Image-Turbo on >=20GB and SDXL-Turbo on T4, and uses float32 for Sana Sprint on non-bf16 GPUs", () => {
     const defaults = ImageFluxParamsSchema.parse({});
 
-    expect(resolveImageModel(defaults, { vramGb: 23 })).toBe(DEFAULT_FLUX_MODEL);
-    expect(resolveImageModel(defaults, { vramGb: 20 })).toBe(DEFAULT_FLUX_MODEL);
+    expect(resolveImageModel(defaults, { vramGb: 23 })).toBe(DEFAULT_Z_IMAGE_MODEL);
+    expect(resolveImageModel(defaults, { vramGb: 20 })).toBe(DEFAULT_Z_IMAGE_MODEL);
     expect(resolveImageModel(defaults, { vramGb: 15.4 })).toBe(DEFAULT_SDXL_TURBO_MODEL);
     expect(resolveImageModel(defaults, { vramGb: 15 })).toBe(DEFAULT_SDXL_TURBO_MODEL);
 
@@ -300,7 +317,8 @@ describe("built-in recipes", () => {
       defaults,
       makeContext({ gpu: "L4", vramGb: 23 }),
     );
-    expect(l4Script).toContain("black-forest-labs/FLUX.1-schnell");
+    expect(l4Script).toContain("Tongyi-MAI/Z-Image-Turbo");
+    expect(l4Script).toContain("Efficient-Large-Model/Sana_Sprint_1.6B_1024px_diffusers");
     expect(l4Script).toContain("stabilityai/sdxl-turbo");
     expect(l4Script).toContain("torch.cuda.get_device_properties(0)");
     expect(l4Script).toContain("total_memory");
@@ -316,6 +334,9 @@ describe("built-in recipes", () => {
       makeContext({ gpu: "T4", vramGb: 15.4 }),
     );
     expect(t4Script).toContain("stabilityai/sdxl-turbo");
+    expect(t4Script).toContain("vae.to(dtype=torch.float32)");
+    expect(t4Script).toContain("_detect_system_ram_gb");
+    expect(t4Script).toContain("requires >=20 GB RAM");
 
     const custom = ImageFluxParamsSchema.parse({ model: "custom/diffusion-model" });
     expect(resolveImageModel(custom, { vramGb: 15 })).toBe("custom/diffusion-model");
@@ -374,8 +395,10 @@ describe("built-in recipes", () => {
 
     const absCsv = TrainSftLoraParamsSchema.parse({ dataset: "/tmp/my_data.csv" });
     expect(trainSftLoraRecipe.getUploadSpecs?.(absCsv, ctx)).toEqual([
-      { localPath: "/tmp/my_data.csv", remotePath: "/content/work/dataset.jsonl" },
+      { localPath: "/tmp/my_data.csv", remotePath: "/content/work/dataset.csv" },
     ]);
+    const csvRun = trainSftLoraRecipe.buildRunScript(absCsv, ctx);
+    expect(csvRun).toContain("/content/work/dataset.csv");
 
     const bootstrap = trainSftLoraRecipe.buildBootstrapScript(localJsonl, ctx);
     expect(bootstrap).toContain("uv pip install --system");
@@ -765,29 +788,35 @@ describe("custom user YAML recipes", () => {
 });
 
 describe("2026 curated model catalogs and multi-architecture loaders", () => {
-  it("exposes curated regular & abliterated models across LLM, Image, Video, Vision, Music, and Embeddings", () => {
-    const llmIds = CURATED_LLM_MODELS.map((m) => m.id);
-    expect(llmIds).toEqual(
-      expect.arrayContaining([
-        "LiquidAI/LFM2.5-1.2B-Instruct",
-        "thinkingmachines/Inkling-2-Mini",
-        "huihui-ai/Huihui-Qwen3-8B-abliterated-v2",
-        "PhillyLabs/LFM2.5-2.6B-UNCENSORED-ABLITERATED-PHILADELPHIA-CLASS",
-      ]),
-    );
-    expect(CURATED_IMAGE_MODELS.map((m) => m.id)).toContain(DEFAULT_Z_IMAGE_MODEL);
-    expect(CURATED_VIDEO_MODELS.map((m) => m.id)).toEqual(
-      expect.arrayContaining(["Lightricks/LTX-Video", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"]),
-    );
-    expect(CURATED_VISION_MODELS.map((m) => m.id)).toEqual(
-      expect.arrayContaining([
-        "Qwen/Qwen2.5-VL-3B-Instruct",
-        "LiquidAI/LFM2-VL-1.6B",
-        "huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated",
-      ]),
-    );
-    expect(CURATED_MUSIC_MODELS.map((m) => m.id)).toContain("facebook/musicgen-melody");
-    expect(CURATED_EMBED_MODELS.map((m) => m.id)).toContain("Qwen/Qwen3-Embedding-0.6B");
+  it("exposes live-Colab-verified curated models across all 9 modalities while preserving multi-architecture loaders", () => {
+    expect(CURATED_LLM_MODELS.map((m) => m.id)).toEqual([
+      "Qwen/Qwen2.5-7B-Instruct",
+      "Qwen/Qwen3-4B",
+      "Qwen/Qwen3-8B",
+    ]);
+    expect(CURATED_IMAGE_MODELS.map((m) => m.id)).toEqual([
+      DEFAULT_Z_IMAGE_MODEL,
+      DEFAULT_SANA_SPRINT_MODEL,
+      DEFAULT_SDXL_TURBO_MODEL,
+    ]);
+    expect(CURATED_VIDEO_MODELS.map((m) => m.id)).toEqual([
+      "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+      "Lightricks/LTX-Video-0.9.5",
+    ]);
+    expect(CURATED_VISION_MODELS.map((m) => m.id)).toEqual([
+      "Qwen/Qwen2.5-VL-3B-Instruct",
+      "Qwen/Qwen3-VL-4B-Instruct",
+    ]);
+    expect(CURATED_MUSIC_MODELS.map((m) => m.id)).toEqual([
+      "facebook/musicgen-stereo-small",
+      "facebook/musicgen-small",
+      "cvssp/audioldm2-music",
+    ]);
+    expect(CURATED_EMBED_MODELS.map((m) => m.id)).toEqual([
+      "BAAI/bge-small-en-v1.5",
+      "Qwen/Qwen3-Embedding-0.6B",
+      "Snowflake/snowflake-arctic-embed-l-v2.0",
+    ]);
 
     const ctx = makeContext({ gpu: "L4", vramGb: 23 });
     const llmRun = llmServeRecipe.buildRunScript(
@@ -820,6 +849,395 @@ describe("2026 curated model catalogs and multi-architecture loaders", () => {
       { ...ctx, remotePort: 8097 },
     );
     expect(embedRun).toContain("_last_token_pool");
+
+    // Metadata consistency checks (#7 P2-28)
+    expect(videoGenRecipe.spec.description).not.toContain("T4");
+    expect(videoGenRecipe.spec.endpoints).toEqual(["/api/generate/video"]);
+    expect(musicGenRecipe.spec.endpoints).toEqual(["/api/generate/music"]);
+    expect(visionVlmRecipe.spec.endpoints).toEqual(["/api/generate/vision"]);
+  });
+
+  it("streams CSV preflight validation and checks textField header cleanly", async () => {
+    const dir = await createTempDir();
+    const csvPath = path.join(dir, "train.csv");
+    await writeFile(csvPath, "prompt,body\nhello,world\n", "utf8");
+
+    const okParams = TrainSftLoraParamsSchema.parse({ dataset: csvPath, textField: "body" });
+    await expect(trainSftLoraRecipe.preflight?.(okParams)).resolves.toBeUndefined();
+
+    const badFieldParams = TrainSftLoraParamsSchema.parse({
+      dataset: csvPath,
+      textField: "missing_col",
+    });
+    await expect(trainSftLoraRecipe.preflight?.(badFieldParams)).rejects.toThrow(/missing_col/);
+  });
+
+  it("validates llm-serve LoRA adapters, propagates realPath, emits vLLM/PEFT args, and honors companion watchdog deadline", async () => {
+    const dir = await createTempDir();
+
+    // Missing adapter_config.json fails preflight
+    const emptyDir = path.join(dir, "empty-lora");
+    await mkdir(emptyDir, { recursive: true });
+    await expect(
+      llmServeRecipe.preflight?.(LlmServeParamsSchema.parse({ loraPath: emptyDir })),
+    ).rejects.toThrow(/adapter_config\.json/i);
+
+    // Invalid loraName rejected by schema (traversal, .., leading dash flag injection)
+    expect(LlmServeParamsSchema.safeParse({ loraName: "../evil" }).success).toBe(false);
+    expect(LlmServeParamsSchema.safeParse({ loraName: "-flag-inject" }).success).toBe(false);
+    expect(LlmServeParamsSchema.safeParse({ loraName: "--enable-lora" }).success).toBe(false);
+    expect(LlmServeParamsSchema.safeParse({ loraName: "foo..bar" }).success).toBe(false);
+    expect(LlmServeParamsSchema.safeParse({ loraName: "lora-v1.0_test" }).success).toBe(true);
+
+    // Supports both direct adapter dir and job artifactsDir/output/adapter layout
+    const artifactsDir = path.join(dir, "job-run");
+    const adapterDir = path.join(artifactsDir, "output", "adapter");
+    await mkdir(adapterDir, { recursive: true });
+    await writeFile(path.join(adapterDir, "adapter_config.json"), '{"peft_type":"LORA"}\n', "utf8");
+
+    const params = LlmServeParamsSchema.parse({
+      loraPath: artifactsDir,
+      loraName: "my-lora-v1",
+    });
+    await llmServeRecipe.preflight?.(params);
+
+    const ctx = makeContext({ gpu: "L4", vramGb: 23 });
+    const uploads = llmServeRecipe.getUploadSpecs?.(params, ctx);
+    expect(uploads).toEqual([
+      {
+        localPath: await realpath(adapterDir),
+        remotePath: "/content/colab-forge/lora/my-lora-v1",
+      },
+    ]);
+
+    const run = llmServeRecipe.buildRunScript(params, ctx);
+    expect(run).toContain("--enable-lora");
+    expect(run).toContain("--lora-modules 'my-lora-v1=/content/colab-forge/lora/my-lora-v1'");
+    expect(run).toContain("PeftModel.from_pretrained");
+    expect(run).toContain("/tmp/colab_forge_watchdog_deadline");
+  });
+
+  it("train-sft-lora guards against trailing summary metrics without loss and disables noisy tqdm bars", () => {
+    expect(
+      parseSftLoraProgressLine(
+        JSON.stringify({ event: "step", step: 5, max_steps: 5, epoch: 1.0, gpu_mem_gb: 2.6 }),
+      ),
+    ).toBeNull();
+    expect(
+      parseSftLoraProgressLine(
+        JSON.stringify({
+          event: "step",
+          step: 5,
+          max_steps: 5,
+          loss: 1.844,
+          lr: 0.0001,
+          gpu_mem_gb: 2.6,
+        }),
+      ),
+    ).toEqual({ step: 5, maxSteps: 5, loss: 1.844, lr: 0.0001, gpuMemGb: 2.6 });
+
+    const run = trainSftLoraRecipe.buildRunScript(
+      TrainSftLoraParamsSchema.parse({ dataset: "yahma/alpaca-cleaned" }),
+      makeContext({ idleTimeoutSec: 0 }),
+    );
+    expect(run).toContain('if not logs or "loss" not in logs:');
+    expect(run).toContain('"disable_tqdm"');
+  });
+
+  it("Wave 3 SOTA catalogs & MiaAI-Lab serving formulas across all 9 recipes", () => {
+    const ctxL4 = makeContext({ gpu: "L4", vramGb: 23 });
+    const ctxG4 = makeContext({ gpu: "G4", vramGb: 96 });
+    const ctxT4 = makeContext({ gpu: "T4", vramGb: 15.4 });
+
+    // 1. llm-serve: live-verified catalog, backend enum, TensorFold fast path, NF4, reasoning_effort, repetition watchdog, VRAM telemetry
+    const llmIds = CURATED_LLM_MODELS.map((m) => m.id);
+    expect(llmIds).toEqual(["Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen3-4B", "Qwen/Qwen3-8B"]);
+    expect(CURATED_LLM_MODELS.every((m) => m.gated === false)).toBe(true);
+    const llmInkling = llmServeRecipe.buildRunScript(
+      LlmServeParamsSchema.parse({ model: "thinkingmachines/Inkling-2-Mini", backend: "auto" }),
+      ctxG4,
+    );
+    expect(llmInkling).toContain("tensorfold-native");
+    expect(llmInkling).toContain("--kv-cache fp8");
+    expect(llmInkling).toContain("BitsAndBytesConfig");
+    expect(llmInkling).toContain('attn_implementation"] = "sdpa"');
+    expect(llmInkling).toContain("reasoning_effort");
+    expect(llmInkling).toContain("_detect_repetition_loop");
+    expect(llmInkling).toContain('"vram_used_gb"');
+    expect(llmInkling).toContain('"vram_total_gb"');
+
+    const llmTransformersOnly = llmServeRecipe.buildRunScript(
+      LlmServeParamsSchema.parse({ model: "Qwen/Qwen3-8B", backend: "transformers" }),
+      ctxL4,
+    );
+    expect(llmTransformersOnly).not.toContain(
+      "nohup python3 -m vllm.entrypoints.openai.api_server",
+    );
+
+    // 2. image-flux: live-verified catalog + _is_gated_model bug fix + FP8 casting + SOTA DiT pipelines for custom HF models
+    expect(CURATED_IMAGE_MODELS.map((m) => m.id)).toEqual([
+      "Tongyi-MAI/Z-Image-Turbo",
+      "Efficient-Large-Model/Sana_Sprint_1.6B_1024px_diffusers",
+      "stabilityai/sdxl-turbo",
+    ]);
+    const sanaMeta = CURATED_IMAGE_MODELS.find((m) => m.id === DEFAULT_SANA_SPRINT_MODEL);
+    expect(sanaMeta?.recommendedGpu).toBe("L4");
+    expect(sanaMeta?.minVramGb).toBe(16);
+    const imgRun = imageFluxRecipe.buildRunScript(
+      ImageFluxParamsSchema.parse({ model: DEFAULT_FLUX_KLEIN_MODEL }),
+      ctxL4,
+    );
+    const gatedBlockMatch = imgRun.match(/_GATED_IMAGE_MODELS = frozenset\(\{([\s\S]*?)\}\)/);
+    expect(gatedBlockMatch).toBeTruthy();
+    expect(gatedBlockMatch![1]).toContain('"black-forest-labs/flux.1-schnell"');
+    expect(gatedBlockMatch![1]).toContain('"black-forest-labs/flux.2-dev"');
+    expect(gatedBlockMatch![1]).not.toContain("flux.2-klein");
+    expect(imgRun).not.toContain('"black-forest-labs/" in lower');
+    expect(imgRun).toContain("Flux2KleinPipeline");
+    expect(imgRun).toContain("SanaSprintPipeline");
+    expect(imgRun).toContain("QwenImage21Pipeline");
+    expect(imgRun).toContain("HiDreamImagePipeline");
+    expect(imgRun).toContain("enable_layerwise_casting");
+    expect(imgRun).toContain("vae.enable_tiling()");
+
+    // 3. video-gen: live-verified catalog + expanded pipelines & FP8 layerwise casting for custom HF models
+    expect(CURATED_VIDEO_MODELS.map((m) => m.id)).toEqual([
+      "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+      "Lightricks/LTX-Video-0.9.5",
+    ]);
+    const cogRun = videoGenRecipe.buildRunScript(
+      VideoGenParamsSchema.parse({ model: "THUDM/CogVideoX-2b" }),
+      { ...ctxL4, remotePort: 8095 },
+    );
+    expect(cogRun).toContain("CogVideoXPipeline");
+    expect(cogRun).toContain("LTX2Pipeline");
+    expect(cogRun).toContain("HunyuanVideoPipeline");
+    expect(cogRun).toContain("enable_layerwise_casting");
+
+    // 4. music-gen: live-verified catalog + true stereo MusicGen + AudioLDM2 + Stable Audio Open
+    expect(CURATED_MUSIC_MODELS.map((m) => m.id)).toEqual([
+      "facebook/musicgen-stereo-small",
+      "facebook/musicgen-small",
+      "cvssp/audioldm2-music",
+    ]);
+    const stableAudioParams = MusicGenParamsSchema.parse({
+      model: "stabilityai/stable-audio-open-1.0",
+    });
+    const musicBoot = musicGenRecipe.buildBootstrapScript(stableAudioParams, {
+      ...ctxL4,
+      remotePort: 8094,
+    });
+    const musicRun = musicGenRecipe.buildRunScript(stableAudioParams, {
+      ...ctxL4,
+      remotePort: 8094,
+    });
+    expect(musicBoot).toContain("torchsde");
+    expect(musicRun).toContain("AudioLDM2Pipeline");
+    expect(musicRun).toContain("StableAudioPipeline");
+    expect(musicRun).toContain("_normalize_audio_layout");
+    expect(musicRun).toContain('"X-Channels"');
+
+    // 5. vision-vlm: live-verified catalog + auto 4-bit NF4 bitsandbytes fallback
+    expect(CURATED_VISION_MODELS.map((m) => m.id)).toEqual([
+      "Qwen/Qwen2.5-VL-3B-Instruct",
+      "Qwen/Qwen3-VL-4B-Instruct",
+    ]);
+    const visionRun = visionVlmRecipe.buildRunScript(
+      VisionVlmParamsSchema.parse({ model: "Qwen/Qwen3-VL-8B-Instruct" }),
+      { ...ctxT4, remotePort: 8096 },
+    );
+    expect(visionRun).toContain("BitsAndBytesConfig");
+    expect(visionRun).toContain("nf4-4bit");
+
+    // 6. voice-tts: live-verified Kokoro (4 verified langs / 11 voices) + Bark + custom Dia-1.6B support
+    expect(CURATED_TTS_MODELS.map((m) => m.id)).toEqual(["hexgrad/Kokoro-82M", "suno/bark-small"]);
+    expect(CURATED_KOKORO_VOICES).toHaveLength(11);
+    expect(new Set(CURATED_KOKORO_VOICES.map((v) => v.langCode))).toEqual(
+      new Set(["a", "b", "e", "j", "z"]),
+    );
+    const ttsRun = voiceTtsRecipe.buildRunScript(VoiceTtsParamsSchema.parse({}), ctxT4);
+    expect(ttsRun).toContain("_resolve_kokoro_lang_code");
+    expect(ttsRun).toContain("_kokoro_pipelines");
+    expect(ttsRun).toContain("DiaForConditionalGeneration");
+    expect(ttsRun).toContain("BarkModel");
+
+    // 7. whisper-stt: live-verified catalog + custom Distil-v3.5/Parakeet-TDT/Qwen3-ASR support
+    expect(WhisperSttParamsSchema.parse({}).model).toBe("large-v3-turbo");
+    expect(CURATED_STT_MODELS.map((m) => m.id)).toEqual([
+      "large-v3-turbo",
+      "nvidia/parakeet-tdt-0.6b-v3",
+      "small",
+    ]);
+    const sttRun = whisperSttRecipe.buildRunScript(
+      WhisperSttParamsSchema.parse({ model: "nvidia/parakeet-tdt-0.6b-v3" }),
+      ctxT4,
+    );
+    expect(sttRun).toContain("distil-whisper/distil-large-v3.5");
+    expect(sttRun).toContain("_is_non_whisper_asr");
+
+    // 8. embed-serve: live-verified catalog + CLS/last-token pooling + MRL dimensions + 32K maxLength
+    expect(CURATED_EMBED_MODELS.map((m) => m.id)).toEqual([
+      "BAAI/bge-small-en-v1.5",
+      "Qwen/Qwen3-Embedding-0.6B",
+      "Snowflake/snowflake-arctic-embed-l-v2.0",
+    ]);
+    const embedParams = EmbedServeParamsSchema.parse({
+      model: "Snowflake/snowflake-arctic-embed-l-v2.0",
+      maxLength: 32768,
+      dimensions: 512,
+    });
+    const embedRun = embedServeRecipe.buildRunScript(embedParams, { ...ctxT4, remotePort: 8097 });
+    expect(embedRun).toContain("_cls_pool");
+    expect(embedRun).toContain("snowflake-arctic-embed");
+    expect(embedRun).toContain("DEFAULT_DIMENSIONS = 512");
+    expect(embedRun).toContain("pooled[:, : int(target_dims)]");
+
+    // 9. train-sft-lora: live-verified CURATED_SFT_MODELS + rsLoRA + NEFTune
+    expect(CURATED_SFT_MODELS.map((m) => m.id)).toEqual([
+      "Qwen/Qwen2.5-3B-Instruct",
+      "Qwen/Qwen3-1.7B",
+      "Qwen/Qwen2.5-0.5B-Instruct",
+    ]);
+    expect(CURATED_SFT_MODELS.every((m) => m.gated === false)).toBe(true);
+    const sftParams = TrainSftLoraParamsSchema.parse({
+      dataset: "yahma/alpaca-cleaned",
+      useRslora: true,
+      neftuneNoiseAlpha: 5,
+    });
+    const sftRun = trainSftLoraRecipe.buildRunScript(sftParams, makeContext({ idleTimeoutSec: 0 }));
+    expect(sftRun).toContain("use_rslora");
+    expect(sftRun).toContain("neftune_noise_alpha");
+    const sftCfgMatch = sftRun.match(/CFG = json\.loads\(("(?:\\.|[^"\\])*")\)/);
+    expect(sftCfgMatch).toBeTruthy();
+    const sftCfg = JSON.parse(JSON.parse(sftCfgMatch![1]!)) as Record<string, unknown>;
+    expect(sftCfg.use_rslora).toBe(true);
+    expect(sftCfg.neftune_noise_alpha).toBe(5);
+
+    // 10. Regression checks for live Colab GPU fixes (#128 / #129):
+    // - AudioLDM2 explicitly loads GPT2LMHeadModel
+    expect(musicRun).toContain("GPT2LMHeadModel");
+    expect(musicRun).toContain('"language_model": language_model');
+    // - Kokoro lazily installs misaki[ja] + unidic-lite (uninstalling empty unidic) and misaki[zh] on demand
+    expect(ttsRun).toContain("_ensure_kokoro_lang_deps");
+    expect(ttsRun).toContain('"misaki[ja]"');
+    expect(ttsRun).toContain('"uninstall", "--system", "unidic"');
+    expect(ttsRun).toContain('"unidic-lite"');
+    expect(ttsRun).toContain('"misaki[zh]"');
+    // - llm-serve emits Python None (never bare JS null) when loraPath is absent
+    expect(llmInkling).toContain("LORA_ADAPTER_PATH = None");
+    expect(llmInkling).toContain("LORA_ADAPTER_NAME = None");
+    expect(llmInkling).not.toContain("LORA_ADAPTER_PATH = null");
+    expect(llmInkling).not.toContain("LORA_ADAPTER_NAME = null");
+  });
+
+  it("emits valid Python free of bare JS null/true/false literals across all built-in recipes (default & optional params)", () => {
+    const ctxSvc = makeContext({ gpu: "L4", vramGb: 23, remotePort: 8090, idleTimeoutSec: 600 });
+    const ctxJob = makeContext({ gpu: "T4", vramGb: 15.4, idleTimeoutSec: 0 });
+
+    const scripts: Array<{ name: string; script: string }> = [
+      {
+        name: "llm-serve (default)",
+        script: llmServeRecipe.buildRunScript(LlmServeParamsSchema.parse({}), ctxSvc),
+      },
+      {
+        name: "llm-serve (lora)",
+        script: llmServeRecipe.buildRunScript(
+          LlmServeParamsSchema.parse({ loraPath: "/tmp/adapter", loraName: "demo-lora" }),
+          ctxSvc,
+        ),
+      },
+      {
+        name: "image-flux (default)",
+        script: imageFluxRecipe.buildRunScript(ImageFluxParamsSchema.parse({}), ctxSvc),
+      },
+      {
+        name: "image-flux (sana)",
+        script: imageFluxRecipe.buildRunScript(
+          ImageFluxParamsSchema.parse({ model: DEFAULT_SANA_SPRINT_MODEL }),
+          ctxSvc,
+        ),
+      },
+      {
+        name: "video-gen (default)",
+        script: videoGenRecipe.buildRunScript(VideoGenParamsSchema.parse({}), {
+          ...ctxSvc,
+          remotePort: 8095,
+        }),
+      },
+      {
+        name: "music-gen (default)",
+        script: musicGenRecipe.buildRunScript(MusicGenParamsSchema.parse({}), {
+          ...ctxSvc,
+          remotePort: 8094,
+        }),
+      },
+      {
+        name: "music-gen (audioldm2)",
+        script: musicGenRecipe.buildRunScript(
+          MusicGenParamsSchema.parse({ model: "cvssp/audioldm2-music" }),
+          { ...ctxSvc, remotePort: 8094 },
+        ),
+      },
+      {
+        name: "vision-vlm (default)",
+        script: visionVlmRecipe.buildRunScript(VisionVlmParamsSchema.parse({}), {
+          ...ctxSvc,
+          remotePort: 8096,
+        }),
+      },
+      {
+        name: "voice-tts (default)",
+        script: voiceTtsRecipe.buildRunScript(VoiceTtsParamsSchema.parse({}), ctxSvc),
+      },
+      {
+        name: "voice-tts (bark)",
+        script: voiceTtsRecipe.buildRunScript(
+          VoiceTtsParamsSchema.parse({ model: "suno/bark-small" }),
+          ctxSvc,
+        ),
+      },
+      {
+        name: "whisper-stt (default)",
+        script: whisperSttRecipe.buildRunScript(WhisperSttParamsSchema.parse({}), ctxSvc),
+      },
+      {
+        name: "embed-serve (default)",
+        script: embedServeRecipe.buildRunScript(EmbedServeParamsSchema.parse({}), {
+          ...ctxSvc,
+          remotePort: 8097,
+        }),
+      },
+      {
+        name: "embed-serve (dims)",
+        script: embedServeRecipe.buildRunScript(EmbedServeParamsSchema.parse({ dimensions: 256 }), {
+          ...ctxSvc,
+          remotePort: 8097,
+        }),
+      },
+      {
+        name: "train-sft-lora (default)",
+        script: trainSftLoraRecipe.buildRunScript(
+          TrainSftLoraParamsSchema.parse({ dataset: "yahma/alpaca-cleaned" }),
+          ctxJob,
+        ),
+      },
+    ];
+
+    const heredocRe = /cat <<'(__COLAB_FORGE_[A-Z0-9_]+__)' > \/tmp\/[^\n]+\n([\s\S]*?)\n\1/g;
+    let totalPyFiles = 0;
+    for (const { name, script } of scripts) {
+      let match: RegExpExecArray | null;
+      while ((match = heredocRe.exec(script)) !== null) {
+        totalPyFiles += 1;
+        const pyCode = match[2] ?? "";
+        // Strip single/double quoted string literals before checking for bare JS literals `= null/true/false`
+        const stripped = pyCode.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
+        expect(stripped, `${name} emitted bare JS null`).not.toMatch(/=\s*null\b/);
+        expect(stripped, `${name} emitted bare JS true`).not.toMatch(/=\s*true\b/);
+        expect(stripped, `${name} emitted bare JS false`).not.toMatch(/=\s*false\b/);
+      }
+    }
+    expect(totalPyFiles).toBeGreaterThanOrEqual(14);
   });
 });
 

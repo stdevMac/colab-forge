@@ -82,16 +82,69 @@ export async function setInputValue(
   });
 }
 
-export async function setSelectValue(select: HTMLSelectElement, value: string): Promise<void> {
-  await act(async () => {
-    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
-    if (setter) {
-      setter.call(select, value);
-    } else {
-      select.value = value;
-    }
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-  });
+export async function setSelectValue(
+  select: HTMLSelectElement | HTMLElement,
+  value: string,
+): Promise<void> {
+  if (select instanceof HTMLSelectElement) {
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+      if (setter) {
+        setter.call(select, value);
+      } else {
+        select.value = value;
+      }
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    return;
+  }
+
+  // Custom ForgeSelect combobox interaction
+  if (select.getAttribute("aria-expanded") !== "true") {
+    await click(select);
+  }
+  const popover =
+    (select.id
+      ? document.body.querySelector(`[data-forge-select-popover="${select.id}"]`)
+      : null) ?? document.body.querySelector(".forge-select-popover");
+  if (!popover) {
+    throw new Error(`ForgeSelect popover did not open for #${select.id}`);
+  }
+  const option = Array.from(popover.querySelectorAll<HTMLElement>('[role="option"]')).find(
+    (el) => el.getAttribute("data-value") === value,
+  );
+  if (!option) {
+    throw new Error(`Option "${value}" not found in ForgeSelect #${select.id}`);
+  }
+  await click(option);
+}
+
+export async function inspectForgeSelect(trigger: HTMLElement): Promise<{
+  values: string[];
+  groups: string[];
+}> {
+  const wasOpen = trigger.getAttribute("aria-expanded") === "true";
+  if (!wasOpen) {
+    await click(trigger);
+  }
+  const popover =
+    (trigger.id
+      ? document.body.querySelector(`[data-forge-select-popover="${trigger.id}"]`)
+      : null) ?? document.body.querySelector(".forge-select-popover");
+  const values = popover
+    ? Array.from(popover.querySelectorAll<HTMLElement>('[role="option"]')).map(
+        (el) => el.getAttribute("data-value") ?? "",
+      )
+    : [];
+  const groups = popover
+    ? Array.from(popover.querySelectorAll<HTMLElement>(".forge-select-group-label")).map(
+        (el) => el.textContent?.trim() ?? "",
+      )
+    : [];
+  if (!wasOpen) {
+    await click(trigger);
+  }
+  return { values, groups };
 }
 
 export async function blur(element: HTMLElement): Promise<void> {

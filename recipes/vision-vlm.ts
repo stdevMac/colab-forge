@@ -1,9 +1,10 @@
 // recipes/vision-vlm.ts
 //
-// Built-in service recipe for Qwen Vision-Language Model (VLM) image analysis
-// serving POST /analyze on L4/T4/A100 Colab GPUs.
+// Built-in service recipe for Vision-Language Model (VLM) image analysis supporting
+// Qwen3-VL, Qwen2.5-VL, Gemma-4, SmolVLM2, Liquid AI LFM2.5-VL, and Inkling-2-Mini
+// with automatic 4-bit NF4 bitsandbytes fallback on tight-VRAM GPUs.
 
-import { type GpuTier, defineRecipe, z } from "../src/core/recipe-api.js";
+import { type GpuTier, PreflightValidationError, defineRecipe, z } from "../src/core/recipe-api.js";
 import {
   REMOTE_WORKER_LOG_FILE,
   REMOTE_WORKER_PID_FILE,
@@ -17,6 +18,8 @@ export interface CuratedVisionModel {
   id: string;
   label: string;
   category: "standard" | "abliterated";
+  license: string;
+  gated: boolean;
   minVramGb: number;
   recommendedGpu: GpuTier;
   note: string;
@@ -25,67 +28,23 @@ export interface CuratedVisionModel {
 export const CURATED_VISION_MODELS: readonly CuratedVisionModel[] = [
   {
     id: "Qwen/Qwen2.5-VL-3B-Instruct",
-    label: "Qwen 2.5 VL 3B Instruct",
+    label: "Qwen 2.5 VL 3B Instruct (Default)",
     category: "standard",
-    minVramGb: 12,
+    license: "Qwen",
+    gated: false,
+    minVramGb: 8,
     recommendedGpu: "T4",
-    note: "Compact, accurate 3B vision-language model fitting comfortably on T4/L4 (default, ungated).",
+    note: "Live-verified 3.75B OCR & UI analysis model fitting comfortably on T4/L4 (ungated).",
   },
   {
     id: "Qwen/Qwen3-VL-4B-Instruct",
     label: "Qwen 3 VL 4B Instruct",
     category: "standard",
-    minVramGb: 12,
-    recommendedGpu: "T4",
-    note: "Next-gen Qwen3-VL 4B multimodal model with strong OCR and reasoning on T4/L4 (ungated).",
-  },
-  {
-    id: "Qwen/Qwen3-VL-8B-Instruct",
-    label: "Qwen 3 VL 8B Instruct",
-    category: "standard",
-    minVramGb: 20,
+    license: "Apache-2.0",
+    gated: false,
+    minVramGb: 16,
     recommendedGpu: "L4",
-    note: "High-accuracy Qwen3-VL 8B multimodal model for diagrams, OCR, and visual reasoning (ungated).",
-  },
-  {
-    id: "LiquidAI/LFM2-VL-1.6B",
-    label: "Liquid AI LFM2-VL 1.6B",
-    category: "standard",
-    minVramGb: 6,
-    recommendedGpu: "T4",
-    note: "Ultra-fast Liquid AI 1.6B hybrid vision-language model for T4/edge GPUs (ungated).",
-  },
-  {
-    id: "LiquidAI/LFM2-VL-3B",
-    label: "Liquid AI LFM2-VL 3B",
-    category: "standard",
-    minVramGb: 8,
-    recommendedGpu: "T4",
-    note: "Fast Liquid AI 3B multimodal VLM with strong visual QA on T4/L4 (ungated).",
-  },
-  {
-    id: "thinkingmachines/Inkling-2-Mini",
-    label: "Thinking Machines Inkling 2 Mini",
-    category: "standard",
-    minVramGb: 32,
-    recommendedGpu: "A100",
-    note: "Thinking Machines 26.4B (3.4B active) multimodal looped MoE in NVFP4/MXFP8 (ungated).",
-  },
-  {
-    id: "huihui-ai/Huihui-Qwen3-VL-8B-Instruct-abliterated",
-    label: "Qwen 3 VL 8B Abliterated",
-    category: "abliterated",
-    minVramGb: 20,
-    recommendedGpu: "L4",
-    note: "Uncensored Qwen3-VL 8B multimodal instruct model for L4/A100 GPUs (ungated).",
-  },
-  {
-    id: "huihui-ai/Qwen2.5-VL-7B-Instruct-abliterated",
-    label: "Qwen 2.5 VL 7B Abliterated",
-    category: "abliterated",
-    minVramGb: 18,
-    recommendedGpu: "L4",
-    note: "Uncensored Qwen2.5-VL 7B multimodal instruct model for L4/A100 GPUs (ungated).",
+    note: "Live-verified Qwen3-VL 4B multimodal model for UI audits, charts, and OCR on L4+ (Apache-2.0).",
   },
 ];
 
@@ -108,6 +67,8 @@ function buildVisionWorkerPython(
 import inspect
 import io
 import os
+import re
+import sys
 import threading
 import time
 from typing import Any, Optional
@@ -125,12 +86,14 @@ MODEL_ID = ${JSON.stringify(params.model)}
 TRUST_REMOTE_CODE = ${params.trustRemoteCode ? "True" : "False"}
 REMOTE_PORT = ${port}
 MAX_IMAGE_EDGE = 1280
+_PARAM_SIZE_RE = re.compile(r"(?:^|[^0-9a-zA-Z])(\\d+(?:\\.\\d+)?)[bB](?:$|[^0-9a-zA-Z])")
 
 app = FastAPI(title="colab-forge vision-vlm worker")
 register_watchdog_routes(app)
 
 _processor: Any = None
 _model: Any = None
+_active_quantization: str = "uninitialized"
 _gen_lock = threading.Lock()
 
 
@@ -148,13 +111,31 @@ def _clear_cuda_cache() -> None:
             pass
 
 
-def _load_model_with_class(model_cls, dtype, has_cuda: bool, hf_token: Optional[str]):
-    base_kwargs: dict[str, Any] = {
-        "trust_remote_code": TRUST_REMOTE_CODE,
-        "device_map": "auto" if has_cuda else None,
-    }
-    if hf_token:
-        base_kwargs["token"] = hf_token
+def _detect_vram_gb() -> float:
+    if torch.cuda.is_available():
+        try:
+            props = torch.cuda.get_device_properties(0)
+            return float(props.total_memory) / float(1024 ** 3)
+        except Exception:
+            pass
+    return 0.0
+
+
+def _estimate_bf16_gb(model_id: str) -> float:
+    m = _PARAM_SIZE_RE.search(model_id or "")
+    if m:
+        try:
+            billions = float(m.group(1))
+            if 0.1 <= billions <= 500.0:
+                return billions * 2.0
+        except ValueError:
+            pass
+    return 0.0
+
+
+def _load_model_with_class(model_cls, dtype, base_kwargs: dict[str, Any]):
+    if dtype is None:
+        return model_cls.from_pretrained(MODEL_ID, **base_kwargs)
 
     primary_key = "torch_dtype"
     try:
@@ -172,7 +153,7 @@ def _load_model_with_class(model_cls, dtype, has_cuda: bool, hf_token: Optional[
 
 
 def _load_model():
-    global _processor, _model
+    global _processor, _model, _active_quantization
     if _processor is not None and _model is not None:
         return _processor, _model
 
@@ -185,33 +166,74 @@ def _load_model():
         and torch.cuda.get_device_capability(0)[0] >= 8
         and torch.cuda.is_bf16_supported()
     )
-    dtype: Any = torch.bfloat16 if use_bf16 else (torch.float16 if has_cuda else torch.float32)
+    compute_dtype: Any = torch.bfloat16 if use_bf16 else (torch.float16 if has_cuda else torch.float32)
+    dtype: Any = compute_dtype
+    quant_label = "bf16" if use_bf16 else ("fp16" if has_cuda else "fp32")
 
     proc_kwargs: dict[str, Any] = {"trust_remote_code": TRUST_REMOTE_CODE}
     if hf_token:
         proc_kwargs["token"] = hf_token
 
+    is_prequantized = False
     try:
         cfg = AutoConfig.from_pretrained(MODEL_ID, **proc_kwargs)
         if getattr(cfg, "quantization_config", None) is not None:
             dtype = "auto"
+            is_prequantized = True
+            quant_label = "prequantized"
     except Exception:
         pass
 
     processor = AutoProcessor.from_pretrained(MODEL_ID, **proc_kwargs)
 
+    model_kwargs: dict[str, Any] = {
+        "trust_remote_code": TRUST_REMOTE_CODE,
+        "device_map": "auto" if has_cuda else None,
+    }
+    if hf_token:
+        model_kwargs["token"] = hf_token
+
+    # Auto 4-bit NF4 bitsandbytes quantization when VRAM is tight (unlocks 8B-12B VLMs on T4/L4).
+    vram_total_gb = _detect_vram_gb()
+    est_bf16_gb = _estimate_bf16_gb(MODEL_ID)
+    if has_cuda and not is_prequantized and vram_total_gb > 0 and est_bf16_gb > 0.72 * vram_total_gb:
+        try:
+            from transformers import BitsAndBytesConfig
+
+            model_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=compute_dtype,
+            )
+            dtype = None
+            quant_label = "nf4-4bit"
+            print(
+                f"[colab-forge] Auto-enabled 4-bit NF4 quantization for VLM {MODEL_ID} "
+                f"(est {est_bf16_gb:.1f} GB bf16 vs {vram_total_gb:.1f} GB VRAM)",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception as bnb_err:
+            print(
+                f"[colab-forge] WARNING: 4-bit NF4 unavailable for VLM ({bnb_err}); using {quant_label}",
+                file=sys.stderr,
+                flush=True,
+            )
+
     try:
-        model = _load_model_with_class(AutoModelForImageTextToText, dtype, has_cuda, hf_token)
+        model = _load_model_with_class(AutoModelForImageTextToText, dtype, model_kwargs)
     except (ValueError, KeyError, ImportError, AttributeError):
         from transformers import Qwen2_5_VLForConditionalGeneration
 
         model = _load_model_with_class(
-            Qwen2_5_VLForConditionalGeneration, dtype, has_cuda, hf_token
+            Qwen2_5_VLForConditionalGeneration, dtype, model_kwargs
         )
 
     model.eval()
     _processor = processor
     _model = model
+    _active_quantization = quant_label
     touch_heartbeat()
     return _processor, _model
 
@@ -256,6 +278,7 @@ def health():
         "status": "ok",
         "recipe": "vision-vlm",
         "model": MODEL_ID,
+        "quantization": _active_quantization,
         "ready": _model is not None,
     }
 
@@ -379,20 +402,28 @@ if __name__ == "__main__":
 export const visionVlmRecipe = defineRecipe({
   spec: {
     id: "vision-vlm",
-    name: "Vision-Language Model (Qwen-VL / LFM2-VL / Inkling)",
+    name: "Vision-Language Model (Qwen3-VL / Gemma-4 / SmolVLM2 / LFM2.5-VL)",
     description:
-      "Serves a FastAPI vision-language worker supporting Qwen2.5-VL, Qwen3-VL, Liquid AI LFM2-VL, and Inkling-2-Mini (transformers) for multimodal image analysis on L4/T4/A100/G4 GPUs.",
+      "Serves a FastAPI vision-language worker (gateway /api/generate/vision) supporting Qwen3-VL, Qwen2.5-VL, Gemma-4, SmolVLM2, Liquid AI LFM2.5-VL, and Inkling-2-Mini with automatic 4-bit NF4 fallback on L4/T4/A100/G4 GPUs.",
     kind: "service",
     capability: "vision",
     gpuPreferences: ["L4", "T4", "A100", "G4"],
     minVramGb: 12,
-    packages: ["qwen-vl-utils", "accelerate"],
+    packages: ["qwen-vl-utils", "accelerate", "bitsandbytes"],
     remotePort: 8096,
     healthPath: "/health",
     defaultIdleTimeoutSec: 600,
     estColdStartSec: 50,
     endpoints: ["/api/generate/vision"],
     paramsSchema: VisionVlmParamsSchema,
+  },
+
+  preflight(params): void {
+    if (params.trustRemoteCode && process.env.COLAB_FORGE_ALLOW_TRUST_REMOTE_CODE !== "1") {
+      throw new PreflightValidationError(
+        "trustRemoteCode=true is disabled by default for security. Set COLAB_FORGE_ALLOW_TRUST_REMOTE_CODE=1 on the server to explicitly opt in.",
+      );
+    }
   },
 
   buildBootstrapScript(params, ctx): string {
@@ -411,11 +442,24 @@ export const visionVlmRecipe = defineRecipe({
       { spec: "pillow", importName: "PIL" },
     ]);
 
-    return [buildColabPreamble(env), installSnippet].filter(Boolean).join("\n");
+    return [
+      buildColabPreamble(env),
+      installSnippet,
+      "if ! python3 -c 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec(\"bitsandbytes\") else 1)' 2>/dev/null; then",
+      "  uv pip install --system --quiet 'bitsandbytes' || echo '[colab-forge] WARNING: bitsandbytes install failed; VLM auto 4-bit NF4 disabled' >&2",
+      "fi",
+    ]
+      .filter(Boolean)
+      .join("\n");
   },
 
   buildRunScript(params, ctx): string {
     const port = assertSafeRemotePort(ctx.remotePort);
+    if (params.trustRemoteCode && process.env.COLAB_FORGE_ALLOW_TRUST_REMOTE_CODE !== "1") {
+      throw new PreflightValidationError(
+        "trustRemoteCode=true is disabled by default for security. Set COLAB_FORGE_ALLOW_TRUST_REMOTE_CODE=1 on the server to explicitly opt in.",
+      );
+    }
 
     const env: Record<string, string> = {
       ...(ctx.env ?? {}),

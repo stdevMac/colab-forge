@@ -11,30 +11,47 @@ import {
   type JobRecord,
 } from "../core/types.js";
 import { ColabCliProvider } from "../providers/colab-cli.js";
+import { getDaemonAuthHeaders } from "./auth.js";
 
 const TRAIN_HELP = `Usage:
   colab-forge train lora --model <id> --dataset <pathOrId> [options]
   colab-forge train script <entrypoint> [options] [-- ...scriptArgs]
 
 LoRA Options:
-  --model <id>         Hugging Face model ID (default: Qwen/Qwen2.5-3B-Instruct)
-  --dataset <pathOrId> Local .jsonl/.json/.csv path or Hugging Face dataset ID (required)
-  --gpu <list>         Comma-separated GPU fallback chain (e.g. L4,A100)
-  --steps <n>          Max training steps (default: 50)
-  --lora-r <n>         LoRA rank (default: 16)
-  --lr <float>         Learning rate (default: 2e-4)
-  --batch-size <n>     Per-device batch size (default: 2)
-  --keep-alive         Keep the Colab VM running after download (default: auto-stop)
-  --port <port>        Local daemon port to submit to if running (default: ${DEFAULT_DAEMON_PORT})
-  --standalone         Bypass running daemon and orchestrate directly
+  --model <id>             Hugging Face model ID (default: Qwen/Qwen2.5-3B-Instruct)
+  --dataset <pathOrId>     Local .jsonl/.json/.csv path or Hugging Face dataset ID (required)
+  --text-field <name>      Custom text column name in dataset
+  --gpu <list>             Comma-separated GPU fallback chain (e.g. L4,A100)
+  --steps <n>              Max training steps (default: 50)
+  --epochs <float>         Number of training epochs (overrides steps when set)
+  --lora-r <n>             LoRA rank (default: 16)
+  --lora-alpha <n>         LoRA alpha scaling factor (default: 32)
+  --lr <float>             Learning rate (default: 2e-4)
+  --batch-size <n>         Per-device batch size (default: 2)
+  --grad-accum <n>         Gradient accumulation steps (default: 4)
+  --max-seq-len <n>        Maximum sequence length (default: 1024)
+  --no-4bit                Disable 4-bit QLoRA quantization
+  --push-to-hub <repo|true> Push adapter to Hugging Face Hub repo ID (or "true")
+  --hub-model-id <repo>    Target Hugging Face Hub model repo ID
+  --resume <path|true>     Resume from checkpoint ("true" or checkpoint path)
+  --save-checkpoints       Save intermediate checkpoints during training
+  --trust-remote-code      Allow executing remote HF model code (requires daemon opt-in)
+  --keep-alive             Keep the Colab VM running after download (default: auto-stop)
+  --port <port>            Local daemon port to submit to if running (default: ${DEFAULT_DAEMON_PORT})
+  --standalone             Bypass running daemon and orchestrate directly
+  --json                   Output final job record as JSON
 
 Script Options:
-  --project <dir>      Local project directory to upload to /content/work
-  --data <dir>         Local dataset directory to upload to /content/data
-  --gpu <list>         Comma-separated GPU fallback chain (default: T4,L4,A100)
-  --keep-alive         Keep the Colab VM running after download (default: auto-stop)
-  --port <port>        Local daemon port to submit to if running (default: ${DEFAULT_DAEMON_PORT})
-  --standalone         Bypass running daemon and orchestrate directly
+  --project <dir>          Local project directory to upload to /content/colab-forge/jobs/<jobId>
+  --data <dir>             Local dataset file or directory to upload to /content/data
+  --requirements <path>    Local requirements.txt file to install via uv
+  --packages <pkg>         Extra Python package to install (repeatable or comma-separated)
+  --env <KEY=VALUE>        Environment variable to inject into remote script (repeatable)
+  --gpu <list>             Comma-separated GPU fallback chain (default: T4,L4,A100)
+  --keep-alive             Keep the Colab VM running after download (default: auto-stop)
+  --port <port>            Local daemon port to submit to if running (default: ${DEFAULT_DAEMON_PORT})
+  --standalone             Bypass running daemon and orchestrate directly
+  --json                   Output final job record as JSON
 `;
 
 function parseGpuList(raw: string | undefined): GpuTier[] | undefined {
@@ -77,6 +94,48 @@ function parsePositiveFloat(flag: string, raw: string): { value?: number; error?
     return { error: `Invalid ${flag} value: "${raw}" (expected positive number)` };
   }
   return { value: parsed };
+}
+
+function parseBoolOrString(raw: string): boolean | string {
+  const lower = raw.trim().toLowerCase();
+  if (lower === "true") return true;
+  if (lower === "false") return false;
+  return raw.trim();
+}
+
+function parseEnvEntries(entries: string[] | undefined): {
+  env?: Record<string, string>;
+  error?: string;
+} {
+  if (!entries || entries.length === 0) return {};
+  const env: Record<string, string> = {};
+  for (const raw of entries) {
+    const eqIndex = raw.indexOf("=");
+    if (eqIndex <= 0) {
+      return { error: `Invalid --env value "${raw}" (expected KEY=VALUE)` };
+    }
+    const key = raw.slice(0, eqIndex).trim();
+    const val = raw.slice(eqIndex + 1);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      return {
+        error: `Invalid --env key "${key}" (must match /^[A-Za-z_][A-Za-z0-9_]*$/)`,
+      };
+    }
+    env[key] = val;
+  }
+  return { env };
+}
+
+function parsePackagesList(rawList: string[] | undefined): string[] | undefined {
+  if (!rawList || rawList.length === 0) return undefined;
+  const pkgs: string[] = [];
+  for (const item of rawList) {
+    for (const part of item.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed) pkgs.push(trimmed);
+    }
+  }
+  return pkgs.length > 0 ? pkgs : undefined;
 }
 
 function formatEvent(event: JobEvent): void {
@@ -126,7 +185,16 @@ function formatEvent(event: JobEvent): void {
   }
 }
 
-function printFinalJobSummary(finished: JobRecord, keepAlive: boolean): number {
+function printFinalJobSummary(
+  finished: JobRecord,
+  keepAlive: boolean,
+  jsonOutput: boolean,
+): number {
+  if (jsonOutput) {
+    console.log(JSON.stringify({ job: finished }, null, 2));
+    return finished.state === "completed" ? 0 : 1;
+  }
+
   if (finished.state === "completed") {
     const finalLoss =
       finished.latestMetrics?.loss !== undefined
@@ -163,10 +231,12 @@ async function runDaemonJob(
   params: Record<string, unknown>,
   gpuPreferences: GpuTier[] | undefined,
   keepAlive: boolean,
+  jsonOutput: boolean,
 ): Promise<number> {
+  const authHeaders = getDaemonAuthHeaders();
   const submitRes = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders },
     body: JSON.stringify({
       recipeId,
       params,
@@ -188,8 +258,10 @@ async function runDaemonJob(
   }
 
   const { job } = (await submitRes.json()) as { job: JobRecord };
-  console.log(`Launched job ${job.jobId} (${recipeId}) via daemon (${baseUrl})`);
-  console.log(`Artifacts directory: ${job.artifactsDir}\n`);
+  if (!jsonOutput) {
+    console.log(`Launched job ${job.jobId} (${recipeId}) via daemon (${baseUrl})`);
+    console.log(`Artifacts directory: ${job.artifactsDir}\n`);
+  }
 
   const streamAbort = new AbortController();
   let cancelling = false;
@@ -202,7 +274,7 @@ async function runDaemonJob(
     try {
       await fetch(`${baseUrl}/api/jobs/${encodeURIComponent(job.jobId)}/cancel`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         signal: AbortSignal.timeout(15_000),
       });
     } catch {
@@ -228,7 +300,7 @@ async function runDaemonJob(
   let finished: JobRecord | null = null;
   try {
     const sseRes = await fetch(`${baseUrl}/api/jobs/${encodeURIComponent(job.jobId)}/logs`, {
-      headers: { Accept: "text/event-stream" },
+      headers: { Accept: "text/event-stream", ...authHeaders },
       signal: streamAbort.signal,
     });
     if (!sseRes.ok || !sseRes.body) {
@@ -257,7 +329,9 @@ async function runDaemonJob(
             if (!jsonText) continue;
             try {
               const event = JSON.parse(jsonText) as JobEvent;
-              formatEvent(event);
+              if (!jsonOutput) {
+                formatEvent(event);
+              }
               if (event.type === "done" || event.type === "error") {
                 const payload =
                   event.data && typeof event.data === "object"
@@ -281,6 +355,7 @@ async function runDaemonJob(
     if (!finished) {
       try {
         const detailRes = await fetch(`${baseUrl}/api/jobs/${encodeURIComponent(job.jobId)}`, {
+          headers: authHeaders,
           signal: AbortSignal.timeout(5000),
         });
         if (detailRes.ok) {
@@ -293,7 +368,7 @@ async function runDaemonJob(
     }
 
     if (finished) {
-      return printFinalJobSummary(finished, keepAlive);
+      return printFinalJobSummary(finished, keepAlive, jsonOutput);
     }
 
     console.error(`\nJob ${job.jobId} stream ended before final status was received.`);
@@ -310,6 +385,7 @@ async function runStandaloneJob(
   params: Record<string, unknown>,
   gpuPreferences: GpuTier[] | undefined,
   keepAlive: boolean,
+  jsonOutput: boolean,
 ): Promise<number> {
   const provider = new ColabCliProvider();
   const registry = await createDefaultRecipeRegistry();
@@ -322,16 +398,23 @@ async function runStandaloneJob(
     costGuard,
     stateStore,
   });
+  await orchestrator.init();
 
   const job = await orchestrator.submitJob(recipeId, params, {
     gpuPreferences,
     keepAlive,
   });
 
-  console.log(`Launched job ${job.jobId} (${recipeId})`);
-  console.log(`Artifacts directory: ${job.artifactsDir}\n`);
+  if (!jsonOutput) {
+    console.log(`Launched job ${job.jobId} (${recipeId})`);
+    console.log(`Artifacts directory: ${job.artifactsDir}\n`);
+  }
 
-  const unsubscribe = orchestrator.subscribeJobEvents(job.jobId, formatEvent);
+  const unsubscribe = orchestrator.subscribeJobEvents(job.jobId, (ev) => {
+    if (!jsonOutput) {
+      formatEvent(ev);
+    }
+  });
 
   let cancelling = false;
   let sigintCount = 0;
@@ -364,7 +447,7 @@ async function runStandaloneJob(
   try {
     const finished = await orchestrator.waitForJob(job.jobId);
     unsubscribe();
-    return printFinalJobSummary(finished, keepAlive);
+    return printFinalJobSummary(finished, keepAlive, jsonOutput);
   } finally {
     unsubscribe();
     process.off("SIGINT", onSigint);
@@ -384,14 +467,28 @@ async function dispatchTrainJob(opts: {
   keepAlive: boolean;
   port: number;
   standalone: boolean;
+  json: boolean;
 }): Promise<number> {
   if (!opts.standalone) {
     const baseUrl = `http://${DEFAULT_DAEMON_HOST}:${opts.port}`;
     if (await isDaemonReachable(baseUrl)) {
-      return runDaemonJob(baseUrl, opts.recipeId, opts.params, opts.gpuPreferences, opts.keepAlive);
+      return runDaemonJob(
+        baseUrl,
+        opts.recipeId,
+        opts.params,
+        opts.gpuPreferences,
+        opts.keepAlive,
+        opts.json,
+      );
     }
   }
-  return runStandaloneJob(opts.recipeId, opts.params, opts.gpuPreferences, opts.keepAlive);
+  return runStandaloneJob(
+    opts.recipeId,
+    opts.params,
+    opts.gpuPreferences,
+    opts.keepAlive,
+    opts.json,
+  );
 }
 
 export async function runTrainCommand(argv: string[]): Promise<number> {
@@ -407,14 +504,26 @@ export async function runTrainCommand(argv: string[]): Promise<number> {
       options: {
         model: { type: "string", default: "Qwen/Qwen2.5-3B-Instruct" },
         dataset: { type: "string" },
+        "text-field": { type: "string" },
         gpu: { type: "string" },
         steps: { type: "string", default: "50" },
+        epochs: { type: "string" },
         "lora-r": { type: "string", default: "16" },
+        "lora-alpha": { type: "string" },
         lr: { type: "string", default: "2e-4" },
         "batch-size": { type: "string", default: "2" },
+        "grad-accum": { type: "string" },
+        "max-seq-len": { type: "string" },
+        "no-4bit": { type: "boolean", default: false },
+        "push-to-hub": { type: "string" },
+        "hub-model-id": { type: "string" },
+        resume: { type: "string" },
+        "save-checkpoints": { type: "boolean", default: false },
+        "trust-remote-code": { type: "boolean", default: false },
         "keep-alive": { type: "boolean", default: false },
         port: { type: "string" },
         standalone: { type: "boolean", default: false },
+        json: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
       strict: true,
@@ -457,6 +566,46 @@ export async function runTrainCommand(argv: string[]): Promise<number> {
       return 2;
     }
 
+    let epochs: number | undefined;
+    if (values.epochs !== undefined) {
+      const parsed = parsePositiveFloat("--epochs", values.epochs);
+      if (parsed.error) {
+        console.error(parsed.error);
+        return 2;
+      }
+      epochs = parsed.value;
+    }
+
+    let loraAlpha: number | undefined;
+    if (values["lora-alpha"] !== undefined) {
+      const parsed = parsePositiveInt("--lora-alpha", values["lora-alpha"]);
+      if (parsed.error) {
+        console.error(parsed.error);
+        return 2;
+      }
+      loraAlpha = parsed.value;
+    }
+
+    let gradAccum: number | undefined;
+    if (values["grad-accum"] !== undefined) {
+      const parsed = parsePositiveInt("--grad-accum", values["grad-accum"]);
+      if (parsed.error) {
+        console.error(parsed.error);
+        return 2;
+      }
+      gradAccum = parsed.value;
+    }
+
+    let maxSeqLen: number | undefined;
+    if (values["max-seq-len"] !== undefined) {
+      const parsed = parsePositiveInt("--max-seq-len", values["max-seq-len"]);
+      if (parsed.error) {
+        console.error(parsed.error);
+        return 2;
+      }
+      maxSeqLen = parsed.value;
+    }
+
     const gpuPreferences = parseGpuList(values.gpu);
     const params: Record<string, unknown> = {
       model: values.model,
@@ -465,6 +614,17 @@ export async function runTrainCommand(argv: string[]): Promise<number> {
       loraR: parsedLoraR.value,
       learningRate: parsedLr.value,
       batchSize: parsedBatch.value,
+      ...(epochs !== undefined ? { epochs } : {}),
+      ...(loraAlpha !== undefined ? { loraAlpha } : {}),
+      ...(gradAccum !== undefined ? { gradAccum } : {}),
+      ...(maxSeqLen !== undefined ? { maxSeqLen } : {}),
+      ...(values["no-4bit"] ? { use4bit: false } : {}),
+      ...(values["text-field"] ? { textField: values["text-field"] } : {}),
+      ...(values["push-to-hub"] ? { pushToHub: parseBoolOrString(values["push-to-hub"]) } : {}),
+      ...(values["hub-model-id"] ? { hubModelId: values["hub-model-id"] } : {}),
+      ...(values.resume ? { resumeFromCheckpoint: parseBoolOrString(values.resume) } : {}),
+      ...(values["save-checkpoints"] ? { saveCheckpoints: true } : {}),
+      ...(values["trust-remote-code"] ? { trustRemoteCode: true } : {}),
     };
 
     return dispatchTrainJob({
@@ -474,6 +634,7 @@ export async function runTrainCommand(argv: string[]): Promise<number> {
       keepAlive: values["keep-alive"],
       port: parsedPort.port,
       standalone: values.standalone,
+      json: values.json,
     });
   }
 
@@ -487,10 +648,14 @@ export async function runTrainCommand(argv: string[]): Promise<number> {
       options: {
         project: { type: "string" },
         data: { type: "string" },
+        requirements: { type: "string" },
+        packages: { type: "string", multiple: true },
+        env: { type: "string", multiple: true },
         gpu: { type: "string" },
         "keep-alive": { type: "boolean", default: false },
         port: { type: "string" },
         standalone: { type: "boolean", default: false },
+        json: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
       strict: true,
@@ -515,12 +680,22 @@ export async function runTrainCommand(argv: string[]): Promise<number> {
       return 2;
     }
 
+    const parsedEnv = parseEnvEntries(values.env);
+    if (parsedEnv.error) {
+      console.error(parsedEnv.error);
+      return 2;
+    }
+
+    const packages = parsePackagesList(values.packages);
     const gpuPreferences = parseGpuList(values.gpu);
     const params: Record<string, unknown> = {
       entrypoint,
       args: scriptArgs,
       ...(values.project ? { projectDir: values.project } : {}),
       ...(values.data ? { dataDir: values.data } : {}),
+      ...(values.requirements ? { requirementsFile: values.requirements } : {}),
+      ...(packages ? { packages } : {}),
+      ...(parsedEnv.env ? { env: parsedEnv.env } : {}),
     };
 
     return dispatchTrainJob({
@@ -530,6 +705,7 @@ export async function runTrainCommand(argv: string[]): Promise<number> {
       keepAlive: values["keep-alive"],
       port: parsedPort.port,
       standalone: values.standalone,
+      json: values.json,
     });
   }
 
