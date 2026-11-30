@@ -84,13 +84,17 @@ const res = await client.chat.completions.create({
   colab login
   ```
 
-### 2. Install, Build & Check Your Environment
+### 2. Clone, Build & Check Your Environment
 
 ```bash
+git clone https://github.com/stdevMac/colab-forge.git
+cd colab-forge
 pnpm install
 pnpm build
 node dist/src/cli.js doctor
 ```
+
+> **Tip:** To put `colab-forge` on your `PATH` globally, run `pnpm link --global` inside the repo (or invoke `node dist/src/cli.js` directly).
 
 `doctor` verifies Node >= 22, the `colab` binary, OAuth status, your live Compute Unit balance, and the managed Ed25519 SSH key (`~/.config/colab-forge/id_ed25519`).
 
@@ -194,6 +198,8 @@ pnpm build && pnpm app:build
 open "app/src-tauri/target/release/bundle/macos/Colab Forge.app"
 ```
 
+> **Note (macOS Gatekeeper):** Pre-built macOS archives from GitHub Releases are ad-hoc signed (not Apple-notarized). After moving `Colab Forge.app` to `/Applications`, run `xattr -dr com.apple.quarantine "/Applications/Colab Forge.app"` once if Gatekeeper blocks launch.
+
 On Linux, `pnpm app:build` produces `.deb` and `.AppImage` bundles under `app/src-tauri/target/release/bundle/`. See [app/README.md](app/README.md) for Rust/system prerequisites and dev mode (`cd app && npm run dev`).
 
 ---
@@ -274,4 +280,6 @@ Before provisioning any GPU for LoRA training, `train-sft-lora` and `POST /api/p
 | [Architecture](docs/architecture.md) | System diagram, SSH-first multiplexing rationale, security controls, two-layer idle watchdog, and the complete HTTP / SSE / OpenAI gateway contract |
 | [Desktop Tray App](app/README.md) | Building, running, and troubleshooting the native Tauri v2 menu-bar app for macOS and Linux |
 | [Live Landing Page](https://stdevmac.github.io/colab-forge/) | Interactive Recipe Workbench, GPU/CU burn estimator, and tray demo (source in [`site/index.html`](site/index.html), deployed via `.github/workflows/pages.yml`) |
+| [Security Policy](SECURITY.md) | Threat model, built-in loopback/CSRF/auth defenses, and private vulnerability disclosure |
+| [Contributing](CONTRIBUTING.md) & [Changelog](CHANGELOG.md) | Local dev workflow, test commands, PR guidelines, and release notes |
 | [GitHub Repository](https://github.com/stdevMac/colab-forge) | Source code, issues, and release history |

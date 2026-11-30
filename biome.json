@@ -26,6 +26,7 @@
       "coverage",
       "runs",
       "outputs",
+      "videos",
       ".vite",
       ".claude",
       "app/payload",

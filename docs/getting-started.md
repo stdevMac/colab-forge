@@ -31,6 +31,8 @@ colab usage
 Clone the repo, build the TypeScript daemon and React 19 Web Studio, and run the environment check:
 
 ```bash
+git clone https://github.com/stdevMac/colab-forge.git
+cd colab-forge
 pnpm install
 pnpm build
 node dist/src/cli.js doctor

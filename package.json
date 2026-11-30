@@ -2,7 +2,16 @@
   "name": "colab-forge",
   "version": "0.1.0",
   "description": "Local-first on-demand GPU orchestration daemon, CLI, Streamable HTTP MCP server, and OpenAI gateway on Google Colab CLI.",
+  "author": "colab-forge contributors",
   "license": "Apache-2.0",
+  "homepage": "https://stdevmac.github.io/colab-forge/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/stdevMac/colab-forge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/stdevMac/colab-forge/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=22"

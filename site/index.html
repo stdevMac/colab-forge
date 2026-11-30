@@ -17,6 +17,17 @@
       content="Turn Google Colab Pro GPUs into a loopback-only OpenAI gateway, 17-tool Streamable HTTP MCP server, LoRA training rig, Web Studio, and Tauri v2 tray app."
     />
     <meta property="og:url" content="https://stdevmac.github.io/colab-forge/" />
+    <meta property="og:image" content="https://stdevmac.github.io/colab-forge/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="colab-forge — Colab GPUs on localhost" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="colab-forge — Local-first GPU orchestration on Google Colab" />
+    <meta
+      name="twitter:description"
+      content="Turn Google Colab Pro GPUs into a loopback-only OpenAI gateway, 17-tool Streamable HTTP MCP server, LoRA training rig, Web Studio, and Tauri v2 tray app."
+    />
+    <meta name="twitter:image" content="https://stdevmac.github.io/colab-forge/og-image.png" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -795,14 +806,14 @@
               <div class="qs-step">
                 <div class="qs-step-meta">
                   <span class="qs-num mono">2</span>
-                  <span>Build colab-forge &amp; run environment doctor</span>
+                  <span>Clone, build colab-forge &amp; run environment doctor</span>
                 </div>
                 <div class="cmd-box">
-                  <code class="mono">pnpm install && pnpm build && node dist/src/cli.js doctor</code>
+                  <code class="mono">git clone https://github.com/stdevMac/colab-forge.git && cd colab-forge && pnpm install && pnpm build && node dist/src/cli.js doctor</code>
                   <button
                     type="button"
                     class="copy-btn-sm"
-                    data-copy="pnpm install && pnpm build && node dist/src/cli.js doctor"
+                    data-copy="git clone https://github.com/stdevMac/colab-forge.git && cd colab-forge && pnpm install && pnpm build && node dist/src/cli.js doctor"
                   >
                     <span class="copy-label">Copy</span>
                   </button>

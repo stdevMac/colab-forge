@@ -23,6 +23,7 @@ app/src-tauri/binaries/
 # Runtime outputs & state
 runs/
 outputs/
+videos/
 *.db
 *.db-*
 *.log

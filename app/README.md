@@ -91,6 +91,14 @@ Under `app/src-tauri/target/release/bundle/`:
 open "app/src-tauri/target/release/bundle/macos/Colab Forge.app"
 ```
 
+> **Downloading a pre-built macOS archive from GitHub Releases:** Release builds
+> are ad-hoc signed (not Apple-notarized). If macOS Gatekeeper blocks the app
+> after extracting it to `/Applications`, clear the quarantine attribute once:
+>
+> ```sh
+> xattr -dr com.apple.quarantine "/Applications/Colab Forge.app"
+> ```
+
 ### Running on Linux
 
 ```sh
