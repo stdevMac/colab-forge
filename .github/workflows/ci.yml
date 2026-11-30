@@ -72,6 +72,12 @@ jobs:
         with:
           workspaces: app/src-tauri -> target
 
+      - name: Prepare stub Tauri sidecar and payload for unit tests
+        run: |
+          mkdir -p app/src-tauri/binaries app/payload
+          touch app/src-tauri/binaries/node-x86_64-unknown-linux-gnu app/payload/.keep
+          chmod +x app/src-tauri/binaries/node-x86_64-unknown-linux-gnu
+
       - name: Run Tauri Rust unit tests
         run: cargo test --manifest-path app/src-tauri/Cargo.toml
 
