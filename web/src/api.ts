@@ -62,6 +62,8 @@ export interface SessionRecord {
   activeModel?: string;
   estimatedCuSpent: number;
   endpoint: string | null;
+  providerEndpoint?: string;
+  managedBy?: "daemon" | "imported";
   urls: Record<string, string>;
   stage?: SessionStage | string;
   error?: string;
@@ -637,6 +639,16 @@ export async function stopSession(name: string): Promise<{ stopped: boolean; nam
   });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as { stopped: boolean; name: string };
+}
+
+export async function syncColabSessions(): Promise<{ sessions: SessionRecord[] }> {
+  const res = await fetch("/api/sessions/sync", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as { sessions: SessionRecord[] };
 }
 
 export async function stopAllSessions(): Promise<{ stopped: string[] }> {

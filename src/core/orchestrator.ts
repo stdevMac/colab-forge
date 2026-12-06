@@ -130,15 +130,21 @@ export interface OrchestratorOptions {
 
 export interface EnsureServiceOptions {
   gpuPreferences?: GpuTier[];
+  highMem?: boolean;
   params?: Record<string, unknown>;
   idleTimeoutSec?: number;
   waitOnBusy?: boolean;
+  maxWaitMs?: number;
+  maxRounds?: number;
 }
 
 export interface SubmitJobOptions {
   gpuPreferences?: GpuTier[];
+  highMem?: boolean;
   keepAlive?: boolean;
   waitOnBusy?: boolean;
+  maxWaitMs?: number;
+  maxRounds?: number;
 }
 
 export interface JobEvent {
@@ -149,7 +155,7 @@ export interface JobEvent {
 }
 
 export interface StatusEvent {
-  type: "session_dead" | "session_stopped" | "orphans_updated";
+  type: "session_dead" | "session_stopped" | "orphans_updated" | "sessions_synced";
   timestamp: string;
   data: unknown;
 }
@@ -159,6 +165,9 @@ interface ManagedSession {
   tunnel?: TunnelHandle;
   bootReservedUntil?: number;
   activeConfigParams?: Record<string, unknown>;
+  adopted?: boolean;
+  providerEndpoint?: string;
+  wasServerOrphan?: boolean;
 }
 
 interface InFlightService {
@@ -182,6 +191,10 @@ const METRIC_PERSIST_INTERVAL_MS = 2_000;
 const ORPHAN_CACHE_TTL_MS = 15_000;
 const IN_FLIGHT_ABORT_WAIT_MS = 5_000;
 const BOOT_RESERVATION_MS = 2_000;
+const DEFAULT_SERVICE_PROVISION_MAX_WAIT_MS = 2 * 60 * 1000;
+const DEFAULT_SERVICE_PROVISION_MAX_ROUNDS = 3;
+const DEFAULT_JOB_PROVISION_MAX_WAIT_MS = 5 * 60 * 1000;
+const MAX_SSH_REPLACEMENT_ATTEMPTS = 1;
 const TERMINAL_JOB_STATES = new Set<JobState>(["completed", "failed", "cancelled"]);
 const SERVICE_CONFIG_PARAM_KEYS = [
   "model",
@@ -516,6 +529,8 @@ export class Orchestrator {
   private readonly sessions = new Map<string, ManagedSession>();
   private readonly inFlightServices = new Map<string, InFlightService>();
   private readonly inFlightJobSessions = new Set<string>();
+  private readonly pendingStopSessions = new Set<string>();
+  private readonly stoppingSessions = new Set<string>();
   private readonly jobPromises = new Map<string, Promise<JobRecord>>();
   private readonly jobAborts = new Map<string, AbortController>();
   private readonly jobEvents = new EventEmitter();
@@ -569,12 +584,12 @@ export class Orchestrator {
     }
 
     // Reconcile persisted sessions against live provider sessions:
-    // re-attach healthy live service sessions, prune dead ones so refreshOrphans() surfaces any ghosts.
+    // re-attach healthy live service sessions, adopt other live VMs into the session rack, and prune dead ones.
     await this.reconcilePersistedSessions().catch((err) => {
       this.logger.warn({ err: errorMessage(err) }, "failed to reconcile persisted sessions");
     });
 
-    await this.refreshOrphans(true).catch(() => undefined);
+    await this.syncProviderSessions(true).catch(() => undefined);
   }
 
   private async reconcilePersistedSessions(): Promise<void> {
@@ -601,9 +616,51 @@ export class Orchestrator {
         continue;
       }
 
+      const gpu = live.gpu ?? saved.gpu;
+
       if (saved.kind !== "service") {
-        // Interrupted job VMs are dropped from sessions.json so refreshOrphans() surfaces them cleanly.
-        await this.stateStore.deleteSession(saved.name).catch(() => undefined);
+        // Keep live job VMs controllable inside the session rack while preserving (or applying) idle auto-stop.
+        this.provider.adoptSession?.(saved.name, gpu);
+        const nowMs = Date.now();
+        const policyIdleSec = this.costGuard.getPolicy().defaultServiceIdleSec;
+        const resolvedIdleSec = saved.idleTimeoutSec > 0 ? saved.idleTimeoutSec : policyIdleSec;
+        const savedDeadlineMs = saved.idleDeadlineAt
+          ? Date.parse(saved.idleDeadlineAt)
+          : Number.NaN;
+        const resolvedDeadlineAt = Number.isFinite(savedDeadlineMs)
+          ? saved.idleDeadlineAt
+          : resolvedIdleSec > 0
+            ? new Date(nowMs + resolvedIdleSec * 1000).toISOString()
+            : undefined;
+        const adoptedRecord: SessionRecord = {
+          ...saved,
+          gpu,
+          status: "ready",
+          stage: saved.stage ?? "running",
+          localPort: 0,
+          idleTimeoutSec: resolvedIdleSec,
+          idleDeadlineAt: resolvedDeadlineAt,
+          endpoint: live.endpoint ?? saved.endpoint ?? null,
+          ...(live.endpoint ? { providerEndpoint: live.endpoint } : {}),
+          managedBy: "imported",
+        };
+        this.sessions.set(adoptedRecord.name, {
+          record: adoptedRecord,
+          adopted: true,
+          providerEndpoint: live.endpoint,
+          wasServerOrphan: live.orphaned === true,
+        });
+        await this.stateStore.saveSession(adoptedRecord).catch(() => undefined);
+        this.logger.info(
+          {
+            sessionName: adoptedRecord.name,
+            recipeId: adoptedRecord.recipeId,
+            gpu,
+            idleTimeoutSec: resolvedIdleSec,
+            idleDeadlineAt: resolvedDeadlineAt,
+          },
+          "Adopted live persisted Colab job session into active rack",
+        );
         continue;
       }
 
@@ -611,7 +668,6 @@ export class Orchestrator {
       const remotePort = saved.remotePort || recipe?.spec.remotePort || DEFAULT_REMOTE_PORT;
       const healthPath = recipe?.spec.healthPath ?? "/health";
       const normalizedHealthPath = healthPath.startsWith("/") ? healthPath : `/${healthPath}`;
-      const gpu = live.gpu ?? saved.gpu;
 
       let tunnel: TunnelHandle | undefined;
       try {
@@ -639,6 +695,8 @@ export class Orchestrator {
           localPort: tunnel.localPort,
           remotePort,
           endpoint: tunnel.url,
+          ...(live.endpoint ? { providerEndpoint: live.endpoint } : {}),
+          managedBy: "daemon",
           inFlightRequests: 0,
           urls: {
             base: tunnel.url,
@@ -648,6 +706,7 @@ export class Orchestrator {
         const managed: ManagedSession = {
           record: restored,
           tunnel,
+          providerEndpoint: live.endpoint,
           ...(restored.activeModel ? { activeConfigParams: { model: restored.activeModel } } : {}),
         };
         this.sessions.set(restored.name, managed);
@@ -660,10 +719,47 @@ export class Orchestrator {
         if (tunnel) {
           await tunnel.close().catch(() => undefined);
         }
-        await this.stateStore.deleteSession(saved.name).catch(() => undefined);
+        // Keep the live Colab VM controllable in the session rack while preserving its idle auto-stop deadline.
+        this.provider.adoptSession?.(saved.name, gpu);
+        const nowMs = Date.now();
+        const policyIdleSec = this.costGuard.getPolicy().defaultServiceIdleSec;
+        const resolvedIdleSec = saved.idleTimeoutSec > 0 ? saved.idleTimeoutSec : policyIdleSec;
+        const savedDeadlineMs = saved.idleDeadlineAt
+          ? Date.parse(saved.idleDeadlineAt)
+          : Number.NaN;
+        const resolvedDeadlineAt = Number.isFinite(savedDeadlineMs)
+          ? saved.idleDeadlineAt
+          : resolvedIdleSec > 0
+            ? new Date(nowMs + resolvedIdleSec * 1000).toISOString()
+            : undefined;
+        const adoptedRecord: SessionRecord = {
+          ...saved,
+          gpu,
+          status: "ready",
+          stage: "attached",
+          localPort: 0,
+          idleTimeoutSec: resolvedIdleSec,
+          idleDeadlineAt: resolvedDeadlineAt,
+          endpoint: live.endpoint ?? null,
+          ...(live.endpoint ? { providerEndpoint: live.endpoint } : {}),
+          managedBy: "imported",
+          urls: {},
+        };
+        this.sessions.set(adoptedRecord.name, {
+          record: adoptedRecord,
+          adopted: true,
+          providerEndpoint: live.endpoint,
+          wasServerOrphan: live.orphaned === true,
+        });
+        await this.stateStore.saveSession(adoptedRecord).catch(() => undefined);
         this.logger.warn(
-          { sessionName: saved.name, err: errorMessage(err) },
-          "Persisted session unreachable on restart; dropping to orphan tracking",
+          {
+            sessionName: saved.name,
+            idleTimeoutSec: resolvedIdleSec,
+            idleDeadlineAt: resolvedDeadlineAt,
+            err: errorMessage(err),
+          },
+          "Persisted service unreachable on restart; imported live VM into active rack with idle auto-stop preserved",
         );
       }
     }
@@ -727,44 +823,212 @@ export class Orchestrator {
     return this.cachedOrphans.map((o) => ({ ...o }));
   }
 
-  async refreshOrphans(force = false): Promise<OrphanSession[]> {
+  /**
+   * Synchronizes all live Google Colab runtimes directly into `this.sessions` so every
+   * active VM is first-class and controllable in the Live GPU Rack (never relegated to an
+   * "orphaned GPUs" warning banner).
+   */
+  async syncProviderSessions(force = false): Promise<SessionRecord[]> {
     const nowMs = Date.now();
     if (!force && nowMs - this.lastOrphansCheckedAtMs < ORPHAN_CACHE_TTL_MS) {
-      return this.getOrphans();
+      return this.listSessions();
     }
 
     if (!force && this.inFlightOrphans !== null) {
-      return this.inFlightOrphans.then((list) => list.map((o) => ({ ...o })));
+      await this.inFlightOrphans;
+      return this.listSessions();
     }
 
     const request = (async (): Promise<OrphanSession[]> => {
       const providerSessions = await this.provider.listSessions();
-      const trackedNames = new Set<string>(this.sessions.keys());
+      const inFlightNames = new Set<string>();
       for (const entry of this.inFlightServices.values()) {
-        trackedNames.add(entry.sessionName);
+        inFlightNames.add(entry.sessionName);
       }
       for (const jobSession of this.inFlightJobSessions) {
-        trackedNames.add(jobSession);
+        inFlightNames.add(jobSession);
+      }
+      for (const stoppingName of this.stoppingSessions) {
+        inFlightNames.add(stoppingName);
       }
 
-      const orphans: OrphanSession[] = [];
-      for (const s of providerSessions) {
-        const isTracked =
-          trackedNames.has(s.name) || (s.endpoint !== undefined && trackedNames.has(s.endpoint));
-        if (s.orphaned === true || !isTracked) {
-          orphans.push({
-            name: s.name,
-            ...(s.gpu ? { gpu: s.gpu } : {}),
-            status: s.status,
-            ...(s.endpoint ? { endpoint: s.endpoint } : {}),
-            ...(s.startedAt ? { startedAt: s.startedAt } : {}),
-          });
+      const persistedByName = new Map(
+        this.stateStore.listPersistedSessions().map((s) => [s.name, s]),
+      );
+      const latestJobBySession = new Map<string, JobRecord>();
+      for (const job of this.stateStore.listJobs()) {
+        if (job.sessionName && !latestJobBySession.has(job.sessionName)) {
+          latestJobBySession.set(job.sessionName, job);
         }
       }
 
-      this.cachedOrphans = orphans;
+      const liveKeys = new Set<string>();
+      for (const s of providerSessions) {
+        if (s.name) liveKeys.add(s.name);
+        if (s.endpoint) liveKeys.add(s.endpoint);
+      }
+
+      let changed = false;
+      const syncNowMs = Date.now();
+      const syncNowIso = new Date(syncNowMs).toISOString();
+
+      for (const s of providerSessions) {
+        const sessionName = s.name || s.endpoint;
+        if (!sessionName) continue;
+
+        if (
+          inFlightNames.has(sessionName) ||
+          (s.endpoint !== undefined && inFlightNames.has(s.endpoint))
+        ) {
+          continue;
+        }
+
+        const existing =
+          this.sessions.get(sessionName) ??
+          (s.endpoint ? this.findManagedByEndpoint(s.endpoint) : undefined);
+
+        if (existing) {
+          if (s.endpoint && !existing.providerEndpoint) {
+            existing.providerEndpoint = s.endpoint;
+            existing.record.providerEndpoint = s.endpoint;
+          }
+          if (s.gpu && existing.record.gpu !== s.gpu) {
+            existing.record.gpu = s.gpu;
+          }
+          // Deduplicate any adopted shadow entry created under the raw Colab endpoint
+          // while this managed session was still provisioning.
+          if (s.endpoint && s.endpoint !== existing.record.name) {
+            const shadow = this.sessions.get(s.endpoint);
+            if (shadow?.adopted) {
+              this.sessions.delete(s.endpoint);
+              await this.stateStore.deleteSession(s.endpoint).catch(() => undefined);
+              changed = true;
+            }
+          }
+          continue;
+        }
+
+        // Avoid importing brand-new untracked `[?]` server assignments during the brief
+        // window where our own `colab start` has allocated an endpoint on Colab but has
+        // not yet written its `cf-*` alias to `sessions.json`.
+        if (s.orphaned && inFlightNames.size > 0) {
+          continue;
+        }
+
+        const saved = persistedByName.get(sessionName);
+        const matchingJob = latestJobBySession.get(sessionName);
+        const gpu: GpuTier = s.gpu ?? saved?.gpu ?? matchingJob?.gpu ?? "CPU";
+        const recipeId = saved?.recipeId ?? matchingJob?.recipeId ?? "colab-runtime";
+        const kind = saved?.kind ?? (matchingJob ? "job" : "service");
+        const startedAt = saved?.startedAt ?? s.startedAt ?? matchingJob?.startedAt ?? syncNowIso;
+        const stage = s.orphaned
+          ? "attached"
+          : matchingJob && !TERMINAL_JOB_STATES.has(matchingJob.state)
+            ? "running"
+            : (saved?.stage ?? "attached");
+
+        if (!s.orphaned) {
+          this.provider.adoptSession?.(sessionName, gpu);
+        }
+
+        const isPendingStop = this.pendingStopSessions.has(sessionName);
+        const isColabForgeManaged =
+          isPendingStop || saved !== undefined || sessionName.startsWith("cf-");
+        const policyIdleSec = this.costGuard.getPolicy().defaultServiceIdleSec;
+        let idleTimeoutSec = 0;
+        let idleDeadlineAt: string | undefined;
+        if (isPendingStop) {
+          idleTimeoutSec = Math.max(1, saved?.idleTimeoutSec || policyIdleSec);
+          idleDeadlineAt = syncNowIso;
+        } else if (isColabForgeManaged) {
+          idleTimeoutSec = saved && saved.idleTimeoutSec > 0 ? saved.idleTimeoutSec : policyIdleSec;
+          const savedDeadlineMs = saved?.idleDeadlineAt
+            ? Date.parse(saved.idleDeadlineAt)
+            : Number.NaN;
+          idleDeadlineAt = Number.isFinite(savedDeadlineMs)
+            ? saved!.idleDeadlineAt
+            : idleTimeoutSec > 0
+              ? new Date(syncNowMs + idleTimeoutSec * 1000).toISOString()
+              : undefined;
+        }
+
+        const record: SessionRecord = {
+          name: sessionName,
+          recipeId,
+          kind,
+          gpu,
+          status: "ready",
+          stage,
+          localPort: 0,
+          remotePort: saved?.remotePort ?? DEFAULT_REMOTE_PORT,
+          startedAt,
+          lastActivityAt: saved?.lastActivityAt ?? syncNowIso,
+          idleTimeoutSec,
+          ...(idleDeadlineAt ? { idleDeadlineAt } : {}),
+          estimatedCuSpent: this.costGuard.estimateSessionCu(gpu, startedAt, syncNowMs),
+          endpoint: s.endpoint ?? saved?.endpoint ?? null,
+          ...(s.endpoint ? { providerEndpoint: s.endpoint } : {}),
+          managedBy: "imported",
+          urls: saved?.urls ?? {},
+          ...(saved?.activeModel ? { activeModel: saved.activeModel } : {}),
+        };
+
+        this.sessions.set(sessionName, {
+          record,
+          adopted: true,
+          providerEndpoint: s.endpoint,
+          wasServerOrphan: s.orphaned === true,
+        });
+        changed = true;
+        this.logger.info(
+          { sessionName, recipeId, gpu, endpoint: s.endpoint },
+          "Synced live Colab runtime into active session rack",
+        );
+      }
+
+      // Prune adopted sessions that are no longer live on Google Colab or that duplicate
+      // a daemon-managed session's providerEndpoint.
+      const managedEndpoints = new Set<string>();
+      for (const managed of this.sessions.values()) {
+        if (!managed.adopted && managed.providerEndpoint) {
+          managedEndpoints.add(managed.providerEndpoint);
+        }
+      }
+      for (const [name, managed] of [...this.sessions.entries()]) {
+        if (!managed.adopted) continue;
+        const duplicatesManaged =
+          managedEndpoints.has(name) ||
+          (managed.providerEndpoint !== undefined &&
+            managedEndpoints.has(managed.providerEndpoint));
+        const stillLive =
+          liveKeys.has(name) ||
+          (managed.providerEndpoint !== undefined && liveKeys.has(managed.providerEndpoint));
+        if (!stillLive || duplicatesManaged) {
+          this.pendingStopSessions.delete(name);
+          this.sessions.delete(name);
+          await this.stateStore.deleteSession(name).catch(() => undefined);
+          if (!duplicatesManaged) {
+            this.emitStatusEvent("session_stopped", { sessionName: name });
+          }
+          changed = true;
+        }
+      }
+
+      // Clear pending-stop entries once Google Colab confirms the runtime is gone.
+      for (const pendingName of [...this.pendingStopSessions]) {
+        if (!liveKeys.has(pendingName) && !this.stoppingSessions.has(pendingName)) {
+          this.pendingStopSessions.delete(pendingName);
+        }
+      }
+
+      this.cachedOrphans = [];
       this.lastOrphansCheckedAtMs = Date.now();
-      return this.getOrphans();
+      if (changed) {
+        this.emitStatusEvent("sessions_synced", {
+          sessionsCount: this.sessions.size,
+        });
+      }
+      return [];
     })().finally(() => {
       if (this.inFlightOrphans === request) {
         this.inFlightOrphans = null;
@@ -772,20 +1036,30 @@ export class Orchestrator {
     });
 
     this.inFlightOrphans = request;
-    return request;
+    await request;
+    return this.listSessions();
+  }
+
+  async refreshOrphans(force = false): Promise<OrphanSession[]> {
+    await this.syncProviderSessions(force);
+    return this.getOrphans();
   }
 
   async stopOrphan(endpointOrName: string): Promise<void> {
+    const managed = this.findManagedSession(endpointOrName);
+    if (managed) {
+      await this.stopSession(managed.record.name);
+      return;
+    }
+
     if (this.provider.stopOrphan) {
       await this.provider.stopOrphan(endpointOrName);
     } else {
       await this.provider.stop(endpointOrName);
     }
-    this.cachedOrphans = this.cachedOrphans.filter(
-      (o) => o.endpoint !== endpointOrName && o.name !== endpointOrName,
-    );
+    this.cachedOrphans = [];
     this.costGuard.invalidateUsageCache();
-    await this.refreshOrphans(true).catch(() => undefined);
+    await this.syncProviderSessions(true).catch(() => undefined);
     this.emitStatusEvent("orphans_updated", { orphans: this.getOrphans() });
   }
 
@@ -816,22 +1090,70 @@ export class Orchestrator {
       500,
       Math.max(1, Number.isFinite(lines) ? Math.trunc(lines) : 120),
     );
-    const script = `tail -n ${clampedLines + 1} /tmp/colab_forge_worker.log 2>/dev/null || true`;
-    const res = await this.provider.runRemoteScript(managed.record.name, script, {
-      timeoutMs: 12_000,
-    });
 
-    const raw = res.stdout.replace(/\r?\n$/, "");
-    const splitLines = raw.length > 0 ? raw.split(/\r?\n/) : [];
-    const truncated = splitLines.length > clampedLines;
-    const kept = truncated ? splitLines.slice(-clampedLines) : splitLines;
-    const redactedLines = kept.map((line) => this.redactText(line));
-
-    return {
-      sessionName: managed.record.name,
-      lines: redactedLines,
-      truncated,
+    const buildFallbackLogs = (reason?: string): SessionLogsResult => {
+      const matchingJob = this.stateStore
+        .listJobs()
+        .find((j) => j.sessionName === managed.record.name);
+      if (matchingJob?.logs && matchingJob.logs.length > 0) {
+        const sliced = matchingJob.logs.slice(-clampedLines);
+        return {
+          sessionName: managed.record.name,
+          lines: sliced.map((entry) =>
+            this.redactText(`[${entry.timestamp}] [${entry.stream}] ${entry.line}`),
+          ),
+          truncated: matchingJob.logs.length > clampedLines,
+        };
+      }
+      const infoLines = [
+        `Session: ${managed.record.name} (${managed.record.gpu})`,
+        ...(managed.providerEndpoint ? [`Endpoint: ${managed.providerEndpoint}`] : []),
+        `Status: ${managed.record.stage ?? managed.record.status} (${managed.record.managedBy ?? "daemon"})`,
+        ...(reason ? [`Note: ${this.redactText(reason)}`] : []),
+      ];
+      return {
+        sessionName: managed.record.name,
+        lines: infoLines,
+        truncated: false,
+      };
     };
+
+    if (managed.wasServerOrphan) {
+      return buildFallbackLogs(
+        "Imported directly from Google Colab; SSH worker logs are unavailable for untitled server assignments, but you can stop this runtime from the GPU Rack.",
+      );
+    }
+
+    const script = managed.adopted
+      ? `if [ -s /tmp/colab_forge_worker.log ]; then tail -n ${clampedLines + 1} /tmp/colab_forge_worker.log; else nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total --format=csv,noheader 2>/dev/null || true; ps -eo pid,pcpu,pmem,etime,cmd --sort=-pcpu 2>/dev/null | head -n 20 || true; fi`
+      : `tail -n ${clampedLines + 1} /tmp/colab_forge_worker.log 2>/dev/null || true`;
+
+    try {
+      const res = await this.provider.runRemoteScript(managed.record.name, script, {
+        timeoutMs: 12_000,
+      });
+
+      const raw = res.stdout.replace(/\r?\n$/, "");
+      const splitLines = raw.length > 0 ? raw.split(/\r?\n/) : [];
+      const truncated = splitLines.length > clampedLines;
+      const kept = truncated ? splitLines.slice(-clampedLines) : splitLines;
+      const redactedLines = kept.map((line) => this.redactText(line));
+
+      if (redactedLines.length === 0 && managed.adopted) {
+        return buildFallbackLogs("No remote worker log output yet.");
+      }
+
+      return {
+        sessionName: managed.record.name,
+        lines: redactedLines,
+        truncated,
+      };
+    } catch (err) {
+      if (managed.adopted) {
+        return buildFallbackLogs(`Could not stream remote SSH logs: ${errorMessage(err)}`);
+      }
+      throw err;
+    }
   }
 
   async listJobArtifacts(jobId: string): Promise<JobArtifactsResult> {
@@ -1062,7 +1384,27 @@ export class Orchestrator {
       const mismatchInfo = this.checkServiceConfigMismatch(recipe, existing.record, opts, existing);
 
       if (!overCap && !mismatchInfo.mismatch) {
-        this.touchSession(existing.record.name);
+        if (opts.idleTimeoutSec !== undefined) {
+          const nowMs = Date.now();
+          existing.record.idleTimeoutSec = opts.idleTimeoutSec;
+          existing.record.lastActivityAt = new Date(nowMs).toISOString();
+          existing.record.idleDeadlineAt =
+            opts.idleTimeoutSec > 0
+              ? new Date(nowMs + opts.idleTimeoutSec * 1000).toISOString()
+              : undefined;
+          void this.stateStore.saveSession(this.snapshotSession(existing)).catch(() => undefined);
+          if (existing.record.localPort > 0 && opts.idleTimeoutSec > 0) {
+            const extendUntilEpochSec = Math.ceil((nowMs + opts.idleTimeoutSec * 1000) / 1000);
+            void fetch(`http://127.0.0.1:${existing.record.localPort}/_watchdog/touch`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ extendUntilEpochSec }),
+              signal: AbortSignal.timeout(2_000),
+            }).catch(() => undefined);
+          }
+        } else {
+          this.touchSession(existing.record.name);
+        }
         return this.snapshotSession(existing);
       }
 
@@ -1306,6 +1648,9 @@ export class Orchestrator {
     const maxDeadlineMs = nowMs + MAX_EXTEND_HORIZON_SEC * 1000;
     const nextDeadlineMs = Math.min(maxDeadlineMs, baseDeadlineMs + increment * 1000);
     const extendUntilEpochSec = Math.ceil(nextDeadlineMs / 1000);
+    if (managed.record.idleTimeoutSec <= 0 && increment > 0) {
+      managed.record.idleTimeoutSec = increment;
+    }
     managed.record.idleDeadlineAt = new Date(nextDeadlineMs).toISOString();
     managed.record.lastActivityAt = new Date(nowMs).toISOString();
     void this.stateStore.saveSession(this.snapshotSession(managed)).catch(() => undefined);
@@ -1345,6 +1690,14 @@ export class Orchestrator {
     if (!managed) return false;
 
     const sessionName = managed.record.name;
+    const targetEndpoint = managed.providerEndpoint ?? sessionName;
+    const isAdopted = managed.adopted === true;
+    const wasServerOrphan = managed.wasServerOrphan === true;
+    const shouldRetryStopOnFailure =
+      !isAdopted ||
+      managed.record.idleTimeoutSec > 0 ||
+      Boolean(managed.record.idleDeadlineAt) ||
+      this.pendingStopSessions.has(sessionName);
     managed.record.status = "stopping";
     managed.record.stage = "stopping";
 
@@ -1357,17 +1710,41 @@ export class Orchestrator {
 
     let stopFailed = false;
     try {
-      await this.provider.stop(sessionName);
+      if (wasServerOrphan && this.provider.stopOrphan) {
+        await this.provider.stopOrphan(targetEndpoint);
+      } else {
+        try {
+          await this.provider.stop(sessionName);
+        } catch (primaryErr) {
+          if (isAdopted && this.provider.stopOrphan) {
+            await this.provider.stopOrphan(targetEndpoint);
+          } else {
+            throw primaryErr;
+          }
+        }
+      }
     } catch (err) {
       stopFailed = true;
+      if (shouldRetryStopOnFailure) {
+        this.pendingStopSessions.add(sessionName);
+      }
       this.sessions.delete(sessionName);
       await this.stateStore.deleteSession(sessionName).catch(() => undefined);
       this.costGuard.invalidateUsageCache();
-      await this.refreshOrphans(true).catch(() => undefined);
+      // Immediately re-sync with Google Colab so if the VM is still alive it stays controllable and queued for retry.
+      await this.syncProviderSessions(true).catch(() => undefined);
       throw err;
     } finally {
       if (!stopFailed) {
+        this.pendingStopSessions.delete(sessionName);
         this.sessions.delete(sessionName);
+        if (managed.providerEndpoint && managed.providerEndpoint !== sessionName) {
+          const shadow = this.sessions.get(managed.providerEndpoint);
+          if (shadow?.adopted) {
+            this.sessions.delete(managed.providerEndpoint);
+            await this.stateStore.deleteSession(managed.providerEndpoint).catch(() => undefined);
+          }
+        }
         await this.stateStore.deleteSession(sessionName).catch(() => undefined);
         this.costGuard.invalidateUsageCache();
       }
@@ -1396,7 +1773,7 @@ export class Orchestrator {
             { sessionName: entry.sessionName, err: errorMessage(err) },
             "failed to stop aborted in-flight session",
           );
-          await this.refreshOrphans(true).catch(() => undefined);
+          await this.syncProviderSessions(true).catch(() => undefined);
         });
         this.costGuard.invalidateUsageCache();
       }
@@ -1407,7 +1784,7 @@ export class Orchestrator {
   }
 
   async stopAllSessions(opts: { includeOrphans?: boolean } = {}): Promise<string[]> {
-    const includeOrphans = opts.includeOrphans ?? true;
+    const includeAdopted = opts.includeOrphans ?? true;
 
     for (const controller of this.jobAborts.values()) {
       controller.abort(new Error("All sessions stopped"));
@@ -1424,11 +1801,18 @@ export class Orchestrator {
       ]);
     }
 
+    if (includeAdopted) {
+      await this.syncProviderSessions(true).catch(() => undefined);
+    }
+
     const stopped: string[] = [];
     const stoppedSet = new Set<string>();
 
-    const names = [...this.sessions.keys()];
-    for (const name of names) {
+    const entries = [...this.sessions.entries()];
+    for (const [name, managed] of entries) {
+      if (!includeAdopted && managed.adopted && !this.pendingStopSessions.has(name)) {
+        continue;
+      }
       const didStop = await this.stopSession(name).catch((err) => {
         this.logger.warn({ sessionName: name, err: errorMessage(err) }, "failed to stop session");
         return false;
@@ -1454,25 +1838,6 @@ export class Orchestrator {
       }
     }
 
-    if (includeOrphans) {
-      await this.refreshOrphans(true).catch(() => undefined);
-      const orphans = this.getOrphans();
-      for (const orphan of orphans) {
-        const target = orphan.endpoint ?? orphan.name;
-        if (stoppedSet.has(target)) continue;
-        try {
-          await this.stopOrphan(target);
-          stopped.push(target);
-          stoppedSet.add(target);
-        } catch (err) {
-          this.logger.warn(
-            { orphan: target, err: errorMessage(err) },
-            "failed to stop orphan session",
-          );
-        }
-      }
-    }
-
     return stopped;
   }
 
@@ -1486,12 +1851,20 @@ export class Orchestrator {
     }
     this.idleCheckInFlight = true;
     try {
+      if (this.pendingStopSessions.size > 0) {
+        await this.syncProviderSessions(true).catch(() => undefined);
+      }
+
       const stopped: string[] = [];
       const entries = [...this.sessions.values()];
 
       for (const managed of entries) {
         const { record } = managed;
-        if (record.status === "stopping" || record.status === "stopped") {
+        if (
+          record.status === "stopping" ||
+          record.status === "stopped" ||
+          this.stoppingSessions.has(record.name)
+        ) {
           continue;
         }
 
@@ -1501,25 +1874,46 @@ export class Orchestrator {
           nowMs,
         );
 
-        const lastActivityMs = Date.parse(record.lastActivityAt);
-        const deadlineMs = record.idleDeadlineAt
+        const isPendingStop = this.pendingStopSessions.has(record.name);
+        const explicitDeadlineMs = record.idleDeadlineAt
           ? Date.parse(record.idleDeadlineAt)
+          : Number.NaN;
+        const hasExplicitDeadline = Number.isFinite(explicitDeadlineMs);
+
+        // External imported Colab runtimes stay under explicit user control unless an idle timeout or deadline was configured.
+        if (
+          managed.adopted &&
+          record.idleTimeoutSec <= 0 &&
+          !hasExplicitDeadline &&
+          !isPendingStop
+        ) {
+          continue;
+        }
+
+        const lastActivityMs = Date.parse(record.lastActivityAt);
+        const deadlineMs = hasExplicitDeadline
+          ? explicitDeadlineMs
           : Number.isFinite(lastActivityMs)
             ? lastActivityMs + record.idleTimeoutSec * 1000
             : Number.NaN;
         const hasInFlightRequests = (record.inFlightRequests ?? 0) > 0;
 
         const isIdleExpired =
-          !hasInFlightRequests &&
-          record.status === "ready" &&
-          record.idleTimeoutSec > 0 &&
-          Number.isFinite(deadlineMs) &&
-          nowMs >= deadlineMs;
+          isPendingStop ||
+          (!hasInFlightRequests &&
+            record.status === "ready" &&
+            (record.idleTimeoutSec > 0 || hasExplicitDeadline) &&
+            Number.isFinite(deadlineMs) &&
+            nowMs >= deadlineMs);
 
-        const isOverCap = this.costGuard.isSessionOverCap(record, nowMs);
+        const isOverCap = !managed.adopted && this.costGuard.isSessionOverCap(record, nowMs);
 
         if (isIdleExpired || isOverCap) {
-          const reason = isOverCap ? "maxSessionCu cap reached" : "idle timeout exceeded";
+          const reason = isPendingStop
+            ? "retrying failed stop"
+            : isOverCap
+              ? "maxSessionCu cap reached"
+              : "idle timeout exceeded";
           this.logger.info(
             {
               sessionName: record.name,
@@ -1552,7 +1946,7 @@ export class Orchestrator {
         }
       }
 
-      await this.refreshOrphans(false).catch(() => undefined);
+      await this.syncProviderSessions(false).catch(() => undefined);
 
       return stopped;
     } finally {
@@ -1601,9 +1995,9 @@ export class Orchestrator {
   }
 
   async getStatus(meta?: { port?: number; version?: string }): Promise<DaemonStatus> {
+    await this.syncProviderSessions(false).catch(() => undefined);
     const sessions = this.listSessions();
     const jobs = this.stateStore.listJobSummaries(50);
-    await this.refreshOrphans(false).catch(() => undefined);
     const orphans = this.getOrphans();
 
     let usage: AccountUsage;
@@ -1635,6 +2029,7 @@ export class Orchestrator {
   }
 
   async getTraySummary(): Promise<TraySummary> {
+    await this.syncProviderSessions(false).catch(() => undefined);
     const sessions = this.listSessions();
     const activeSessionsCount = sessions.filter(
       (s) => s.status === "ready" || s.status === "provisioning" || s.status === "bootstrapping",
@@ -1771,91 +2166,148 @@ export class Orchestrator {
 
     try {
       provisionAttempted = true;
+      const serviceWaitOnBusy = opts.waitOnBusy ?? true;
+      const serviceMaxWaitMs = opts.maxWaitMs ?? DEFAULT_SERVICE_PROVISION_MAX_WAIT_MS;
+      const serviceMaxRounds = opts.maxRounds ?? DEFAULT_SERVICE_PROVISION_MAX_ROUNDS;
+
+      const provisionServiceVm = async (): Promise<ProvisionResult> => {
+        try {
+          return await this.provider.provision(sessionName, gpuPreferences, {
+            ...(opts.highMem !== undefined ? { highMem: opts.highMem } : {}),
+            waitOnBusy: serviceWaitOnBusy,
+            maxWaitMs: serviceMaxWaitMs,
+            maxRounds: serviceMaxRounds,
+            signal,
+          });
+        } catch (provErr) {
+          if (
+            provErr instanceof ProviderError &&
+            provErr.code === "GPU_UNAVAILABLE" &&
+            gpuFilterResult.filteredOut.length > 0 &&
+            modelForGpuFilter
+          ) {
+            throw new ProviderError(
+              `No compatible GPU (${gpuPreferences.join(", ")}) is currently available on Colab for ${modelForGpuFilter}. Retry shortly or switch to a T4-compatible model.`,
+              {
+                code: "GPU_UNAVAILABLE",
+                httpStatus: provErr.httpStatus,
+                retryable: true,
+                cause: provErr,
+              },
+            );
+          }
+          throw provErr;
+        }
+      };
+
       let prov: ProvisionResult;
       try {
-        prov = await this.provider.provision(sessionName, gpuPreferences, {
-          waitOnBusy: opts.waitOnBusy,
-          signal,
-        });
-      } catch (provErr) {
-        if (
-          provErr instanceof ProviderError &&
-          provErr.code === "GPU_UNAVAILABLE" &&
-          gpuFilterResult.filteredOut.length > 0 &&
-          modelForGpuFilter
-        ) {
-          throw new ProviderError(
-            `No compatible GPU (${gpuPreferences.join(", ")}) is currently available on Colab for ${modelForGpuFilter}. Retry shortly or switch to a T4-compatible model.`,
-            {
-              code: "GPU_UNAVAILABLE",
-              httpStatus: provErr.httpStatus,
-              retryable: true,
-              cause: provErr,
-            },
-          );
-        }
-        throw provErr;
+        prov = await provisionServiceVm();
       } finally {
         reservation.release();
       }
       provisioned = true;
-      record.gpu = prov.gpu;
-      record.startedAt = prov.provisionedAt;
-      const resolvedConfig = computeServiceConfig(recipe, validatedParams, prov.vramGb);
-      if (resolvedConfig.activeModel) {
-        record.activeModel = resolvedConfig.activeModel;
-      }
-      record.configKey = resolvedConfig.configKey;
-      managed.activeConfigParams = resolvedConfig.activeConfigParams;
-      this.bumpSessionActivity(record, Date.now());
-      record.status = "bootstrapping";
-      record.stage = "bootstrapping";
 
-      const env = await this.buildRecipeEnv(recipe, validatedParams);
-      envSecrets = Object.values(env);
-      const ctx: RecipeBuildContext = {
-        sessionName,
-        gpu: prov.gpu,
-        vramGb: prov.vramGb,
-        remotePort,
-        idleTimeoutSec,
-        remoteWorkDir: `/content/colab-forge/${sessionName}`,
-        remoteOutputDir: recipe.remoteOutputDir ?? "/content/output",
-        env,
-      };
-
-      const uploads = recipe.getUploadSpecs?.(validatedParams, ctx) ?? [];
-      for (const upload of uploads) {
-        if (signal.aborted) {
-          throw new ProviderError("Service startup cancelled", {
-            code: "CANCELLED",
-            retryable: false,
-          });
+      for (let vmAttempt = 0; vmAttempt <= MAX_SSH_REPLACEMENT_ATTEMPTS; vmAttempt += 1) {
+        record.gpu = prov.gpu;
+        record.startedAt = prov.provisionedAt;
+        const resolvedConfig = computeServiceConfig(recipe, validatedParams, prov.vramGb);
+        if (resolvedConfig.activeModel) {
+          record.activeModel = resolvedConfig.activeModel;
         }
-        await this.provider.uploadPath(sessionName, upload.localPath, upload.remotePath);
-      }
+        record.configKey = resolvedConfig.configKey;
+        managed.activeConfigParams = resolvedConfig.activeConfigParams;
+        this.bumpSessionActivity(record, Date.now());
+        record.status = "bootstrapping";
+        record.stage = "bootstrapping";
 
-      const bootstrapScript = recipe.buildBootstrapScript(validatedParams, ctx);
-      const runScript = recipe.buildRunScript(validatedParams, ctx);
-      const combinedBootScript = [bootstrapScript, runScript]
-        .filter((s) => s.trim().length > 0)
-        .join("\n\n");
-
-      if (combinedBootScript.length > 0) {
-        record.stage = "starting-worker";
-        const bootRes = await this.runWorkerStartupScript(
+        const env = await this.buildRecipeEnv(recipe, validatedParams);
+        envSecrets = Object.values(env);
+        const ctx: RecipeBuildContext = {
           sessionName,
-          combinedBootScript,
-          signal,
+          gpu: prov.gpu,
+          vramGb: prov.vramGb,
+          remotePort,
+          idleTimeoutSec,
+          remoteWorkDir: `/content/colab-forge/${sessionName}`,
+          remoteOutputDir: recipe.remoteOutputDir ?? "/content/output",
           env,
-        );
-        if (bootRes.exitCode !== 0) {
-          throw new Error(
-            this.redactText(
-              `Worker startup failed for ${recipe.spec.id} (exit ${bootRes.exitCode}): ${bootRes.stderr || bootRes.stdout}`,
-              envSecrets,
-            ),
+        };
+
+        try {
+          const uploads = recipe.getUploadSpecs?.(validatedParams, ctx) ?? [];
+          for (const upload of uploads) {
+            if (signal.aborted) {
+              throw new ProviderError("Service startup cancelled", {
+                code: "CANCELLED",
+                retryable: false,
+              });
+            }
+            await this.provider.uploadPath(sessionName, upload.localPath, upload.remotePath, {
+              signal,
+            });
+          }
+
+          const bootstrapScript = recipe.buildBootstrapScript(validatedParams, ctx);
+          const runScript = recipe.buildRunScript(validatedParams, ctx);
+          const combinedBootScript = [bootstrapScript, runScript]
+            .filter((s) => s.trim().length > 0)
+            .join("\n\n");
+
+          if (combinedBootScript.length > 0) {
+            record.stage = "starting-worker";
+            const bootRes = await this.runWorkerStartupScript(
+              sessionName,
+              combinedBootScript,
+              signal,
+              env,
+            );
+            if (bootRes.exitCode !== 0) {
+              const combinedOut = `${bootRes.stdout}\n${bootRes.stderr}`;
+              const isSshTransportDrop =
+                bootRes.exitCode === 255 &&
+                bootRes.stdout.trim().length === 0 &&
+                /connection closed|banner exchange|kex_exchange|timed out|502|429|websocket/i.test(
+                  combinedOut,
+                );
+              if (isSshTransportDrop) {
+                throw new ProviderError(
+                  this.redactText(
+                    `SSH transport failed during worker startup (exit 255): ${bootRes.stderr || bootRes.stdout}`,
+                    envSecrets,
+                  ),
+                  { code: "SSH_FAILED", retryable: true },
+                );
+              }
+              throw new Error(
+                this.redactText(
+                  `Worker startup failed for ${recipe.spec.id} (exit ${bootRes.exitCode}): ${bootRes.stderr || bootRes.stdout}`,
+                  envSecrets,
+                ),
+              );
+            }
+          }
+          break;
+        } catch (sshErr) {
+          const canReplaceVm =
+            vmAttempt < MAX_SSH_REPLACEMENT_ATTEMPTS &&
+            !signal.aborted &&
+            sshErr instanceof ProviderError &&
+            sshErr.code === "SSH_FAILED" &&
+            sshErr.retryable;
+          if (!canReplaceVm) {
+            throw sshErr;
+          }
+          this.logger.warn(
+            { sessionName, gpu: prov.gpu, err: errorMessage(sshErr) },
+            "Fresh Colab VM failed SSH bootstrap after retries; stopping unhealthy VM and re-provisioning replacement",
           );
+          await this.provider.stop(sessionName).catch(() => undefined);
+          provisioned = false;
+          record.status = "provisioning";
+          record.stage = "reprovisioning";
+          prov = await provisionServiceVm();
+          provisioned = true;
         }
       }
 
@@ -1934,14 +2386,26 @@ export class Orchestrator {
       }
       const redactedErr = this.redactError(finalErr, envSecrets);
       record.error = redactedErr.message;
+      let bootStopFailed = false;
       if (provisioned || (provisionAttempted && isAbortError(err, signal))) {
-        await this.provider.stop(sessionName).catch(async () => {
-          await this.refreshOrphans(true).catch(() => undefined);
-        });
+        try {
+          await this.provider.stop(sessionName);
+          this.pendingStopSessions.delete(sessionName);
+        } catch (stopErr) {
+          bootStopFailed = true;
+          this.pendingStopSessions.add(sessionName);
+          this.logger.warn(
+            { sessionName, err: errorMessage(stopErr) },
+            "failed to stop Colab VM after boot failure; scheduled for watchdog retry",
+          );
+        }
       }
       this.sessions.delete(sessionName);
       await this.stateStore.deleteSession(sessionName).catch(() => undefined);
       this.costGuard.invalidateUsageCache();
+      if (bootStopFailed) {
+        await this.syncProviderSessions(true).catch(() => undefined);
+      }
       throw redactedErr;
     }
   }
@@ -2022,6 +2486,7 @@ export class Orchestrator {
         "  fi",
         "  rm -f /tmp/colab_forge_worker.pid",
         "fi",
+        "rm -f /tmp/colab_forge_watchdog_deadline",
         "sleep 1",
         "set -e",
       ].join("\n");
@@ -2045,7 +2510,9 @@ export class Orchestrator {
             retryable: false,
           });
         }
-        await this.provider.uploadPath(sessionName, upload.localPath, upload.remotePath);
+        await this.provider.uploadPath(sessionName, upload.localPath, upload.remotePath, {
+          signal,
+        });
       }
 
       const bootstrapScript = recipe.buildBootstrapScript(validatedParams, ctx);
@@ -2471,38 +2938,51 @@ export class Orchestrator {
         startedAt: new Date().toISOString(),
       });
 
+      const jobWaitOnBusy = opts.waitOnBusy ?? true;
+      const jobMaxWaitMs = opts.maxWaitMs ?? DEFAULT_JOB_PROVISION_MAX_WAIT_MS;
+      const jobMaxRounds = opts.maxRounds;
+
+      const onProvisionProgress: NonNullable<
+        Parameters<ComputeProvider["provision"]>[2]
+      >["onProgress"] = (info) => {
+        if (info.type === "waiting") {
+          const waitSec = info.delayMs ? Math.max(1, Math.round(info.delayMs / 1000)) : 5;
+          appendLog(
+            "system",
+            `All candidate GPUs busy; waiting ${waitSec}s before retry round ${info.round}...`,
+          );
+        } else if (info.type === "rejected") {
+          appendLog(
+            "system",
+            `Colab rejected GPU ${info.gpu} (HTTP ${info.httpStatus ?? 400}); skipping tier and trying next fallback`,
+          );
+        } else if (info.type === "busy") {
+          appendLog(
+            "system",
+            `GPU ${info.gpu} unavailable (${info.reason ?? "HTTP 503"}); trying next fallback`,
+          );
+        } else {
+          appendLog("system", `Requesting Colab GPU ${info.gpu} (round ${info.round})...`);
+        }
+      };
+
+      const provisionJobVm = async (targetSessionName: string): Promise<ProvisionResult> =>
+        this.provider.provision(targetSessionName, gpuPreferences, {
+          ...(opts.highMem !== undefined ? { highMem: opts.highMem } : {}),
+          waitOnBusy: jobWaitOnBusy,
+          maxWaitMs: jobMaxWaitMs,
+          ...(jobMaxRounds !== undefined ? { maxRounds: jobMaxRounds } : {}),
+          signal,
+          onProgress: onProvisionProgress,
+        });
+
       provisionAttempted = true;
       try {
-        provisionResult = await this.provider.provision(sessionName, gpuPreferences, {
-          waitOnBusy: opts.waitOnBusy,
-          signal,
-        });
+        provisionResult = await provisionJobVm(sessionName);
       } finally {
         reservation.release();
       }
       provisioned = true;
-      job.gpu = provisionResult.gpu;
-
-      const sessionRecord: SessionRecord = {
-        name: sessionName,
-        recipeId: recipe.spec.id,
-        kind: "job",
-        gpu: provisionResult.gpu,
-        status: "ready",
-        localPort: 0,
-        remotePort: recipe.spec.remotePort ?? DEFAULT_REMOTE_PORT,
-        startedAt: provisionResult.provisionedAt,
-        lastActivityAt: provisionResult.provisionedAt,
-        idleTimeoutSec: 0,
-        estimatedCuSpent: 0,
-        endpoint: null,
-        urls: {},
-        stage: "running",
-      };
-      this.sessions.set(sessionName, { record: sessionRecord });
-      this.inFlightJobSessions.delete(sessionName);
-      await this.stateStore.saveSession(sessionRecord).catch(() => undefined);
-      this.costGuard.invalidateUsageCache();
 
       const env = await this.buildRecipeEnv(recipe, validatedParams);
       for (const val of Object.values(env)) {
@@ -2512,48 +2992,125 @@ export class Orchestrator {
       }
       const remoteWorkDir = `/content/colab-forge/jobs/${job.jobId}`;
       const remoteOutputDir = recipe.remoteOutputDir ?? "/content/output";
-      const ctx: RecipeBuildContext = {
-        sessionName,
-        jobId: job.jobId,
-        gpu: provisionResult.gpu,
-        vramGb: provisionResult.vramGb,
-        remotePort: recipe.spec.remotePort ?? DEFAULT_REMOTE_PORT,
-        idleTimeoutSec: 0,
-        remoteWorkDir,
-        remoteOutputDir,
-        env,
-      };
 
-      const uploads = recipe.getUploadSpecs?.(validatedParams, ctx) ?? [];
-      if (uploads.length > 0) {
-        await transition("uploading");
-        for (const upload of uploads) {
-          if (signal.aborted) {
-            throw new ProviderError("Job cancelled during upload", { code: "CANCELLED" });
-          }
-          appendLog("system", `Uploading ${upload.localPath} -> ${upload.remotePath}`);
-          await this.provider.uploadPath(sessionName, upload.localPath, upload.remotePath);
-        }
-      }
+      let sessionRecord!: SessionRecord;
+      let ctx!: RecipeBuildContext;
 
-      await transition("running");
+      for (let vmAttempt = 0; vmAttempt <= MAX_SSH_REPLACEMENT_ATTEMPTS; vmAttempt += 1) {
+        job.gpu = provisionResult.gpu;
+        appendLog("system", `Provisioned ${provisionResult.gpu} runtime (${sessionName})`);
 
-      const bootstrapScript = recipe.buildBootstrapScript(validatedParams, ctx);
-      if (bootstrapScript.trim().length > 0) {
-        appendLog("system", "Running bootstrap script");
-        const bootRes = await this.provider.runRemoteScript(sessionName, bootstrapScript, {
-          signal,
+        sessionRecord = {
+          name: sessionName,
+          recipeId: recipe.spec.id,
+          kind: "job",
+          gpu: provisionResult.gpu,
+          status: "ready",
+          localPort: 0,
+          remotePort: recipe.spec.remotePort ?? DEFAULT_REMOTE_PORT,
+          startedAt: provisionResult.provisionedAt,
+          lastActivityAt: provisionResult.provisionedAt,
+          idleTimeoutSec: 0,
+          estimatedCuSpent: 0,
+          endpoint: null,
+          urls: {},
+          stage: "running",
+        };
+        this.sessions.set(sessionName, { record: sessionRecord });
+        this.inFlightJobSessions.delete(sessionName);
+        await this.stateStore.saveSession(sessionRecord).catch(() => undefined);
+        this.costGuard.invalidateUsageCache();
+
+        ctx = {
+          sessionName,
+          jobId: job.jobId,
+          gpu: provisionResult.gpu,
+          vramGb: provisionResult.vramGb,
+          remotePort: recipe.spec.remotePort ?? DEFAULT_REMOTE_PORT,
+          idleTimeoutSec: 0,
+          remoteWorkDir,
+          remoteOutputDir,
           env,
-          onStdout: (line) => appendLog("stdout", line),
-          onStderr: (line) => appendLog("stderr", line),
-        });
-        if (bootRes.exitCode !== 0) {
-          throw new Error(
-            this.redactText(
-              `Bootstrap script exited with code ${bootRes.exitCode}: ${bootRes.stderr || bootRes.stdout}`,
-              extraSecrets,
-            ),
+        };
+
+        try {
+          const uploads = recipe.getUploadSpecs?.(validatedParams, ctx) ?? [];
+          if (uploads.length > 0) {
+            await transition("uploading");
+            for (const upload of uploads) {
+              if (signal.aborted) {
+                throw new ProviderError("Job cancelled during upload", { code: "CANCELLED" });
+              }
+              appendLog("system", `Uploading ${upload.localPath} -> ${upload.remotePath}`);
+              await this.provider.uploadPath(sessionName, upload.localPath, upload.remotePath, {
+                signal,
+              });
+            }
+          }
+
+          await transition("running");
+
+          const bootstrapScript = recipe.buildBootstrapScript(validatedParams, ctx);
+          if (bootstrapScript.trim().length > 0) {
+            appendLog("system", "Running bootstrap script");
+            const bootRes = await this.provider.runRemoteScript(sessionName, bootstrapScript, {
+              signal,
+              env,
+              onStdout: (line) => appendLog("stdout", line),
+              onStderr: (line) => appendLog("stderr", line),
+            });
+            if (bootRes.exitCode !== 0) {
+              const bootCombined = `${bootRes.stdout}\n${bootRes.stderr}`;
+              const isSshDrop =
+                bootRes.exitCode === 255 &&
+                bootRes.stdout.trim().length === 0 &&
+                /connection closed|banner exchange|kex_exchange|timed out|502|429|websocket/i.test(
+                  bootCombined,
+                );
+              if (isSshDrop) {
+                throw new ProviderError(
+                  this.redactText(
+                    `SSH transport failed during bootstrap (exit 255): ${bootRes.stderr || bootRes.stdout}`,
+                    extraSecrets,
+                  ),
+                  { code: "SSH_FAILED", retryable: true },
+                );
+              }
+              throw new Error(
+                this.redactText(
+                  `Bootstrap script exited with code ${bootRes.exitCode}: ${bootRes.stderr || bootRes.stdout}`,
+                  extraSecrets,
+                ),
+              );
+            }
+          }
+          break;
+        } catch (sshErr) {
+          const canReplaceVm =
+            vmAttempt < MAX_SSH_REPLACEMENT_ATTEMPTS &&
+            !signal.aborted &&
+            sshErr instanceof ProviderError &&
+            sshErr.code === "SSH_FAILED" &&
+            sshErr.retryable;
+          if (!canReplaceVm) {
+            throw sshErr;
+          }
+          appendLog(
+            "system",
+            `SSH failed on freshly provisioned ${provisionResult.gpu} runtime (${sessionName}); stopping unhealthy VM and provisioning a replacement...`,
           );
+          await this.provider.stop(sessionName).catch(() => undefined);
+          this.sessions.delete(sessionName);
+          await this.stateStore.deleteSession(sessionName).catch(() => undefined);
+          this.costGuard.invalidateUsageCache();
+          provisioned = false;
+
+          const replacementName = `cf-job-${job.jobId.slice(-8).toLowerCase()}-r${vmAttempt + 2}`;
+          sessionName = replacementName;
+          this.inFlightJobSessions.add(sessionName);
+          await transition("provisioning", { sessionName });
+          provisionResult = await provisionJobVm(sessionName);
+          provisioned = true;
         }
       }
 
@@ -2621,7 +3178,7 @@ export class Orchestrator {
       const localOutputDir = path.join(job.artifactsDir, "output");
       await mkdir(localOutputDir, { recursive: true });
       appendLog("system", `Downloading ${remoteOutputDir} -> ${localOutputDir}`);
-      await this.provider.downloadPath(sessionName, remoteOutputDir, localOutputDir);
+      await this.provider.downloadPath(sessionName, remoteOutputDir, localOutputDir, { signal });
 
       const finishedAt = new Date().toISOString();
       const estimatedCuSpent = this.costGuard.estimateSessionCu(
@@ -2667,18 +3224,24 @@ export class Orchestrator {
       const shouldStop =
         sessionName && !opts.keepAlive && (provisioned || (provisionAttempted && signal.aborted));
       if (shouldStop && sessionName) {
+        let jobStopFailed = false;
         try {
           await this.provider.stop(sessionName);
+          this.pendingStopSessions.delete(sessionName);
         } catch (stopErr) {
+          jobStopFailed = true;
+          this.pendingStopSessions.add(sessionName);
           this.logger.warn(
             { sessionName, jobId: job.jobId, err: errorMessage(stopErr) },
-            "failed to stop job session during teardown",
+            "failed to stop job session during teardown; scheduled for watchdog retry",
           );
-          await this.refreshOrphans(true).catch(() => undefined);
         } finally {
           this.sessions.delete(sessionName);
           await this.stateStore.deleteSession(sessionName).catch(() => undefined);
           this.costGuard.invalidateUsageCache();
+        }
+        if (jobStopFailed) {
+          await this.syncProviderSessions(true).catch(() => undefined);
         }
       } else if (sessionName && opts.keepAlive && provisioned) {
         const managed = this.sessions.get(sessionName);
@@ -2804,6 +3367,7 @@ export class Orchestrator {
       return;
     }
 
+    const wasAdopted = managed.adopted === true;
     const safeReason = this.redactText(reason);
     managed.record.status = "error";
     managed.record.stage = "error";
@@ -2815,9 +3379,31 @@ export class Orchestrator {
 
     this.logger.warn(
       { sessionName, recipeId: managed.record.recipeId, reason: safeReason },
-      "service tunnel died; removed from active sessions",
+      wasAdopted
+        ? "service tunnel died; removed from active sessions"
+        : "service tunnel died; stopping Colab VM to prevent idle CU burn",
     );
     this.emitStatusEvent("session_dead", { session: snapshot, reason: safeReason });
+
+    if (!wasAdopted) {
+      this.pendingStopSessions.add(sessionName);
+      this.stoppingSessions.add(sessionName);
+      void this.provider
+        .stop(sessionName)
+        .then(() => {
+          this.stoppingSessions.delete(sessionName);
+          this.pendingStopSessions.delete(sessionName);
+          this.costGuard.invalidateUsageCache();
+        })
+        .catch((err) => {
+          this.stoppingSessions.delete(sessionName);
+          this.logger.warn(
+            { sessionName, err: errorMessage(err) },
+            "failed to stop Colab VM after tunnel death; scheduled for watchdog retry",
+          );
+          void this.syncProviderSessions(true).catch(() => undefined);
+        });
+    }
   }
 
   private bumpSessionActivity(record: SessionRecord, nowMs = Date.now()): void {
@@ -2920,6 +3506,7 @@ export class Orchestrator {
   private findReadyService(recipeId: string): ManagedSession | undefined {
     for (const managed of this.sessions.values()) {
       if (
+        !managed.adopted &&
         managed.record.recipeId === recipeId &&
         managed.record.kind === "service" &&
         managed.record.status === "ready" &&
@@ -2932,9 +3519,20 @@ export class Orchestrator {
     return undefined;
   }
 
+  private findManagedByEndpoint(endpoint: string): ManagedSession | undefined {
+    for (const managed of this.sessions.values()) {
+      if (managed.providerEndpoint === endpoint || managed.record.endpoint === endpoint) {
+        return managed;
+      }
+    }
+    return undefined;
+  }
+
   private findManagedSession(nameOrRecipeId: string): ManagedSession | undefined {
     const direct = this.sessions.get(nameOrRecipeId);
     if (direct) return direct;
+    const byEndpoint = this.findManagedByEndpoint(nameOrRecipeId);
+    if (byEndpoint) return byEndpoint;
     for (const managed of this.sessions.values()) {
       if (managed.record.recipeId === nameOrRecipeId) {
         return managed;

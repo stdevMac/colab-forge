@@ -40,12 +40,29 @@ export class ProviderError extends Error {
   }
 }
 
+export interface ProvisionProgressEvent {
+  type: "attempting" | "busy" | "rejected" | "waiting";
+  gpu: GpuTier;
+  round: number;
+  httpStatus?: number;
+  delayMs?: number;
+  maxRounds?: number;
+  reason?: string;
+}
+
 export interface ProvisionOptions {
   highMem?: boolean;
   waitOnBusy?: boolean;
   maxWaitMs?: number;
+  maxRounds?: number;
   signal?: AbortSignal;
   onAttempt?: (attempt: { gpu: GpuTier; attempt: number; reason?: string }) => void;
+  onProgress?: (event: ProvisionProgressEvent) => void;
+}
+
+export interface TransferOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export interface ProvisionResult {
@@ -114,8 +131,18 @@ export interface ComputeProvider {
     script: string,
     opts?: RunScriptOptions,
   ): Promise<RunScriptResult>;
-  uploadPath(sessionName: string, localPath: string, remotePath: string): Promise<void>;
-  downloadPath(sessionName: string, remotePath: string, localPath: string): Promise<void>;
+  uploadPath(
+    sessionName: string,
+    localPath: string,
+    remotePath: string,
+    opts?: TransferOptions,
+  ): Promise<void>;
+  downloadPath(
+    sessionName: string,
+    remotePath: string,
+    localPath: string,
+    opts?: TransferOptions,
+  ): Promise<void>;
   openTunnel(
     sessionName: string,
     remotePort: number,

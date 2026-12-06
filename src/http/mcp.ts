@@ -212,7 +212,24 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
         pushToHub: z.union([z.boolean(), z.string().min(1)]).optional(),
         hubModelId: z.string().min(1).optional(),
         gpuPreferences: z.array(GpuTierSchema).optional(),
+        highMem: z
+          .boolean()
+          .optional()
+          .describe(
+            "Request High-RAM runtime shape (--high-mem / shape=hm, e.g. A100 80 GB VRAM / 167 GB RAM). Ignored on single-shape tiers (G4, L4, H100).",
+          ),
         keepAlive: z.boolean().optional(),
+        waitOnBusy: z
+          .boolean()
+          .optional()
+          .describe("Retry across busy/503 GPU tiers until a machine provisions (default true)."),
+        maxWaitSec: z
+          .number()
+          .int()
+          .min(10)
+          .max(1800)
+          .optional()
+          .describe("Maximum seconds to keep retrying busy/503 GPUs (default 300)."),
       }),
     },
     async (args) =>
@@ -220,7 +237,10 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
         assertTrustRemoteCodeOptIn(args.trustRemoteCode);
         const {
           gpuPreferences,
+          highMem,
           keepAlive,
+          waitOnBusy,
+          maxWaitSec,
           baseModel,
           datasetPath,
           datasetId,
@@ -237,7 +257,10 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
         };
         const job = await orchestrator.submitJob("train-sft-lora", params, {
           gpuPreferences,
+          highMem,
           keepAlive,
+          waitOnBusy,
+          ...(maxWaitSec !== undefined ? { maxWaitMs: maxWaitSec * 1000 } : {}),
         });
         return {
           job: sanitizeJobForMcp(job, false, orchestrator.secretsStore.getLoadedValues()),
@@ -277,14 +300,34 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
           .describe("Extra Python packages to install via uv."),
         env: z.record(z.string(), z.string()).optional(),
         gpuPreferences: z.array(GpuTierSchema).optional(),
+        highMem: z
+          .boolean()
+          .optional()
+          .describe(
+            "Request High-RAM runtime shape (--high-mem / shape=hm, e.g. A100 80 GB VRAM / 167 GB RAM). Ignored on single-shape tiers (G4, L4, H100).",
+          ),
         keepAlive: z.boolean().optional(),
+        waitOnBusy: z
+          .boolean()
+          .optional()
+          .describe("Retry across busy/503 GPU tiers until a machine provisions (default true)."),
+        maxWaitSec: z
+          .number()
+          .int()
+          .min(10)
+          .max(1800)
+          .optional()
+          .describe("Maximum seconds to keep retrying busy/503 GPUs (default 300)."),
       }),
     },
     async (args) =>
       runTool(async () => {
         const {
           gpuPreferences,
+          highMem,
           keepAlive,
+          waitOnBusy,
+          maxWaitSec,
           entrypoint,
           scriptPath,
           dataDir,
@@ -307,7 +350,10 @@ export function buildMcpServer(orchestrator: Orchestrator, opts: MountMcpOptions
         };
         const job = await orchestrator.submitJob("train-script", params, {
           gpuPreferences,
+          highMem,
           keepAlive,
+          waitOnBusy,
+          ...(maxWaitSec !== undefined ? { maxWaitMs: maxWaitSec * 1000 } : {}),
         });
         return {
           job: sanitizeJobForMcp(job, false, orchestrator.secretsStore.getLoadedValues()),

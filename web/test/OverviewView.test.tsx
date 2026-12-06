@@ -9,8 +9,9 @@ afterEach(async () => {
 });
 
 describe("OverviewView", () => {
-  it("renders Orphaned Colab GPU alert banner with 1-click Stop GPU, usageError warning, activeModel badge, and music/video outputs", async () => {
+  it("renders synced Colab runtimes directly inside Live GPU Rack (no orphan banner), supports Stop & Sync Colab, usageError warning, activeModel badge, and music/video outputs", async () => {
     const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const onStopSession = vi.fn().mockResolvedValue(undefined);
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.startsWith("/api/outputs")) {
@@ -36,6 +37,9 @@ describe("OverviewView", () => {
             },
           ],
         });
+      }
+      if (url.startsWith("/api/sessions/sync")) {
+        return jsonResponse({ sessions: [] });
       }
       if (url.startsWith("/api/orphans/")) {
         return jsonResponse({ stopped: "m-orphan-gpu-1" });
@@ -81,6 +85,24 @@ describe("OverviewView", () => {
           endpoint: "http://127.0.0.1:18000",
           urls: {},
         },
+        {
+          name: "cf-job-synced-1",
+          recipeId: "train-script",
+          kind: "job",
+          gpu: "CPU",
+          status: "ready",
+          stage: "running",
+          localPort: 0,
+          remotePort: 8090,
+          startedAt: "2026-11-27T00:00:00Z",
+          lastActivityAt: "2026-11-27T00:00:00Z",
+          idleTimeoutSec: 0,
+          estimatedCuSpent: 0.01,
+          endpoint: "m-s-synced-1",
+          providerEndpoint: "m-s-synced-1",
+          managedBy: "imported",
+          urls: {},
+        },
       ],
       jobs: [],
       policy: {
@@ -96,15 +118,19 @@ describe("OverviewView", () => {
         status={status}
         onNavigate={() => {}}
         onExtendSession={async () => {}}
-        onStopSession={async () => {}}
+        onStopSession={onStopSession}
         onRefresh={onRefresh}
       />,
     );
     await flushMicrotasks();
 
-    // Orphan alert banner + usageError + activeModel badge
-    expect(container.textContent).toContain("Orphaned Colab GPU Detected (1)");
+    // Never shows the "Orphaned Colab GPU Detected" alert banner
+    expect(container.textContent).not.toContain("Orphaned Colab GPU");
+    expect(container.querySelector(".orphan-banner")).toBeNull();
+    // Both imported sessions and legacy orphan entries are folded into the Live GPU Rack
+    expect(container.textContent).toContain("cf-job-synced-1");
     expect(container.textContent).toContain("m-orphan-gpu-1");
+    expect(container.textContent).toContain("3 active");
     expect(container.textContent).toContain("Colab API rate-limited");
     expect(container.textContent).toContain("huihui-ai/Qwen3-8B-abliterated");
 
@@ -114,12 +140,29 @@ describe("OverviewView", () => {
     expect(audioEl).not.toBeNull();
     expect(videoEl).not.toBeNull();
 
-    // Click 1-click Stop GPU button on the orphan
-    const orphanStopBtn = Array.from(container.querySelectorAll(".orphan-row button")).find((b) =>
-      b.textContent?.includes("Stop GPU"),
+    // Click Stop on the synced runtime card (calls onStopSession)
+    const syncedCard = Array.from(container.querySelectorAll(".rack-card")).find((el) =>
+      el.textContent?.includes("cf-job-synced-1"),
     );
-    expect(orphanStopBtn).toBeDefined();
-    await click(orphanStopBtn!);
+    expect(syncedCard).toBeDefined();
+    const syncedStopBtn = Array.from(syncedCard!.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Stop"),
+    );
+    expect(syncedStopBtn).toBeDefined();
+    await click(syncedStopBtn!);
+    await flushMicrotasks();
+    expect(onStopSession).toHaveBeenCalledWith("cf-job-synced-1");
+
+    // Click Stop on a legacy-only orphan card folded into the rack
+    const legacyCard = Array.from(container.querySelectorAll(".rack-card")).find((el) =>
+      el.textContent?.includes("m-orphan-gpu-1"),
+    );
+    expect(legacyCard).toBeDefined();
+    const legacyStopBtn = Array.from(legacyCard!.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Stop"),
+    );
+    expect(legacyStopBtn).toBeDefined();
+    await click(legacyStopBtn!);
     await flushMicrotasks();
 
     expect(fetchSpy).toHaveBeenCalledWith(

@@ -360,30 +360,35 @@ describe("CostGuard, StateStore & Orchestrator", () => {
     }
   });
 
-  it("detects untracked provider sessions as orphans, deduplicates refreshOrphans, and surfaces failed stops", async () => {
+  it("auto-imports untracked provider sessions into active rack, deduplicates sync, and keeps failed stops controllable", async () => {
     const provider = new MockComputeProvider({ initialBalanceCu: 500 });
-    // Pre-populate a ghost session directly in the provider (simulating daemon restart)
+    // Pre-populate a live Colab session directly in the provider (simulating daemon restart or external CLI session)
     await provider.provision("cf-ghost-1234", ["L4"]);
     const listSpy = vi.spyOn(provider, "listSessions");
     const { orchestrator } = await buildHarness({ provider });
 
     try {
-      // Concurrent refreshOrphans deduplicates onto 1 provider.listSessions() call
-      const [r1, r2] = await Promise.all([
-        orchestrator.refreshOrphans(false),
-        orchestrator.refreshOrphans(false),
+      // Concurrent syncProviderSessions deduplicates onto 1 provider.listSessions() call
+      const [s1, s2] = await Promise.all([
+        orchestrator.syncProviderSessions(false),
+        orchestrator.syncProviderSessions(false),
       ]);
       expect(listSpy).toHaveBeenCalledTimes(1);
-      expect(r1).toHaveLength(1);
-      expect(r1[0]?.name).toBe("cf-ghost-1234");
-      expect(r2).toHaveLength(1);
+      expect(s1.some((s) => s.name === "cf-ghost-1234" && s.managedBy === "imported")).toBe(true);
+      expect(s2.some((s) => s.name === "cf-ghost-1234")).toBe(true);
+      // No separate orphan bucket — all live Colab runtimes are controllable in sessions
+      expect(orchestrator.getOrphans()).toEqual([]);
 
-      // Failed provider.stop() still deletes from active sessions and immediately surfaces session as orphan
+      // Imported session can be stopped cleanly via stopSession()
+      expect(await orchestrator.stopSession("cf-ghost-1234")).toBe(true);
+      expect(orchestrator.getSession("cf-ghost-1234")).toBeUndefined();
+
+      // Failed provider.stop() re-syncs so the still-live session remains controllable in active sessions (not hidden as an orphan)
       const live = await orchestrator.ensureService("voice-tts");
       vi.spyOn(provider, "stop").mockRejectedValueOnce(new Error("transient stop failure"));
       await expect(orchestrator.stopSession(live.name)).rejects.toThrow("transient stop failure");
-      expect(orchestrator.listSessions()).toHaveLength(0);
-      expect(orchestrator.getOrphans().some((o) => o.name === live.name)).toBe(true);
+      expect(orchestrator.getOrphans()).toEqual([]);
+      expect(orchestrator.listSessions().some((s) => s.name === live.name)).toBe(true);
     } finally {
       vi.restoreAllMocks();
       await orchestrator.shutdown();
@@ -1287,6 +1292,377 @@ describe("CostGuard, StateStore & Orchestrator", () => {
         NotFoundError,
       );
     } finally {
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("re-provisions a replacement VM when a freshly provisioned job VM fails SSH upload with retryable SSH_FAILED", async () => {
+    const provider = new MockComputeProvider({
+      initialBalanceCu: 500,
+      simulateTrainingSteps: 2,
+      stepDelayMs: 5,
+    });
+    let uploadAttempts = 0;
+    const origUpload = provider.uploadPath.bind(provider);
+    vi.spyOn(provider, "uploadPath").mockImplementation(async (sess, local, remote) => {
+      uploadAttempts += 1;
+      if (uploadAttempts === 1) {
+        throw new ProviderError(
+          "Transfer pipeline failed (tar exit 0, ssh exit 255): Connection closed by UNKNOWN port 65535",
+          { code: "SSH_FAILED", retryable: true },
+        );
+      }
+      return origUpload(sess, local, remote);
+    });
+
+    const { orchestrator } = await buildHarness({ provider });
+
+    try {
+      const submitted = await orchestrator.submitJob("train-script", {
+        entrypoint: "examples/tiny_train.py",
+      });
+      const finalJob = await orchestrator.waitForJob(submitted.jobId);
+
+      expect(finalJob.state).toBe("completed");
+      expect(uploadAttempts).toBe(2);
+      expect(provider.provisionCalls).toHaveLength(2);
+      expect(provider.provisionCalls[1]!.sessionName).toMatch(/-r2$/);
+      // Both the unhealthy first VM and the replacement VM were cleanly stopped
+      expect(provider.stopCalls).toHaveLength(2);
+      expect(
+        finalJob.logs?.some((l) =>
+          /stopping unhealthy VM and provisioning a replacement/i.test(l.line),
+        ),
+      ).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("does NOT re-provision a replacement VM when SSH fails with non-retryable proxy 403", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    vi.spyOn(provider, "uploadPath").mockRejectedValue(
+      new ProviderError("WebSocket upgrade blocked by proxy (HTTP 403).", {
+        code: "SSH_FAILED",
+        httpStatus: 403,
+        retryable: false,
+      }),
+    );
+
+    const { orchestrator } = await buildHarness({ provider });
+
+    try {
+      const submitted = await orchestrator.submitJob("train-script", {
+        entrypoint: "examples/tiny_train.py",
+      });
+      const finalJob = await orchestrator.waitForJob(submitted.jobId);
+
+      expect(finalJob.state).toBe("failed");
+      expect(finalJob.error).toMatch(/WebSocket upgrade blocked by proxy/i);
+      expect(provider.provisionCalls).toHaveLength(1);
+      expect(provider.stopCalls).toHaveLength(1);
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("stops the Colab VM when an SSH tunnel dies and retries via watchdog if stop fails transiently", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    let capturedOnDead: ((reason: string) => void) | undefined;
+    const origOpenTunnel = provider.openTunnel.bind(provider);
+    vi.spyOn(provider, "openTunnel").mockImplementation(
+      async (sessionName, remotePort, localPort, opts) => {
+        capturedOnDead = opts?.onDead;
+        return origOpenTunnel(sessionName, remotePort, localPort, opts);
+      },
+    );
+
+    const { orchestrator } = await buildHarness({ provider });
+    try {
+      // 1. Tunnel dies and provider.stop() succeeds immediately -> VM is stopped, not orphaned.
+      const svc1 = await orchestrator.ensureService("voice-tts", { idleTimeoutSec: 60 });
+      expect(capturedOnDead).toBeTypeOf("function");
+      capturedOnDead!("reconnect_exhausted");
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(provider.stopCalls).toContain(svc1.name);
+      expect((await provider.listSessions()).some((s) => s.name === svc1.name)).toBe(false);
+      expect(orchestrator.listSessions()).toHaveLength(0);
+
+      // 2. Tunnel dies and initial provider.stop() fails transiently -> watchdog retries and stops it.
+      const svc2 = await orchestrator.ensureService("voice-tts", { idleTimeoutSec: 60 });
+      vi.spyOn(provider, "stop").mockRejectedValueOnce(new Error("network offline"));
+      capturedOnDead!("reconnect_exhausted");
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect((await provider.listSessions()).some((s) => s.name === svc2.name)).toBe(true);
+      const retried = await orchestrator.runIdleCheck(Date.now());
+      expect(retried).toContain(svc2.name);
+      expect((await provider.listSessions()).some((s) => s.name === svc2.name)).toBe(false);
+      expect(orchestrator.listSessions()).toHaveLength(0);
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("retries idle auto-stop and job teardown on subsequent watchdog ticks after transient provider.stop() failures", async () => {
+    const provider = new MockComputeProvider({
+      initialBalanceCu: 500,
+      simulateTrainingSteps: 2,
+      stepDelayMs: 5,
+    });
+    const { orchestrator } = await buildHarness({ provider });
+
+    try {
+      // 1. Service idle stop hits transient error -> next runIdleCheck() retries and succeeds.
+      const svc = await orchestrator.ensureService("voice-tts", { idleTimeoutSec: 60 });
+      const deadlineMs = Date.parse(svc.idleDeadlineAt!);
+      vi.spyOn(provider, "stop").mockRejectedValueOnce(new Error("colab stop timed out"));
+
+      const firstPass = await orchestrator.runIdleCheck(deadlineMs + 5_000);
+      expect(firstPass).toEqual([]);
+      expect((await provider.listSessions()).some((s) => s.name === svc.name)).toBe(true);
+
+      const secondPass = await orchestrator.runIdleCheck(deadlineMs + 20_000);
+      expect(secondPass).toEqual([svc.name]);
+      expect((await provider.listSessions()).some((s) => s.name === svc.name)).toBe(false);
+
+      // 2. Job teardown hits transient error -> next runIdleCheck() retries and stops the leaked VM.
+      vi.spyOn(provider, "stop").mockRejectedValueOnce(
+        new Error("Command timed out after 45000ms"),
+      );
+      const job = await orchestrator.submitJob("train-script", {
+        entrypoint: "examples/tiny_train.py",
+      });
+      const done = await orchestrator.waitForJob(job.jobId);
+      expect(done.state).toBe("completed");
+      expect((await provider.listSessions()).some((s) => s.name === done.sessionName)).toBe(true);
+
+      const reaped = await orchestrator.runIdleCheck(Date.now());
+      expect(reaped).toContain(done.sessionName!);
+      expect((await provider.listSessions()).some((s) => s.name === done.sessionName)).toBe(false);
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("preserves idle auto-stop across daemon restarts for keepAlive jobs, interrupted jobs, and unreachable services", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    await provider.provision("cf-job-keepalive", ["L4"]);
+    await provider.provision("cf-job-crashed", ["L4"]);
+    await provider.provision("cf-voice-unreachable", ["T4"]);
+
+    const nowMs = Date.now();
+    const keepAliveDeadlineIso = new Date(nowMs + 120_000).toISOString();
+    const svcDeadlineIso = new Date(nowMs + 180_000).toISOString();
+    const stateStoreSeed = new StateStore({ stateDir });
+    await stateStoreSeed.init();
+    await stateStoreSeed.saveSession({
+      name: "cf-job-keepalive",
+      recipeId: "train-script",
+      kind: "job",
+      gpu: "L4",
+      status: "ready",
+      stage: "idle",
+      localPort: 0,
+      remotePort: 8090,
+      startedAt: new Date(nowMs - 60_000).toISOString(),
+      lastActivityAt: new Date(nowMs).toISOString(),
+      idleTimeoutSec: 300,
+      idleDeadlineAt: keepAliveDeadlineIso,
+      estimatedCuSpent: 0,
+      endpoint: null,
+      urls: {},
+    });
+    await stateStoreSeed.saveSession({
+      name: "cf-job-crashed",
+      recipeId: "train-script",
+      kind: "job",
+      gpu: "L4",
+      status: "ready",
+      stage: "running",
+      localPort: 0,
+      remotePort: 8090,
+      startedAt: new Date(nowMs - 60_000).toISOString(),
+      lastActivityAt: new Date(nowMs).toISOString(),
+      idleTimeoutSec: 0,
+      estimatedCuSpent: 0,
+      endpoint: null,
+      urls: {},
+    });
+    await stateStoreSeed.saveSession({
+      name: "cf-voice-unreachable",
+      recipeId: "voice-tts",
+      kind: "service",
+      gpu: "T4",
+      status: "ready",
+      stage: "ready",
+      localPort: 0,
+      remotePort: 8091,
+      startedAt: new Date(nowMs - 60_000).toISOString(),
+      lastActivityAt: new Date(nowMs).toISOString(),
+      idleTimeoutSec: 300,
+      idleDeadlineAt: svcDeadlineIso,
+      estimatedCuSpent: 0,
+      endpoint: null,
+      urls: {},
+    });
+
+    // Simulate unreachable tunnel on restart for cf-voice-unreachable.
+    vi.spyOn(provider, "openTunnel").mockRejectedValueOnce(new Error("worker process exited"));
+
+    const { orchestrator } = await buildHarness({ provider });
+    try {
+      await orchestrator.init();
+
+      const kept = orchestrator.getSession("cf-job-keepalive");
+      expect(kept?.idleTimeoutSec).toBe(300);
+      expect(kept?.idleDeadlineAt).toBe(keepAliveDeadlineIso);
+
+      const crashed = orchestrator.getSession("cf-job-crashed");
+      expect(crashed?.idleTimeoutSec).toBe(600);
+      expect(crashed?.idleDeadlineAt).toBeTruthy();
+
+      const unreachable = orchestrator.getSession("cf-voice-unreachable");
+      expect(unreachable?.idleTimeoutSec).toBe(300);
+      expect(unreachable?.idleDeadlineAt).toBe(svcDeadlineIso);
+
+      // Past keepAlive + service deadlines (at +200s): those two stop, crashed job (600s) stays alive.
+      const firstBatch = await orchestrator.runIdleCheck(nowMs + 200_000);
+      expect(firstBatch).toContain("cf-job-keepalive");
+      expect(firstBatch).toContain("cf-voice-unreachable");
+      expect(firstBatch).not.toContain("cf-job-crashed");
+
+      // Past crashed job's default 600s idle timeout -> auto-stopped too.
+      const secondBatch = await orchestrator.runIdleCheck(nowMs + 650_000);
+      expect(secondBatch).toContain("cf-job-crashed");
+      expect(orchestrator.listSessions()).toHaveLength(0);
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("auto-reaps imported cf-* sessions, leaves external Colab runtimes untouched unless extended, and applies explicit idleTimeoutSec on warm ensureService", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    await provider.provision("gpu-t4-s-external-nb", ["T4"]);
+    await provider.provision("cf-ghost-9999", ["L4"]);
+    const { orchestrator } = await buildHarness({ provider });
+
+    try {
+      await orchestrator.syncProviderSessions(true);
+      const ext = orchestrator.getSession("gpu-t4-s-external-nb");
+      const ghost = orchestrator.getSession("cf-ghost-9999");
+      expect(ext?.idleTimeoutSec).toBe(0);
+      expect(ext?.idleDeadlineAt).toBeUndefined();
+      expect(ghost?.idleTimeoutSec).toBe(600);
+      expect(ghost?.idleDeadlineAt).toBeTruthy();
+
+      // Past 600s: leaked cf-ghost-9999 is auto-stopped, external notebook stays alive!
+      const nowMs = Date.now();
+      const stopped = await orchestrator.runIdleCheck(nowMs + 700_000);
+      expect(stopped).toEqual(["cf-ghost-9999"]);
+      expect(orchestrator.getSession("gpu-t4-s-external-nb")).toBeDefined();
+
+      // Extending an external adopted session activates its idle timeout & deadline.
+      const extendedExt = orchestrator.extendSession("gpu-t4-s-external-nb", 120);
+      expect(extendedExt?.idleTimeoutSec).toBe(120);
+      expect(extendedExt?.idleDeadlineAt).toBeTruthy();
+      const extDeadlineMs = Date.parse(extendedExt!.idleDeadlineAt!);
+      expect(await orchestrator.runIdleCheck(extDeadlineMs + 5_000)).toEqual([
+        "gpu-t4-s-external-nb",
+      ]);
+
+      // Calling ensureService() on a warm service with explicit idleTimeoutSec updates its deadline.
+      const warm = await orchestrator.ensureService("voice-tts", { idleTimeoutSec: 600 });
+      const tightened = await orchestrator.ensureService("voice-tts", { idleTimeoutSec: 45 });
+      expect(tightened.name).toBe(warm.name);
+      expect(tightened.idleTimeoutSec).toBe(45);
+      const tightenedDeadlineMs = Date.parse(tightened.idleDeadlineAt!);
+      expect(await orchestrator.runIdleCheck(tightenedDeadlineMs + 5_000)).toEqual([warm.name]);
+    } finally {
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("deduplicates adopted raw-endpoint shadow sessions once the managed session is synced", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    const { orchestrator } = await buildHarness({ provider });
+
+    try {
+      const svc = await orchestrator.ensureService("voice-tts", { idleTimeoutSec: 60 });
+      const rawEndpoint = "m-s-ase1a0-shadow1234";
+
+      // Simulate a pre-existing adopted shadow entry created under the raw Colab endpoint
+      // while the managed session was provisioning, then Colab reports svc with that endpoint.
+      vi.spyOn(provider, "listSessions")
+        .mockResolvedValueOnce([
+          {
+            name: rawEndpoint,
+            endpoint: rawEndpoint,
+            gpu: "T4",
+            status: "running",
+            orphaned: true,
+          },
+        ])
+        .mockResolvedValueOnce([
+          {
+            name: svc.name,
+            endpoint: rawEndpoint,
+            gpu: svc.gpu,
+            status: "running",
+            orphaned: false,
+          },
+          {
+            name: rawEndpoint,
+            endpoint: rawEndpoint,
+            gpu: svc.gpu,
+            status: "running",
+            orphaned: true,
+          },
+        ]);
+
+      await orchestrator.syncProviderSessions(true);
+      expect(orchestrator.getSession(rawEndpoint)).toBeDefined();
+
+      const synced = await orchestrator.syncProviderSessions(true);
+      expect(synced.map((s) => s.name)).toEqual([svc.name]);
+      expect(orchestrator.listSessions()).toHaveLength(1);
+      expect(orchestrator.getSession(rawEndpoint)?.name).toBe(svc.name);
+      expect(orchestrator.getSession(svc.name)?.providerEndpoint).toBe(rawEndpoint);
+    } finally {
+      vi.restoreAllMocks();
+      await orchestrator.shutdown();
+    }
+  });
+
+  it("forwards highMem option to provider.provision for both jobs and services", async () => {
+    const provider = new MockComputeProvider({ initialBalanceCu: 500 });
+    const provisionSpy = vi.spyOn(provider, "provision");
+    const { orchestrator } = await buildHarness({ provider });
+
+    try {
+      const job = await orchestrator.submitJob(
+        "train-script",
+        { entrypoint: "examples/tiny_train.py" },
+        { gpuPreferences: ["A100"], highMem: true },
+      );
+      await orchestrator.waitForJob(job.jobId);
+
+      await orchestrator.ensureService("voice-tts", {
+        gpuPreferences: ["A100"],
+        highMem: true,
+      });
+
+      expect(provisionSpy).toHaveBeenCalledTimes(2);
+      expect(provisionSpy.mock.calls[0]?.[2]?.highMem).toBe(true);
+      expect(provisionSpy.mock.calls[1]?.[2]?.highMem).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
       await orchestrator.shutdown();
     }
   });

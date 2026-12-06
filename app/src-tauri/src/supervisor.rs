@@ -43,6 +43,9 @@ struct Inner {
     /// Held open while daemon runs; dropping it closes the write end so
     /// `app/launcher.mjs` initiates a clean SIGTERM shutdown if the app exits.
     _stdin: Option<ChildStdin>,
+    /// True when attached to an already-running external colab-forge daemon on `port`
+    /// (e.g. launched via CLI or MCP host) instead of owning a child process.
+    attached: bool,
     port: u16,
     status: Status,
     restarts: u32,
@@ -83,6 +86,7 @@ impl Supervisor {
             inner: Mutex::new(Inner {
                 child: None,
                 _stdin: None,
+                attached: false,
                 port,
                 status: Status::Starting,
                 restarts: 0,
@@ -222,6 +226,33 @@ impl Supervisor {
         Ok(fresh)
     }
 
+    fn try_attach_existing(&self) -> Option<u16> {
+        let saved = self.cfg.port;
+        if saved == 0 || port_free(saved) {
+            return None;
+        }
+        if !health(saved) {
+            return None;
+        }
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.stopping {
+                return None;
+            }
+            g.port = saved;
+            g.attached = true;
+            g.child = None;
+            g._stdin = None;
+            g.exited = true;
+            g.restart_requested = false;
+        }
+        self.log(&format!(
+            "attached to existing colab-forge daemon on 127.0.0.1:{saved}"
+        ));
+        self.set_status(Status::Running);
+        Some(saved)
+    }
+
     fn spawn_daemon(&self) -> std::io::Result<u32> {
         let port = self.choose_port()?;
         let launcher = self.cfg.daemon_dir.join("app").join("launcher.mjs");
@@ -273,6 +304,7 @@ impl Supervisor {
         }
         g._stdin = child.stdin.take();
         g.child = Some(child);
+        g.attached = false;
         g.exited = false;
         g.port = port;
         drop(g);
@@ -288,6 +320,66 @@ impl Supervisor {
                 return;
             }
             self.set_status(Status::Starting);
+
+            // If another healthy colab-forge daemon is already serving on the configured port
+            // (for example, started by CLI or an MCP host), attach to it instead of spawning a
+            // competing second daemon on a random fallback port.
+            if let Some(attached_port) = self.try_attach_existing() {
+                let mut last_check = Instant::now();
+                let mut fails = 0u32;
+                let reason: String;
+
+                loop {
+                    let poll_wait = HEALTH_EVERY
+                        .saturating_sub(last_check.elapsed())
+                        .clamp(Duration::from_millis(100), Duration::from_secs(2));
+                    let woke = self.nap(poll_wait);
+                    {
+                        let mut g = self.inner.lock().unwrap();
+                        if g.stopping {
+                            return;
+                        }
+                        if woke && g.restart_requested {
+                            g.restart_requested = false;
+                            g.attached = false;
+                            reason = "restart requested while attached to external daemon".into();
+                            break;
+                        }
+                    }
+                    if last_check.elapsed() >= HEALTH_EVERY {
+                        last_check = Instant::now();
+                        if health(attached_port) {
+                            fails = 0;
+                        } else if port_free(attached_port) {
+                            self.inner.lock().unwrap().attached = false;
+                            reason = format!(
+                                "external colab-forge daemon on 127.0.0.1:{attached_port} exited"
+                            );
+                            break;
+                        } else {
+                            fails += 1;
+                            self.log(&format!(
+                                "attached daemon health check failed ({fails}/3)"
+                            ));
+                            if fails >= 3 {
+                                self.inner.lock().unwrap().attached = false;
+                                reason =
+                                    "attached external daemon failed 3 consecutive health checks"
+                                        .into();
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if self.inner.lock().unwrap().stopping {
+                    return;
+                }
+                self.log(&format!("{reason}; re-probing daemon"));
+                backoff = 1;
+                continue;
+            }
+
             let pid = match self.spawn_daemon() {
                 Ok(pid) => pid,
                 Err(err) => {
@@ -813,6 +905,84 @@ mod tests {
             "shutdown returned before in-flight termination finished ({elapsed:?})"
         );
         assert_eq!(sup.snapshot().status, Status::Stopped);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn attaches_to_existing_healthy_daemon_without_spawning_duplicate() {
+        let tmp = std::env::temp_dir().join(format!(
+            "colab-forge-sup-attach-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let secrets = Arc::new(Mutex::new(Vec::new()));
+        let daemon_log = RotatingLog::new(tmp.join("daemon.log"), Arc::clone(&secrets));
+        let app_log = RotatingLog::new(tmp.join("app.log"), secrets);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_server);
+        let server = std::thread::spawn(move || {
+            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut req = [0u8; 512];
+                        let _ = stream.read(&mut req);
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true,\"service\":\"colab-forge\",\"version\":\"0.1.0\"}";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let fallback_events = Arc::new(Mutex::new(Vec::<(u16, u16)>::new()));
+        let fallback_cb = Arc::clone(&fallback_events);
+
+        let sup = Supervisor::new(
+            Config {
+                // Intentionally nonexistent: spawning a duplicate daemon would fail.
+                node: PathBuf::from("/nonexistent-colab-forge-node"),
+                daemon_dir: tmp.clone(),
+                port,
+                extra_env: vec![],
+                daemon_log,
+                app_log,
+            },
+            |_| {},
+            move |old, new| {
+                fallback_cb.lock().unwrap().push((old, new));
+            },
+        );
+
+        sup.start();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if sup.snapshot().status == Status::Running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let snap = sup.snapshot();
+        assert_eq!(snap.status, Status::Running);
+        assert_eq!(snap.port, port);
+        assert!(!snap.port_fallback);
+        assert_eq!(snap.pid, None);
+        assert!(fallback_events.lock().unwrap().is_empty());
+
+        sup.shutdown();
+        assert_eq!(sup.snapshot().status, Status::Stopped);
+
+        stop_server.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(tmp);
     }
 }

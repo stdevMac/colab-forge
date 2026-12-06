@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   access,
   chmod,
@@ -20,6 +21,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { Transform } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { createGunzip } from "node:zlib";
 import { execa } from "execa";
@@ -42,6 +44,7 @@ import {
   type ProvisionResult,
   type RunScriptOptions,
   type RunScriptResult,
+  type TransferOptions,
   type TunnelHandle,
   type TunnelOptions,
 } from "./base.js";
@@ -87,6 +90,10 @@ export interface ColabCliProviderOptions {
   execFn?: ExecFn;
   /** Override backoff delays (ms) for `waitOnBusy` retries (primarily for tests). */
   retryDelaysMs?: number[];
+  /** Override SSH ProxyCommand transport ("native" omits Origin header; "colab" delegates to `colab ssh --proxy-mode`). */
+  sshProxyMode?: "native" | "colab";
+  /** Override backoff delays (ms) for transient SSH transport/transfer retries (primarily for tests). */
+  sshRetryDelaysMs?: number[];
 }
 
 export interface ClassifiedColabError {
@@ -103,7 +110,8 @@ export interface ClassifiedColabError {
 const REMOTE_PATH_PREAMBLE =
   'export PATH="/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin:$PATH"\n';
 
-const DEFAULT_WAIT_DELAYS_MS = [15_000, 30_000, 45_000, 60_000, 90_000];
+const DEFAULT_WAIT_DELAYS_MS = [5_000, 10_000, 15_000, 25_000, 40_000, 60_000];
+const DEFAULT_SSH_RETRY_DELAYS_MS = [1_500, 3_000, 5_000, 8_000];
 
 const VALID_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SESSION_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -197,23 +205,46 @@ function normalizeGpuTier(raw: string): GpuTier | undefined {
 
 /**
  * Strips ANSI escapes, Rich traceback box borders, and Python traceback code
- * frames (e.g. `│ 170 │ except TooManyAssignmentsError:`) so error classification
- * only inspects the real diagnostic message rather than source lines in a frame.
+ * frames (including 80-col wrapped paths/expressions inside a Rich Traceback box)
+ * so error classification only inspects the real diagnostic message rather than
+ * source lines in a frame.
  */
 export function stripRichBoxBorders(text: string): string {
   const noAnsi = stripVTControlCharacters(text);
   const keptLines: string[] = [];
+  let inTracebackBox = false;
 
   for (const rawLine of noAnsi.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
 
-    // Drop pure horizontal borders & box headers/footers: ╭───...───╮, ╰───...───╯, ├───...───┤
+    // Detect opening of a Rich Traceback panel (`╭─── Traceback (most recent call last) ───╮`)
+    if (/^[╭┌][─━═]/.test(trimmed) && /\bTraceback\b/i.test(trimmed)) {
+      inTracebackBox = true;
+      continue;
+    }
+
+    // Closing border of any Rich box (`╰───...───╯`)
+    if (/^[╰└][─━═]{2,}/.test(trimmed)) {
+      inTracebackBox = false;
+      continue;
+    }
+
+    // While inside a Rich Traceback box, drop all framed stack/code/locals lines
+    if (inTracebackBox) {
+      if (/^[│┃├┤─━═]/.test(trimmed)) {
+        continue;
+      }
+      // If a non-box line appears, we have exited the traceback box.
+      inTracebackBox = false;
+    }
+
+    // Drop pure horizontal borders & box headers/footers: ╭───...───╮, ├───...───┤
     if (/^[╭╰├┤┌┐└┘┬┴┼─━═]+/.test(trimmed) && /[─━═]{2,}/.test(trimmed)) {
       continue;
     }
 
-    // Inside a Rich box (`│ ... │` or `┃ ... ┃`)
+    // Inside a non-traceback Rich panel (`│ ... │` or `┃ ... ┃`)
     if (/^[│┃]/.test(trimmed)) {
       const inner = trimmed.replace(/^[│┃]\s?/, "").replace(/\s?[│┃]$/, "");
       // Drop Rich traceback code-frame lines: `170 │ except ...`, `❱ 170 │ ...`, `│ ...`
@@ -256,17 +287,118 @@ function extractHttpStatus(text: string): number | undefined {
 }
 
 /**
+ * Returns true when stderr/stdout indicates a network or sandbox HTTP proxy is blocking
+ * WebSocket upgrades (HTTP 403) rather than a Colab runtime-proxy or OAuth error.
+ */
+export function isProxyBlockedSshError(stderr: string, stdout = ""): boolean {
+  const combined = `${stdout}\n${stderr}`;
+  if (/websocket\s+upgrades?\s+(?:are\s+)?not\s+allowed/i.test(combined)) {
+    return true;
+  }
+  if (/\[colab-proxy\]\s+HTTP\s+proxy\s+rejected\b/i.test(combined)) {
+    return true;
+  }
+  if (/tunnel\s+connection\s+failed:\s*403/i.test(combined)) {
+    return true;
+  }
+  // Never misclassify Colab's own "runtime-proxy token may lack permission" HTTP 403 message
+  // as a local sandbox/network HTTP proxy rejection.
+  const withoutRuntimeProxy = combined.replace(/\bruntime-proxy\b/gi, "");
+  return (
+    /(?:\b403\b|\bforbidden\b)/i.test(withoutRuntimeProxy) &&
+    /(?:sandbox\s+proxy|http(?:s)?\s+proxy|proxy\s+(?:rejected|blocked|denied|forbidden|error)|blocked\s+by\s+(?:a\s+|the\s+)?proxy)/i.test(
+      withoutRuntimeProxy,
+    )
+  );
+}
+
+export function formatProxyBlockedMessage(detail?: string): string {
+  const trimmed = detail ? stripRichBoxBorders(detail).replace(/\s+/g, " ").trim() : "";
+  const suffix = trimmed ? ` (${trimmed.slice(0, 240)})` : "";
+  return `WebSocket upgrade blocked by proxy (HTTP 403). Run colab-forge outside the sandboxed proxy (e.g. directly in macOS Terminal or the local desktop daemon).${suffix}`;
+}
+
+/**
+ * Returns true when an SSH subprocess or transfer pipeline failed due to a transient
+ * transport/proxy hiccup (fresh VM sshd startup race, WebSocket close -> `Connection
+ * closed by UNKNOWN port 65535`, stale ControlMaster socket, HTTP 429 single-slot
+ * race, HTTP 502/503/504, or network timeout) rather than a remote command exit code
+ * or permanent auth/proxy rejection.
+ */
+export function isTransientSshTransportError(
+  exitCode: number | null,
+  stderr: string,
+  stdout = "",
+): boolean {
+  const combined = `${stdout}\n${stderr}`;
+  if (isProxyBlockedSshError(stderr, stdout)) {
+    return false;
+  }
+
+  // Permanent SSH / Colab session failures — never retry blindly.
+  if (
+    /\b(permission denied|publickey|unsupported key type|missing pubkey|HTTP 401|HTTP 403|HTTP 404|does not expose the \/colab\/ssh endpoint|session ['"][^'"]+['"] not found|no such file or directory)\b/i.test(
+      combined,
+    )
+  ) {
+    return false;
+  }
+
+  // Explicit transient SSH / Colab WebSocket proxy error signatures
+  if (
+    /connection closed by unknown port 65535|connection closed by remote host|kex_exchange_identification|banner exchange|connection reset by peer|broken pipe|mux_client_request_session|controlsocket .* already exists|control socket connect|client_loop: send disconnect|\b429\b|already-active[- ]?ssh|already-active-session|ssh session limit|\b502\b|bad gateway|local sshd is unreachable|\b503\b|service unavailable|\b504\b|gateway timeout|websocket connection failed|websockettimeoutexception|websocket.*closed|timed out/i.test(
+      combined,
+    )
+  ) {
+    return true;
+  }
+
+  // OpenSSH uses exit code 255 exclusively for SSH transport/connection errors
+  // (remote commands propagate their own exit codes 0..254).
+  if (exitCode === 255) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
  * Classifies Colab CLI error output into structured `ProviderErrorCode` values.
  *
- * Hard-stop (`retryable: false`): HTTP 400, 401, 403, 412, 429, auth, quota, bad request.
+ * Hard-stop (`retryable: false`): HTTP 400, 401, 403, 412, 429, auth, quota, bad request,
+ * or proxy-blocked WebSocket upgrades.
  * Retryable (`retryable: true`, `GPU_UNAVAILABLE`): HTTP 502, 503, 504, Service Unavailable,
- * transient capacity / timeout errors.
+ * transient capacity / network / timeout errors.
  */
 export function classifyColabError(output: string): ClassifiedColabError {
   const stripped = stripRichBoxBorders(output);
   const flat = stripped.replace(/\s+/g, " ").trim();
   const message = flat || "Unknown Colab CLI error";
   const httpStatus = extractHttpStatus(flat);
+
+  // 0. Proxy blocking WebSocket upgrades (403) — NOT an OAuth login failure!
+  if (isProxyBlockedSshError(flat)) {
+    return {
+      code: "SSH_FAILED",
+      httpStatus: 403,
+      retryable: false,
+      message: formatProxyBlockedMessage(flat),
+    };
+  }
+
+  // 0b. Colab runtime /colab/ssh HTTP 403 — NOT an OAuth login failure!
+  if (
+    httpStatus === 403 &&
+    (/runtime-proxy token may lack permission/i.test(flat) ||
+      /refused the \/colab\/ssh upgrade/i.test(flat))
+  ) {
+    return {
+      code: "SSH_FAILED",
+      httpStatus: 403,
+      retryable: false,
+      message: `Colab runtime rejected SSH WebSocket upgrade (HTTP 403): ${flat}`,
+    };
+  }
 
   // 1. Auth failures (401 / 403 / OAuth token errors / interactive OAuth EOF) — hard stop
   if (
@@ -314,7 +446,7 @@ export function classifyColabError(output: string): ClassifiedColabError {
     };
   }
 
-  // 4. Bad request / unsupported tier or machine shape (400) — hard stop
+  // 4. Bad request / unsupported tier or machine shape (400) — tier-rejectable / non-retryable
   if (
     httpStatus === 400 ||
     /\b(backend rejected|bad request|unsupported value|invalid tier|shape=hm)\b/i.test(flat)
@@ -327,18 +459,27 @@ export function classifyColabError(output: string): ClassifiedColabError {
     };
   }
 
-  // 5. Transient capacity / gateway / service unavailable (502 / 503 / 504) — retryable
+  // 5. Transient capacity / gateway / service unavailable / network hiccup (502 / 503 / 504) — retryable
   if (
     httpStatus === 502 ||
     httpStatus === 503 ||
     httpStatus === 504 ||
-    /\b(service\s+unavailable|bad\s+gateway|gateway\s+timeout|capacity|unavailable|resource\s+exhausted|ReadTimeout|timed\s+out|temporary|no backends? available)\b/i.test(
+    /\b(service\s+unavailable|bad\s+gateway|gateway\s+timeout|capacity|unavailable|resource\s+exhausted|ReadTimeout|ConnectTimeout|ConnectionError|RemoteDisconnected|ChunkedEncodingError|ECONNRESET|ETIMEDOUT|timed\s+out|temporary|no backends? available)\b/i.test(
       flat,
     )
   ) {
+    const inferredStatus =
+      httpStatus ??
+      (/\bservice\s+unavailable\b/i.test(flat)
+        ? 503
+        : /\bbad\s+gateway\b/i.test(flat)
+          ? 502
+          : /\bgateway\s+timeout\b/i.test(flat)
+            ? 504
+            : undefined);
     return {
       code: "GPU_UNAVAILABLE",
-      httpStatus,
+      httpStatus: inferredStatus,
       retryable: true,
       message,
     };
@@ -571,6 +712,24 @@ function buildColabEnv(
     COLAB_CLI_ASSIGN_RETRIES: "0",
     NO_COLOR: "1",
   };
+}
+
+function resolveNativeSshProxyScript(): string | null {
+  try {
+    const dir = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path.join(dir, "colab-ssh-proxy.js"),
+      path.resolve(dir, "../../dist/src/providers/colab-ssh-proxy.js"),
+    ];
+    for (const candidate of candidates) {
+      if (existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {
+    // Fallback to `colab ssh --proxy-mode`.
+  }
+  return null;
 }
 
 function buildSshEnv(
@@ -890,15 +1049,18 @@ export async function runPipedProcesses(
     });
 
     const gunzipStream = opts.gunzip ? createGunzip() : null;
+    let gunzipErr: Error | null = null;
     if (gunzipStream) {
       gunzipStream.on("error", (err) => {
-        fail(
-          new ProviderError(`Decompression failed during transfer: ${err.message}`, {
-            code: "TRANSFER_FAILED",
-            retryable: false,
-            cause: err,
-          }),
-        );
+        gunzipErr = err;
+        // Close downstream stdin so `tar` exits cleanly; `maybeFinish()` will then
+        // prefer the upstream SSH exit code/stderr (e.g. exit 255 / Connection closed)
+        // over a secondary Z_BUF_ERROR unexpected-EOF from gunzip.
+        try {
+          dstProc.stdin.end();
+        } catch {
+          // Ignore if already closed.
+        }
       });
     }
 
@@ -944,14 +1106,38 @@ export async function runPipedProcesses(
       if (settled || srcCode === null || dstCode === null) return;
       settled = true;
       cleanup();
-      if (srcCode === 0 && dstCode === 0) {
+      if (srcCode === 0 && dstCode === 0 && !gunzipErr) {
         resolve();
+      } else if (srcCode === 0 && gunzipErr) {
+        reject(
+          new ProviderError(`Decompression failed during transfer: ${gunzipErr.message}`, {
+            code: "TRANSFER_FAILED",
+            retryable: false,
+            cause: gunzipErr,
+          }),
+        );
       } else {
         const detail = [srcStderr.trim(), dstStderr.trim()].filter(Boolean).join(" | ");
+        if (isProxyBlockedSshError(detail)) {
+          reject(
+            new ProviderError(formatProxyBlockedMessage(detail), {
+              code: "SSH_FAILED",
+              httpStatus: 403,
+              retryable: false,
+            }),
+          );
+          return;
+        }
+        const sshExitCode =
+          srcCode === 255 || dstCode === 255 ? 255 : srcCode !== 0 ? srcCode : dstCode;
+        const transientSsh = isTransientSshTransportError(sshExitCode, detail);
         reject(
           new ProviderError(
             `Transfer pipeline failed (${src.command} exit ${srcCode}, ${dst.command} exit ${dstCode})${detail ? `: ${detail}` : ""}`,
-            { code: "TRANSFER_FAILED", retryable: false },
+            {
+              code: transientSsh ? "SSH_FAILED" : "TRANSFER_FAILED",
+              retryable: transientSsh,
+            },
           ),
         );
       }
@@ -1128,7 +1314,9 @@ export class ColabCliProvider implements ComputeProvider {
   private readonly logger?: ProviderLogger;
   private readonly execFn: ExecFn;
   private readonly retryDelaysMs: number[];
+  private readonly sshRetryDelaysMs: number[];
   private readonly tunnelReadyTimeoutMs: number;
+  private readonly sshProxyMode: "native" | "colab";
 
   private readonly activeSessions = new Map<string, GpuTier>();
   private readonly activeTunnels = new Map<string, Set<TunnelHandle>>();
@@ -1157,7 +1345,10 @@ export class ColabCliProvider implements ComputeProvider {
     this.logger = options.logger;
     this.execFn = options.execFn ?? defaultExecFn;
     this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_WAIT_DELAYS_MS;
+    this.sshRetryDelaysMs = options.sshRetryDelaysMs ?? DEFAULT_SSH_RETRY_DELAYS_MS;
     this.tunnelReadyTimeoutMs = options.tunnelReadyTimeoutMs ?? 30_000;
+    this.sshProxyMode =
+      options.sshProxyMode ?? (process.env.COLAB_FORGE_SSH_PROXY === "colab" ? "colab" : "native");
   }
 
   private async runColab(args: string[], options: ExecCallOptions = {}): Promise<ExecResult> {
@@ -1337,28 +1528,69 @@ export class ColabCliProvider implements ComputeProvider {
     await unlink(controlPath).catch(() => undefined);
   }
 
-  private buildSshArgs(sessionName: string, extraArgs: string[] = []): string[] {
+  private buildSshArgs(
+    sessionName: string,
+    extraArgs: string[] = [],
+    controlMaster = true,
+  ): string[] {
     assertValidSessionName(sessionName);
     const controlPath = this.getControlSocketPath(sessionName);
-    const proxyCommand = [
-      shellQuote(this.colabBin),
-      "--config",
-      shellQuote(this.sessionsJsonPath),
-      "ssh",
-      "--proxy-mode",
-      "-s",
-      shellQuote(sessionName),
-      "-i",
-      shellQuote(this.sshKeyPath),
-    ].join(" ");
+    const nullConfig = process.platform === "win32" ? "NUL" : "/dev/null";
+    const nativeProxyScript = this.sshProxyMode === "native" ? resolveNativeSshProxyScript() : null;
+    const proxyCommand = nativeProxyScript
+      ? [
+          shellQuote(process.execPath),
+          shellQuote(nativeProxyScript),
+          "--config",
+          shellQuote(this.sessionsJsonPath),
+          "--proxy-mode",
+          "-s",
+          shellQuote(sessionName),
+          "-i",
+          shellQuote(this.sshKeyPath),
+          "--colab-bin",
+          shellQuote(this.colabBin),
+        ].join(" ")
+      : [
+          shellQuote(this.colabBin),
+          "--config",
+          shellQuote(this.sessionsJsonPath),
+          "ssh",
+          "--proxy-mode",
+          "-s",
+          shellQuote(sessionName),
+          "-i",
+          shellQuote(this.sshKeyPath),
+        ].join(" ");
+
+    const muxArgs = controlMaster
+      ? [
+          "-o",
+          "ControlMaster=auto",
+          "-o",
+          "ControlPersist=120s",
+          "-o",
+          `ControlPath=${escapeSshPercent(controlPath)}`,
+        ]
+      : ["-o", "ControlMaster=no", "-o", "ControlPath=none"];
 
     return [
+      "-F",
+      nullConfig,
       "-i",
       this.sshKeyPath,
       "-o",
+      "IdentitiesOnly=yes",
+      "-o",
+      "PreferredAuthentications=publickey",
+      "-o",
+      "PasswordAuthentication=no",
+      "-o",
+      "NumberOfPasswordPrompts=0",
+      "-o",
       "StrictHostKeyChecking=no",
       "-o",
-      "UserKnownHostsFile=/dev/null",
+      `UserKnownHostsFile=${nullConfig}`,
       "-o",
       "BatchMode=yes",
       "-o",
@@ -1367,12 +1599,7 @@ export class ColabCliProvider implements ComputeProvider {
       "ServerAliveCountMax=3",
       "-o",
       "ConnectTimeout=30",
-      "-o",
-      "ControlMaster=auto",
-      "-o",
-      "ControlPersist=120s",
-      "-o",
-      `ControlPath=${escapeSshPercent(controlPath)}`,
+      ...muxArgs,
       "-o",
       `ProxyCommand=${escapeSshPercent(proxyCommand)}`,
       ...extraArgs,
@@ -1679,19 +1906,68 @@ export class ColabCliProvider implements ComputeProvider {
     await this.enforceConfigPermissions();
     await ensureEd25519Key(this.sshKeyPath);
 
-    const preferences: GpuTier[] = gpuPreferences.length > 0 ? gpuPreferences : ["T4"];
+    const preferences: GpuTier[] = gpuPreferences.length > 0 ? [...gpuPreferences] : ["T4"];
     const highMem = opts.highMem ?? this.defaultHighMem;
     const waitOnBusy = opts.waitOnBusy ?? false;
     const maxWaitMs = opts.maxWaitMs ?? 5 * 60 * 1000;
+    const maxRounds = opts.maxRounds ?? Number.POSITIVE_INFINITY;
     const deadline = Date.now() + maxWaitMs;
+
+    const rejectedGpus = new Set<GpuTier>();
+    const tierSummary = new Map<
+      GpuTier,
+      { code: ProviderErrorCode; httpStatus?: number; message: string }
+    >();
+
+    const formatTierFailure = (
+      code: ProviderErrorCode,
+      httpStatus: number | undefined,
+      message: string,
+    ): string => {
+      if (httpStatus === 503) return "HTTP 503 Service Unavailable";
+      if (httpStatus === 502) return "HTTP 502 Bad Gateway";
+      if (httpStatus === 504) return "HTTP 504 Gateway Timeout";
+      if (httpStatus === 400) return `HTTP 400 Rejected (${message.slice(0, 120)})`;
+      if (code === "TIMEOUT") return "Provision request timed out";
+      return httpStatus ? `HTTP ${httpStatus} (${message.slice(0, 120)})` : message.slice(0, 140);
+    };
+
+    const finalizeProvisioned = async (
+      gpu: GpuTier,
+      usedHighMem: boolean,
+    ): Promise<ProvisionResult> => {
+      await this.enforceConfigPermissions().catch(() => undefined);
+      const spec = GPU_SPECS[gpu];
+      const vramGb = usedHighMem && gpu === "A100" ? 80 : spec.vramGb;
+      const ramGb =
+        usedHighMem && gpu === "A100"
+          ? 167
+          : usedHighMem && (gpu === "T4" || gpu === "CPU")
+            ? 51
+            : spec.ramGb;
+      this.activeSessions.set(sessionName, gpu);
+      this.syncCaffeinate();
+      return {
+        sessionName,
+        gpu,
+        vramGb,
+        ramGb,
+        estCuPerHr: spec.estCuPerHr,
+        provisionedAt: new Date().toISOString(),
+      };
+    };
 
     let round = 0;
     let lastError: ProviderError | null = null;
 
     while (true) {
       round += 1;
+      const activePreferences = preferences.filter((g) => !rejectedGpus.has(g));
+      if (activePreferences.length === 0) {
+        break;
+      }
 
-      for (const gpu of preferences) {
+      for (const gpu of activePreferences) {
         if (opts.signal?.aborted) {
           throw new ProviderError("Provisioning cancelled", {
             code: "CANCELLED",
@@ -1704,46 +1980,114 @@ export class ColabCliProvider implements ComputeProvider {
           attempt: round,
           reason: lastError?.message,
         });
-
-        const args = buildProvisionArgs(sessionName, gpu, {
-          configPath: this.sessionsJsonPath,
-          highMem,
+        opts.onProgress?.({
+          type: "attempting",
+          gpu,
+          round,
+          ...(Number.isFinite(maxRounds) ? { maxRounds } : {}),
+          reason: lastError?.message,
         });
 
-        this.logger?.info({ sessionName, gpu, round }, "Provisioning Colab runtime");
-        const res = await this.runColab(args, {
-          signal: opts.signal,
-          timeoutMs: COLAB_PROVISION_TIMEOUT_MS,
-        });
-        const combined = `${res.stdout}\n${res.stderr}`;
-
-        const looksFailed =
-          res.exitCode !== 0 ||
-          /\b(?:Error:|Traceback|Service Unavailable|Allocation refused|Backend rejected)\b/i.test(
-            stripRichBoxBorders(combined),
+        const tryProvisionOnce = async (
+          useHighMem: boolean,
+        ): Promise<{ ok: true } | { ok: false; classified: ClassifiedColabError }> => {
+          const args = buildProvisionArgs(sessionName, gpu, {
+            configPath: this.sessionsJsonPath,
+            highMem: useHighMem,
+          });
+          this.logger?.info(
+            { sessionName, gpu, round, highMem: useHighMem },
+            "Provisioning Colab runtime",
           );
+          try {
+            const res = await this.runColab(args, {
+              signal: opts.signal,
+              timeoutMs: COLAB_PROVISION_TIMEOUT_MS,
+            });
+            const combined = `${res.stdout}\n${res.stderr}`;
+            const looksFailed =
+              res.exitCode !== 0 ||
+              /\b(?:Error:|Traceback|Service Unavailable|Allocation refused|Backend rejected)\b/i.test(
+                stripRichBoxBorders(combined),
+              );
+            if (!looksFailed) {
+              return { ok: true };
+            }
+            return { ok: false, classified: classifyColabError(combined) };
+          } catch (err) {
+            if (err instanceof ProviderError && err.code === "TIMEOUT") {
+              // Reconcile uncertain timeout: Colab may have finished assigning right before timeout.
+              const present = await this.isSessionPresentInConfig(sessionName).catch(() => false);
+              if (present) {
+                this.logger?.warn(
+                  { sessionName, gpu, round },
+                  "Colab provision timed out locally, but session appeared in config; adopting",
+                );
+                return { ok: true };
+              }
+              return {
+                ok: false,
+                classified: {
+                  code: "TIMEOUT",
+                  retryable: true,
+                  message: err.message,
+                },
+              };
+            }
+            throw err;
+          }
+        };
 
-        if (!looksFailed) {
-          await this.enforceConfigPermissions().catch(() => undefined);
-          const spec = GPU_SPECS[gpu];
-          this.activeSessions.set(sessionName, gpu);
-          this.syncCaffeinate();
-          return {
-            sessionName,
-            gpu,
-            vramGb: spec.vramGb,
-            ramGb: spec.ramGb,
-            estCuPerHr: spec.estCuPerHr,
-            provisionedAt: new Date().toISOString(),
-          };
+        const willPassHighMem = highMem && !HIGH_MEM_UNSUPPORTED_GPUS.includes(gpu);
+        let usedHighMem = willPassHighMem;
+        let outcome = await tryProvisionOnce(willPassHighMem);
+
+        // If `--high-mem` caused an HTTP 400 (e.g. Google changed shape support for this tier),
+        // automatically retry the same tier once with standard shape before rejecting it.
+        if (!outcome.ok && willPassHighMem && outcome.classified.code === "BAD_REQUEST") {
+          this.logger?.warn(
+            { sessionName, gpu, round },
+            "Colab rejected --high-mem for tier; retrying once with standard memory shape",
+          );
+          usedHighMem = false;
+          outcome = await tryProvisionOnce(false);
         }
 
-        const classified = classifyColabError(combined);
+        if (outcome.ok) {
+          return finalizeProvisioned(gpu, usedHighMem);
+        }
+
+        const { classified } = outcome;
         const providerErr = new ProviderError(classified.message, {
           code: classified.code,
           httpStatus: classified.httpStatus,
           retryable: classified.retryable,
         });
+
+        tierSummary.set(gpu, {
+          code: classified.code,
+          httpStatus: classified.httpStatus,
+          message: classified.message,
+        });
+
+        // Per-accelerator HTTP 400 rejection (e.g. entitlement/headless rejection for G4/H100):
+        // mark this tier rejected for remaining rounds and fall back to the next tier in preferences.
+        if (classified.code === "BAD_REQUEST") {
+          rejectedGpus.add(gpu);
+          opts.onProgress?.({
+            type: "rejected",
+            gpu,
+            round,
+            httpStatus: classified.httpStatus ?? 400,
+            reason: classified.message,
+          });
+          this.logger?.warn(
+            { sessionName, gpu, code: classified.code, httpStatus: classified.httpStatus },
+            "Colab rejected GPU tier (HTTP 400); skipping tier and trying next fallback",
+          );
+          lastError = providerErr;
+          continue;
+        }
 
         if (!classified.retryable) {
           this.logger?.warn(
@@ -1753,14 +2097,26 @@ export class ColabCliProvider implements ComputeProvider {
           throw providerErr;
         }
 
+        opts.onProgress?.({
+          type: "busy",
+          gpu,
+          round,
+          httpStatus: classified.httpStatus,
+          reason: formatTierFailure(classified.code, classified.httpStatus, classified.message),
+        });
         this.logger?.warn(
-          { sessionName, gpu, code: classified.code, httpStatus: classified.httpStatus },
+          { sessionName, gpu, code: classified.code, httpStatus: classified.httpStatus, round },
           "Colab GPU tier busy; trying next fallback",
         );
         lastError = providerErr;
       }
 
-      if (!waitOnBusy) {
+      const remainingCandidates = preferences.filter((g) => !rejectedGpus.has(g));
+      if (remainingCandidates.length === 0) {
+        break;
+      }
+
+      if (!waitOnBusy || round >= maxRounds) {
         break;
       }
 
@@ -1771,9 +2127,52 @@ export class ColabCliProvider implements ComputeProvider {
 
       const idx = Math.min(round - 1, this.retryDelaysMs.length - 1);
       const baseDelay = this.retryDelaysMs[idx] ?? 30_000;
-      const jitter = baseDelay >= 10_000 ? Math.floor((Math.random() - 0.5) * 4000) : 0;
+      const jitter = baseDelay >= 5_000 ? Math.floor((Math.random() - 0.5) * 2_500) : 0;
       const delayMs = Math.max(10, Math.min(remainingMs, baseDelay + jitter));
+      opts.onProgress?.({
+        type: "waiting",
+        gpu: remainingCandidates[0]!,
+        round: round + 1,
+        delayMs,
+        ...(Number.isFinite(maxRounds) ? { maxRounds } : {}),
+        reason: `Waiting ${Math.round(delayMs / 1000)}s before retry round ${round + 1}`,
+      });
       await sleepWithSignal(delayMs, opts.signal);
+    }
+
+    const allRejected = preferences.every((g) => rejectedGpus.has(g));
+    if (tierSummary.size > 0) {
+      const parts = preferences
+        .filter((g) => tierSummary.has(g))
+        .map((g) => {
+          const entry = tierSummary.get(g)!;
+          return `${g}: ${formatTierFailure(entry.code, entry.httpStatus, entry.message)}`;
+        });
+      const summary = parts.join("; ");
+      if (allRejected) {
+        throw new ProviderError(
+          `Colab rejected all requested GPU tiers (${summary}). Try another tier (e.g. L4 or T4) or check account entitlement.`,
+          {
+            code: "BAD_REQUEST",
+            httpStatus: 400,
+            retryable: false,
+            cause: lastError ?? undefined,
+          },
+        );
+      }
+      const primaryHttpStatus =
+        lastError?.httpStatus ??
+        [...tierSummary.values()].find((e) => e.httpStatus === 503)?.httpStatus ??
+        [...tierSummary.values()].find((e) => e.httpStatus !== undefined)?.httpStatus;
+      throw new ProviderError(
+        `No Colab GPU available after ${round} round${round === 1 ? "" : "s"} (${summary}).`,
+        {
+          code: "GPU_UNAVAILABLE",
+          httpStatus: primaryHttpStatus,
+          retryable: true,
+          cause: lastError ?? undefined,
+        },
+      );
     }
 
     throw (
@@ -1843,26 +2242,97 @@ export class ColabCliProvider implements ComputeProvider {
     }
     const fullScript = `${headerParts.join("")}${script}`;
 
-    const sshArgs = [...this.buildSshArgs(sessionName, ["-T"]), "bash -s"];
+    const maxRetries = this.sshRetryDelaysMs.length;
     const startMs = Date.now();
-    const res = await this.execFn(this.sshBin, sshArgs, {
-      env: buildSshEnv(),
-      input: fullScript,
-      timeoutMs: opts.timeoutMs,
-      signal: opts.signal,
-      onStdoutLine: opts.onStdout,
-      onStderrLine: opts.onStderr,
-    });
+    let lastRes: RunScriptResult | null = null;
 
-    return {
-      exitCode: res.exitCode,
-      stdout: res.stdout,
-      stderr: res.stderr,
-      durationMs: Date.now() - startMs,
-    };
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (opts.signal?.aborted) {
+        throw new ProviderError("Remote script cancelled", {
+          code: "CANCELLED",
+          retryable: false,
+        });
+      }
+
+      const useControlMaster = attempt < 2;
+      const sshArgs = [...this.buildSshArgs(sessionName, ["-T"], useControlMaster), "bash -s"];
+      let sawStdoutLine = false;
+      const onStdoutWrapped = opts.onStdout
+        ? (line: string) => {
+            sawStdoutLine = true;
+            opts.onStdout?.(line);
+          }
+        : undefined;
+
+      const res = await this.execFn(this.sshBin, sshArgs, {
+        env: buildSshEnv(),
+        input: fullScript,
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+        onStdoutLine: onStdoutWrapped,
+        onStderrLine: opts.onStderr,
+      });
+
+      lastRes = {
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        durationMs: Date.now() - startMs,
+      };
+
+      if (res.exitCode === 0) {
+        return lastRes;
+      }
+
+      if (isProxyBlockedSshError(res.stderr, res.stdout)) {
+        throw new ProviderError(formatProxyBlockedMessage(res.stderr || res.stdout), {
+          code: "SSH_FAILED",
+          httpStatus: 403,
+          retryable: false,
+        });
+      }
+
+      // Only retry if the SSH transport failed BEFORE the remote script produced any stdout
+      // (so we never duplicate side-effects of a script that already started executing).
+      const canRetryTransport =
+        !sawStdoutLine &&
+        res.stdout.trim().length === 0 &&
+        !opts.signal?.aborted &&
+        attempt < maxRetries &&
+        isTransientSshTransportError(res.exitCode, res.stderr, res.stdout);
+
+      if (!canRetryTransport) {
+        return lastRes;
+      }
+
+      const delayMs = this.sshRetryDelaysMs[attempt] ?? 3_000;
+      this.logger?.warn(
+        {
+          sessionName,
+          attempt: attempt + 1,
+          maxRetries,
+          useControlMaster,
+          nextUseControlMaster: attempt + 1 < 2,
+          delayMs,
+          stderr: res.stderr.trim().slice(0, 240),
+        },
+        "Transient SSH transport failure in runRemoteScript; resetting ControlMaster and retrying",
+      );
+      await this.closeControlMaster(sessionName).catch(() => undefined);
+      if (delayMs > 0) {
+        await sleepWithSignal(delayMs, opts.signal);
+      }
+    }
+
+    return lastRes!;
   }
 
-  async uploadPath(sessionName: string, localPath: string, remotePath: string): Promise<void> {
+  async uploadPath(
+    sessionName: string,
+    localPath: string,
+    remotePath: string,
+    opts?: TransferOptions,
+  ): Promise<void> {
     assertValidSessionName(sessionName);
     await ensureEd25519Key(this.sshKeyPath);
     await this.ensureControlDir();
@@ -1924,15 +2394,65 @@ export class ColabCliProvider implements ComputeProvider {
       }
     }
 
-    const sshArgs = [...this.buildSshArgs(sessionName, ["-T"]), remoteCmd];
-    await runPipedProcesses(
-      { command: "tar", args: tarArgs, env: tarEnv },
-      { command: this.sshBin, args: sshArgs, env: sshEnv },
-      { timeoutMs: DEFAULT_TRANSFER_TIMEOUT_MS },
-    );
+    const maxRetries = this.sshRetryDelaysMs.length;
+    const timeoutMs = opts?.timeoutMs ?? DEFAULT_TRANSFER_TIMEOUT_MS;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (opts?.signal?.aborted) {
+        throw new ProviderError("Transfer cancelled", { code: "CANCELLED", retryable: false });
+      }
+
+      // After 2 ControlMaster attempts, fall back to direct non-multiplexed SSH (`ControlMaster=no`)
+      // to bypass any stuck ControlPersist socket or mux handshake race.
+      const useControlMaster = attempt < 2;
+      const sshArgs = [...this.buildSshArgs(sessionName, ["-T"], useControlMaster), remoteCmd];
+
+      try {
+        await runPipedProcesses(
+          { command: "tar", args: tarArgs, env: tarEnv },
+          { command: this.sshBin, args: sshArgs, env: sshEnv },
+          { timeoutMs, signal: opts?.signal },
+        );
+        return;
+      } catch (err) {
+        const retryable =
+          err instanceof ProviderError &&
+          err.retryable &&
+          err.code !== "CANCELLED" &&
+          !opts?.signal?.aborted &&
+          attempt < maxRetries;
+        if (!retryable) {
+          throw err;
+        }
+        const delayMs = this.sshRetryDelaysMs[attempt] ?? 3_000;
+        this.logger?.warn(
+          {
+            sessionName,
+            localPath: resolvedLocal,
+            remotePath,
+            attempt: attempt + 1,
+            maxRetries,
+            useControlMaster,
+            nextUseControlMaster: attempt + 1 < 2,
+            delayMs,
+            err: err.message,
+          },
+          "Transient SSH transfer failure during uploadPath; resetting ControlMaster and retrying",
+        );
+        await this.closeControlMaster(sessionName).catch(() => undefined);
+        if (delayMs > 0) {
+          await sleepWithSignal(delayMs, opts?.signal);
+        }
+      }
+    }
   }
 
-  async downloadPath(sessionName: string, remotePath: string, localPath: string): Promise<void> {
+  async downloadPath(
+    sessionName: string,
+    remotePath: string,
+    localPath: string,
+    opts?: TransferOptions,
+  ): Promise<void> {
     assertValidSessionName(sessionName);
     await ensureEd25519Key(this.sshKeyPath);
     await this.ensureControlDir();
@@ -1943,38 +2463,83 @@ export class ColabCliProvider implements ComputeProvider {
     const sshEnv = buildSshEnv();
 
     const remoteCmd = `tar -czf - -C ${shellQuote(remotePath)} .`;
-    const sshArgs = [...this.buildSshArgs(sessionName, ["-T"]), remoteCmd];
 
     const envMaxBytes = Number.parseInt(process.env.COLAB_FORGE_MAX_DOWNLOAD_BYTES ?? "", 10);
     const maxDownloadBytes =
       Number.isFinite(envMaxBytes) && envMaxBytes > 0 ? envMaxBytes : DEFAULT_MAX_DOWNLOAD_BYTES;
+    const timeoutMs = opts?.timeoutMs ?? DEFAULT_TRANSFER_TIMEOUT_MS;
+    const maxRetries = this.sshRetryDelaysMs.length;
 
-    let stagingDir: string;
-    try {
-      stagingDir = await mkdtemp(path.join(path.dirname(resolvedLocal), ".colab-forge-dl-"));
-    } catch {
-      stagingDir = await mkdtemp(path.join(os.tmpdir(), "colab-forge-dl-"));
-    }
+    const createStagingDir = async (): Promise<string> => {
+      let dir: string;
+      try {
+        dir = await mkdtemp(path.join(path.dirname(resolvedLocal), ".colab-forge-dl-"));
+      } catch {
+        dir = await mkdtemp(path.join(os.tmpdir(), "colab-forge-dl-"));
+      }
+      await chmod(dir, 0o700);
+      return dir;
+    };
 
-    try {
-      await chmod(stagingDir, 0o700);
-      await runPipedProcesses(
-        { command: this.sshBin, args: sshArgs, env: sshEnv },
-        {
-          command: "tar",
-          args: ["-xf", "-", "--no-same-owner", "--no-same-permissions", "-C", stagingDir],
-          env: tarEnv,
-        },
-        {
-          timeoutMs: DEFAULT_TRANSFER_TIMEOUT_MS,
-          maxBytes: maxDownloadBytes,
-          gunzip: true,
-        },
-      );
-      await sanitizeExtractedTree(stagingDir);
-      await copyVerifiedTree(stagingDir, resolvedLocal);
-    } finally {
-      await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (opts?.signal?.aborted) {
+        throw new ProviderError("Transfer cancelled", { code: "CANCELLED", retryable: false });
+      }
+
+      const useControlMaster = attempt < 2;
+      const sshArgs = [...this.buildSshArgs(sessionName, ["-T"], useControlMaster), remoteCmd];
+      const stagingDir = await createStagingDir();
+
+      try {
+        await runPipedProcesses(
+          { command: this.sshBin, args: sshArgs, env: sshEnv },
+          {
+            command: "tar",
+            args: ["-xf", "-", "--no-same-owner", "--no-same-permissions", "-C", stagingDir],
+            env: tarEnv,
+          },
+          {
+            timeoutMs,
+            maxBytes: maxDownloadBytes,
+            gunzip: true,
+            signal: opts?.signal,
+          },
+        );
+        await sanitizeExtractedTree(stagingDir);
+        await copyVerifiedTree(stagingDir, resolvedLocal);
+        return;
+      } catch (err) {
+        const retryable =
+          err instanceof ProviderError &&
+          err.retryable &&
+          err.code !== "CANCELLED" &&
+          !opts?.signal?.aborted &&
+          attempt < maxRetries;
+        if (!retryable) {
+          throw err;
+        }
+        const delayMs = this.sshRetryDelaysMs[attempt] ?? 3_000;
+        this.logger?.warn(
+          {
+            sessionName,
+            remotePath,
+            localPath: resolvedLocal,
+            attempt: attempt + 1,
+            maxRetries,
+            useControlMaster,
+            nextUseControlMaster: attempt + 1 < 2,
+            delayMs,
+            err: err.message,
+          },
+          "Transient SSH transfer failure during downloadPath; resetting ControlMaster and retrying",
+        );
+        await this.closeControlMaster(sessionName).catch(() => undefined);
+        if (delayMs > 0) {
+          await sleepWithSignal(delayMs, opts?.signal);
+        }
+      } finally {
+        await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
   }
 
@@ -2250,6 +2815,13 @@ export class ColabCliProvider implements ComputeProvider {
       if (tunnelState.initialExitError) {
         const msg = tunnelState.initialExitError;
         await handle.close();
+        if (isProxyBlockedSshError(msg)) {
+          throw new ProviderError(formatProxyBlockedMessage(msg), {
+            code: "SSH_FAILED",
+            httpStatus: 403,
+            retryable: false,
+          });
+        }
         throw new ProviderError(msg, {
           code: "TUNNEL_FAILED",
           retryable: true,

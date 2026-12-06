@@ -64,12 +64,12 @@ export const GPU_SPECS: Readonly<Record<GpuTier, GpuSpec>> = {
     vramGb: 80,
     ramGb: 176,
     estCuPerHr: 18.05,
-    supportsHighMem: true,
+    supportsHighMem: false,
   },
 };
 
-/** Colab backend rejects `--high-mem` (`shape=hm`) on these GPU tiers. */
-export const HIGH_MEM_UNSUPPORTED_GPUS: readonly GpuTier[] = ["G4", "L4"] as const;
+/** Colab backend rejects `--high-mem` (`shape=hm`) with HTTP 400 on these single-shape GPU tiers. */
+export const HIGH_MEM_UNSUPPORTED_GPUS: readonly GpuTier[] = ["G4", "L4", "H100"] as const;
 
 /** Default remote loopback port for Colab worker processes (never 8080). */
 export const DEFAULT_REMOTE_PORT = 8090;
@@ -157,6 +157,8 @@ export const SessionRecordSchema = z.object({
   configKey: z.string().optional(),
   estimatedCuSpent: z.number().nonnegative(),
   endpoint: z.string().nullable(),
+  providerEndpoint: z.string().optional(),
+  managedBy: z.enum(["daemon", "imported"]).optional(),
   urls: z.record(z.string(), z.string()),
   stage: z.string().optional(),
   error: z.string().optional(),

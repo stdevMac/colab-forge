@@ -25,6 +25,8 @@ import {
   classifyColabError,
   copyVerifiedTree,
   ensureEd25519Key,
+  isProxyBlockedSshError,
+  isTransientSshTransportError,
   parseColabStatusOutput,
   parseColabUsageOutput,
   runPipedProcesses,
@@ -207,7 +209,7 @@ describe("stripRichBoxBorders & classifyColabError", () => {
 });
 
 describe("buildProvisionArgs", () => {
-  it("never passes --high-mem for G4 or L4, and allows it for T4/A100/H100/CPU", () => {
+  it("never passes --high-mem for G4, L4, or H100, and allows it for T4/A100/CPU", () => {
     const configPath = "/tmp/colab-forge/sessions.json";
 
     expect(buildProvisionArgs("s1", "G4", { configPath, highMem: true })).toEqual([
@@ -228,6 +230,16 @@ describe("buildProvisionArgs", () => {
       "s2",
       "--gpu",
       "L4",
+    ]);
+
+    expect(buildProvisionArgs("s6", "H100", { configPath, highMem: true })).toEqual([
+      "--config",
+      configPath,
+      "new",
+      "-s",
+      "s6",
+      "--gpu",
+      "H100",
     ]);
 
     expect(buildProvisionArgs("s3", "A100", { configPath, highMem: true })).toEqual([
@@ -430,6 +442,33 @@ describe("ColabCliProvider provisioning, env & SSH execution", () => {
     ).toBe(true);
     expect(captured!.input).toContain("export HF_HUB_ENABLE_HF_TRANSFER=1");
     expect(captured!.input).toContain("nvidia-smi");
+  });
+
+  it("uses native origin-free colab-ssh-proxy by default and allows opting into colab ssh --proxy-mode", async () => {
+    const tmpDir = await makeTempDir();
+    const capturedProxies: string[] = [];
+
+    for (const mode of ["native", "colab"] as const) {
+      const provider = new ColabCliProvider({
+        configDir: tmpDir,
+        colabBin: "/usr/local/bin/colab",
+        sshBin: "/usr/bin/ssh",
+        sshProxyMode: mode,
+        enableCaffeinate: false,
+        execFn: async (_cmd, args) => {
+          const proxyArg = args.find((a) => a.startsWith("ProxyCommand=")) ?? "";
+          capturedProxies.push(proxyArg);
+          return { exitCode: 0, stdout: "ok\n", stderr: "" };
+        },
+      });
+      await provider.runRemoteScript("sess-proxy", "echo hi\n");
+    }
+
+    expect(capturedProxies[0]).toContain("colab-ssh-proxy.js");
+    expect(capturedProxies[0]).toContain("--colab-bin /usr/local/bin/colab");
+    expect(capturedProxies[1]).toContain("/usr/local/bin/colab");
+    expect(capturedProxies[1]).toContain("ssh --proxy-mode");
+    expect(capturedProxies[1]).not.toContain("colab-ssh-proxy.js");
   });
 });
 
@@ -932,5 +971,308 @@ describe("ColabCliProvider stream, archive & transfer hardening", () => {
 
     const exitCall = execCalls.find((c) => c.args.includes("-O") && c.args.includes("exit"));
     expect(exitCall).toBeDefined();
+  }, 10_000);
+
+  it("strips wrapped Rich tracebacks, infers 503 status, and distinguishes proxy-blocked 403 WebSocket errors", () => {
+    const wrappedTraceback = [
+      "[colab] Creating session 'cf-job-xwf51rsr'...",
+      "╭───────────────────── Traceback (most recent call last) ──────────────────────╮",
+      "│ /Users/maceo/.local/share/uv/tools/google-colab-cli/lib/python3.14/site-pack │",
+      "│   shape=shape                                                                │",
+      "│   361 │   raise ColabRequestError(...)                                       │",
+      "╰──────────────────────────────────────────────────────────────────────────────╯",
+      "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign?variant=GPU&accelerator=T4: Service Unavailable",
+    ].join("\n");
+
+    const stripped = stripRichBoxBorders(wrappedTraceback);
+    expect(stripped).not.toContain("site-pack");
+    expect(stripped).not.toContain("shape=shape");
+    expect(stripped).toContain("ColabRequestError: Failed to issue request POST");
+
+    const classified503 = classifyColabError(wrappedTraceback);
+    expect(classified503.code).toBe("GPU_UNAVAILABLE");
+    expect(classified503.httpStatus).toBe(503);
+    expect(classified503.retryable).toBe(true);
+
+    const proxy403 =
+      "[colab] WebSocket upgrade rejected (HTTP 403): 403 Forbidden: WebSocket upgrades are not allowed from the agent sandbox proxy";
+    expect(isProxyBlockedSshError(proxy403)).toBe(true);
+    expect(isTransientSshTransportError(255, proxy403)).toBe(false);
+    const classifiedProxy = classifyColabError(proxy403);
+    expect(classifiedProxy.code).toBe("SSH_FAILED");
+    expect(classifiedProxy.httpStatus).toBe(403);
+    expect(classifiedProxy.retryable).toBe(false);
+    expect(classifiedProxy.message).toMatch(/sandboxed proxy/i);
+
+    const nativeProxyConnect403 = "[colab-proxy] HTTP proxy rejected CONNECT (HTTP 403): Forbidden";
+    expect(isProxyBlockedSshError(nativeProxyConnect403)).toBe(true);
+
+    // Colab's own runtime-proxy HTTP 403 must NOT be misclassified as a local sandbox proxy block.
+    const colabRuntime403 =
+      "[colab] Forbidden (HTTP 403): the server refused this request; the runtime-proxy token may lack permission for this action. (A runtime without SSH enabled returns 404, not 403.) Connection closed by UNKNOWN port 65535";
+    expect(isProxyBlockedSshError(colabRuntime403)).toBe(false);
+    expect(isTransientSshTransportError(255, colabRuntime403)).toBe(false);
+    const classifiedColab403 = classifyColabError(colabRuntime403);
+    expect(classifiedColab403.code).toBe("SSH_FAILED");
+    expect(classifiedColab403.httpStatus).toBe(403);
+    expect(classifiedColab403.retryable).toBe(false);
+    expect(classifiedColab403.message).not.toMatch(/sandboxed proxy/i);
+
+    expect(isTransientSshTransportError(255, "Connection closed by UNKNOWN port 65535\n")).toBe(
+      true,
+    );
+    expect(isTransientSshTransportError(255, "Permission denied (publickey).\n")).toBe(false);
+    expect(isTransientSshTransportError(1, "Traceback: ValueError: bad tensor shape\n")).toBe(
+      false,
+    );
+  });
+
+  it("skips HTTP 400 rejected GPUs (e.g. G4), auto-downgrades --high-mem 400, and retries 503s across rounds", async () => {
+    const tmpDir = await makeTempDir();
+    const calls: Array<{ gpu: string; highMem: boolean }> = [];
+    let l4Attempts = 0;
+
+    const provider = new ColabCliProvider({
+      configDir: tmpDir,
+      defaultHighMem: true,
+      enableCaffeinate: false,
+      retryDelaysMs: [10, 10],
+      execFn: async (_cmd, args) => {
+        const gpuIdx = args.indexOf("--gpu");
+        const gpu = gpuIdx !== -1 ? args[gpuIdx + 1]! : "CPU";
+        const highMem = args.includes("--high-mem");
+        calls.push({ gpu, highMem });
+
+        // G4 is permanently rejected with HTTP 400 on this account
+        if (gpu === "G4") {
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr: "[colab] Backend rejected accelerator 'G4' (HTTP 400 Bad Request)",
+          };
+        }
+        // A100 hits 400 with --high-mem, then hits 503 with standard shape
+        if (gpu === "A100") {
+          if (highMem) {
+            return {
+              exitCode: 1,
+              stdout: "",
+              stderr: "ColabRequestError: 400 Bad Request (shape=hm unsupported)",
+            };
+          }
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr:
+              "ColabRequestError: Failed to issue request POST /tun/m/assign: Service Unavailable",
+          };
+        }
+        // L4 hits 503 on round 1, succeeds on round 2
+        if (gpu === "L4") {
+          l4Attempts += 1;
+          if (l4Attempts === 1) {
+            return {
+              exitCode: 1,
+              stdout: "",
+              stderr:
+                "ColabRequestError: Failed to issue request POST /tun/m/assign: Service Unavailable",
+            };
+          }
+          return {
+            exitCode: 0,
+            stdout: "[colab] Creating session 'retry-job'...\n[colab] Session READY.\n",
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected gpu" };
+      },
+    });
+
+    const events: string[] = [];
+    const result = await provider.provision("retry-job", ["G4", "A100", "L4"], {
+      waitOnBusy: true,
+      maxWaitMs: 5_000,
+      onProgress: (ev) => events.push(`${ev.type}:${ev.gpu}:r${ev.round}`),
+    });
+
+    expect(result.gpu).toBe("L4");
+    // Round 1: G4 (rejected, no --high-mem), A100 (+hm -> 400 -> retry without hm -> 503), L4 (503)
+    // Round 2: G4 skipped!, A100 (retried), L4 (OK!)
+    expect(calls.filter((c) => c.gpu === "G4")).toHaveLength(1);
+    expect(calls.some((c) => c.gpu === "A100" && c.highMem)).toBe(true);
+    expect(calls.some((c) => c.gpu === "A100" && !c.highMem)).toBe(true);
+    expect(events).toContain("rejected:G4:r1");
+    expect(events).toContain("busy:L4:r1");
+    expect(events).toContain("waiting:A100:r2");
+  });
+
+  it("throws clean structured summary when all tiers are rejected with 400 without sleeping", async () => {
+    const tmpDir = await makeTempDir();
+    const provider = new ColabCliProvider({
+      configDir: tmpDir,
+      enableCaffeinate: false,
+      retryDelaysMs: [60_000],
+      execFn: async (_cmd, args) => {
+        const gpu = args[args.indexOf("--gpu") + 1] ?? "CPU";
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: `[colab] Backend rejected accelerator '${gpu}' (HTTP 400)`,
+        };
+      },
+    });
+
+    const startMs = Date.now();
+    await expect(
+      provider.provision("all-bad", ["G4", "H100"], { waitOnBusy: true, maxWaitMs: 60_000 }),
+    ).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      httpStatus: 400,
+      retryable: false,
+    });
+    expect(Date.now() - startMs).toBeLessThan(2_000);
+  });
+
+  it("isolates SSH from ~/.ssh/config and ssh-agent, retries Connection closed by UNKNOWN port 65535, and falls back to ControlMaster=no", async () => {
+    const tmpDir = await makeTempDir();
+    const sshCalls: string[][] = [];
+
+    const provider = new ColabCliProvider({
+      configDir: tmpDir,
+      colabBin: "/usr/local/bin/colab",
+      sshBin: "/usr/bin/ssh",
+      enableCaffeinate: false,
+      sshRetryDelaysMs: [0, 0, 0],
+      execFn: async (_cmd, args) => {
+        if (args.includes("-O") && args.includes("exit")) {
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        sshCalls.push(args);
+        if (sshCalls.length <= 2) {
+          return {
+            exitCode: 255,
+            stdout: "",
+            stderr: "Connection closed by UNKNOWN port 65535\n",
+          };
+        }
+        return { exitCode: 0, stdout: "ok-after-fallback\n", stderr: "" };
+      },
+    });
+
+    const res = await provider.runRemoteScript("sess-ssh-retry", "echo ok\n");
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toContain("ok-after-fallback");
+    expect(sshCalls).toHaveLength(3);
+
+    // Every SSH call isolates user ~/.ssh/config and restricts auth to the dedicated colab-forge key
+    for (const args of sshCalls) {
+      expect(args).toContain("-F");
+      expect(args).toContain("IdentitiesOnly=yes");
+      expect(args).toContain("PreferredAuthentications=publickey");
+      expect(args).toContain("PasswordAuthentication=no");
+    }
+    // Attempts 0 & 1 use ControlMaster=auto; attempt 2 falls back to ControlMaster=no
+    expect(sshCalls[0]).toContain("ControlMaster=auto");
+    expect(sshCalls[1]).toContain("ControlMaster=auto");
+    expect(sshCalls[2]).toContain("ControlMaster=no");
+    expect(sshCalls[2]).toContain("ControlPath=none");
+
+    // Never retry non-255 Python/script failures or scripts that already emitted stdout
+    let scriptFailCalls = 0;
+    const nonRetryProvider = new ColabCliProvider({
+      configDir: tmpDir,
+      sshBin: "/usr/bin/ssh",
+      enableCaffeinate: false,
+      sshRetryDelaysMs: [0, 0],
+      execFn: async () => {
+        scriptFailCalls += 1;
+        return { exitCode: 1, stdout: "", stderr: "RuntimeError: CUDA OOM\n" };
+      },
+    });
+    const failedRes = await nonRetryProvider.runRemoteScript("sess-py-fail", "python3 train.py\n");
+    expect(failedRes.exitCode).toBe(1);
+    expect(scriptFailCalls).toBe(1);
+  });
+
+  it("retries uploadPath and downloadPath across Connection closed by UNKNOWN port 65535 and switches to ControlMaster=no", async () => {
+    if (process.platform === "win32") return;
+    const tmpDir = await makeTempDir();
+    const workFile = path.join(tmpDir, "train.py");
+    await writeFile(workFile, "print('hello colab')\n", "utf8");
+
+    const attemptCounterFile = path.join(tmpDir, "upload-attempts.txt");
+    const argsLogFile = path.join(tmpDir, "upload-args.jsonl");
+    const remoteArchiveFile = path.join(tmpDir, "uploaded.tar.gz");
+    const fakeSsh = path.join(tmpDir, "fake-upload-ssh.mjs");
+    await writeFile(
+      fakeSsh,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        "const args = process.argv.slice(2);",
+        `if (args.includes("-O")) { process.exit(0); }`,
+        `fs.appendFileSync(${JSON.stringify(argsLogFile)}, JSON.stringify(args) + "\\n");`,
+        `let n = 0; try { n = Number(fs.readFileSync(${JSON.stringify(attemptCounterFile)}, "utf8").trim()) || 0; } catch {}`,
+        `n += 1; fs.writeFileSync(${JSON.stringify(attemptCounterFile)}, String(n));`,
+        'if (n <= 2) { process.stderr.write("Connection closed by UNKNOWN port 65535\\n"); process.exit(255); }',
+        `const out = fs.createWriteStream(${JSON.stringify(remoteArchiveFile)});`,
+        "process.stdin.pipe(out);",
+        'out.on("finish", () => process.exit(0));',
+      ].join("\n"),
+      "utf8",
+    );
+    await chmod(fakeSsh, 0o755);
+
+    const provider = new ColabCliProvider({
+      configDir: tmpDir,
+      sshBin: fakeSsh,
+      enableCaffeinate: false,
+      sshRetryDelaysMs: [0, 0, 0],
+      execFn: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    });
+
+    await provider.uploadPath("sess-up", workFile, "/content/train.py");
+
+    const loggedAttempts = (await readFile(argsLogFile, "utf8"))
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as string[]);
+    expect(loggedAttempts).toHaveLength(3);
+    expect(loggedAttempts[0]).toContain("ControlMaster=auto");
+    expect(loggedAttempts[2]).toContain("ControlMaster=no");
+    const uploadedStat = await stat(remoteArchiveFile);
+    expect(uploadedStat.size).toBeGreaterThan(0);
+
+    // Now test downloadPath recovering from Connection closed by UNKNOWN port 65535 on attempt 1
+    const dlCounterFile = path.join(tmpDir, "dl-attempts.txt");
+    const fakeDlSsh = path.join(tmpDir, "fake-dl-ssh.mjs");
+    await writeFile(
+      fakeDlSsh,
+      [
+        `#!${process.execPath}`,
+        'import fs from "node:fs";',
+        "const args = process.argv.slice(2);",
+        `if (args.includes("-O")) { process.exit(0); }`,
+        `let n = 0; try { n = Number(fs.readFileSync(${JSON.stringify(dlCounterFile)}, "utf8").trim()) || 0; } catch {}`,
+        `n += 1; fs.writeFileSync(${JSON.stringify(dlCounterFile)}, String(n));`,
+        'if (n === 1) { process.stderr.write("Connection closed by UNKNOWN port 65535\\n"); process.exit(255); }',
+        `fs.createReadStream(${JSON.stringify(remoteArchiveFile)}).pipe(process.stdout);`,
+      ].join("\n"),
+      "utf8",
+    );
+    await chmod(fakeDlSsh, 0o755);
+
+    const dlProvider = new ColabCliProvider({
+      configDir: tmpDir,
+      sshBin: fakeDlSsh,
+      enableCaffeinate: false,
+      sshRetryDelaysMs: [0, 0],
+      execFn: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    });
+
+    const dlTargetDir = path.join(tmpDir, "downloaded");
+    await dlProvider.downloadPath("sess-dl", "/content/output", dlTargetDir);
+    const extracted = await readFile(path.join(dlTargetDir, "train.py"), "utf8");
+    expect(extracted).toBe("print('hello colab')\n");
   }, 10_000);
 });

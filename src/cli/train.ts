@@ -22,6 +22,7 @@ LoRA Options:
   --dataset <pathOrId>     Local .jsonl/.json/.csv path or Hugging Face dataset ID (required)
   --text-field <name>      Custom text column name in dataset
   --gpu <list>             Comma-separated GPU fallback chain (e.g. L4,A100)
+  --high-mem               Request High-RAM runtime shape (e.g. A100 80 GB VRAM / 167 GB RAM)
   --steps <n>              Max training steps (default: 50)
   --epochs <float>         Number of training epochs (overrides steps when set)
   --lora-r <n>             LoRA rank (default: 16)
@@ -37,6 +38,8 @@ LoRA Options:
   --save-checkpoints       Save intermediate checkpoints during training
   --trust-remote-code      Allow executing remote HF model code (requires daemon opt-in)
   --keep-alive             Keep the Colab VM running after download (default: auto-stop)
+  --no-wait                Fail fast on 503 instead of retrying busy GPUs
+  --max-wait <sec>         Maximum seconds to retry busy/503 GPUs (default: 300)
   --port <port>            Local daemon port to submit to if running (default: ${DEFAULT_DAEMON_PORT})
   --standalone             Bypass running daemon and orchestrate directly
   --json                   Output final job record as JSON
@@ -48,7 +51,10 @@ Script Options:
   --packages <pkg>         Extra Python package to install (repeatable or comma-separated)
   --env <KEY=VALUE>        Environment variable to inject into remote script (repeatable)
   --gpu <list>             Comma-separated GPU fallback chain (default: T4,L4,A100)
+  --high-mem               Request High-RAM runtime shape (e.g. A100 80 GB VRAM / 167 GB RAM)
   --keep-alive             Keep the Colab VM running after download (default: auto-stop)
+  --no-wait                Fail fast on 503 instead of retrying busy GPUs
+  --max-wait <sec>         Maximum seconds to retry busy/503 GPUs (default: 300)
   --port <port>            Local daemon port to submit to if running (default: ${DEFAULT_DAEMON_PORT})
   --standalone             Bypass running daemon and orchestrate directly
   --json                   Output final job record as JSON
@@ -232,6 +238,9 @@ async function runDaemonJob(
   gpuPreferences: GpuTier[] | undefined,
   keepAlive: boolean,
   jsonOutput: boolean,
+  waitOnBusy: boolean,
+  maxWaitMs: number | undefined,
+  highMem: boolean,
 ): Promise<number> {
   const authHeaders = getDaemonAuthHeaders();
   const submitRes = await fetch(`${baseUrl}/api/jobs`, {
@@ -241,7 +250,10 @@ async function runDaemonJob(
       recipeId,
       params,
       ...(gpuPreferences ? { gpuPreferences } : {}),
+      ...(highMem ? { highMem: true } : {}),
       keepAlive,
+      waitOnBusy,
+      ...(maxWaitMs !== undefined ? { maxWaitMs } : {}),
     }),
   });
 
@@ -386,6 +398,9 @@ async function runStandaloneJob(
   gpuPreferences: GpuTier[] | undefined,
   keepAlive: boolean,
   jsonOutput: boolean,
+  waitOnBusy: boolean,
+  maxWaitMs: number | undefined,
+  highMem: boolean,
 ): Promise<number> {
   const provider = new ColabCliProvider();
   const registry = await createDefaultRecipeRegistry();
@@ -402,7 +417,10 @@ async function runStandaloneJob(
 
   const job = await orchestrator.submitJob(recipeId, params, {
     gpuPreferences,
+    ...(highMem ? { highMem: true } : {}),
     keepAlive,
+    waitOnBusy,
+    ...(maxWaitMs !== undefined ? { maxWaitMs } : {}),
   });
 
   if (!jsonOutput) {
@@ -464,7 +482,10 @@ async function dispatchTrainJob(opts: {
   recipeId: string;
   params: Record<string, unknown>;
   gpuPreferences: GpuTier[] | undefined;
+  highMem: boolean;
   keepAlive: boolean;
+  waitOnBusy: boolean;
+  maxWaitMs?: number;
   port: number;
   standalone: boolean;
   json: boolean;
@@ -479,6 +500,9 @@ async function dispatchTrainJob(opts: {
         opts.gpuPreferences,
         opts.keepAlive,
         opts.json,
+        opts.waitOnBusy,
+        opts.maxWaitMs,
+        opts.highMem,
       );
     }
   }
@@ -488,6 +512,9 @@ async function dispatchTrainJob(opts: {
     opts.gpuPreferences,
     opts.keepAlive,
     opts.json,
+    opts.waitOnBusy,
+    opts.maxWaitMs,
+    opts.highMem,
   );
 }
 
@@ -521,6 +548,9 @@ export async function runTrainCommand(argv: string[]): Promise<number> {
         "save-checkpoints": { type: "boolean", default: false },
         "trust-remote-code": { type: "boolean", default: false },
         "keep-alive": { type: "boolean", default: false },
+        "high-mem": { type: "boolean", default: false },
+        "no-wait": { type: "boolean", default: false },
+        "max-wait": { type: "string" },
         port: { type: "string" },
         standalone: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
@@ -627,11 +657,24 @@ export async function runTrainCommand(argv: string[]): Promise<number> {
       ...(values["trust-remote-code"] ? { trustRemoteCode: true } : {}),
     };
 
+    let maxWaitMs: number | undefined;
+    if (values["max-wait"] !== undefined) {
+      const parsed = parsePositiveInt("--max-wait", values["max-wait"]);
+      if (parsed.error || parsed.value === undefined) {
+        console.error(parsed.error);
+        return 2;
+      }
+      maxWaitMs = parsed.value * 1000;
+    }
+
     return dispatchTrainJob({
       recipeId: "train-sft-lora",
       params,
       gpuPreferences,
+      highMem: values["high-mem"],
       keepAlive: values["keep-alive"],
+      waitOnBusy: !values["no-wait"],
+      ...(maxWaitMs !== undefined ? { maxWaitMs } : {}),
       port: parsedPort.port,
       standalone: values.standalone,
       json: values.json,
@@ -653,6 +696,9 @@ export async function runTrainCommand(argv: string[]): Promise<number> {
         env: { type: "string", multiple: true },
         gpu: { type: "string" },
         "keep-alive": { type: "boolean", default: false },
+        "high-mem": { type: "boolean", default: false },
+        "no-wait": { type: "boolean", default: false },
+        "max-wait": { type: "string" },
         port: { type: "string" },
         standalone: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
@@ -698,11 +744,24 @@ export async function runTrainCommand(argv: string[]): Promise<number> {
       ...(parsedEnv.env ? { env: parsedEnv.env } : {}),
     };
 
+    let maxWaitMs: number | undefined;
+    if (values["max-wait"] !== undefined) {
+      const parsed = parsePositiveInt("--max-wait", values["max-wait"]);
+      if (parsed.error || parsed.value === undefined) {
+        console.error(parsed.error);
+        return 2;
+      }
+      maxWaitMs = parsed.value * 1000;
+    }
+
     return dispatchTrainJob({
       recipeId: "train-script",
       params,
       gpuPreferences,
+      highMem: values["high-mem"],
       keepAlive: values["keep-alive"],
+      waitOnBusy: !values["no-wait"],
+      ...(maxWaitMs !== undefined ? { maxWaitMs } : {}),
       port: parsedPort.port,
       standalone: values.standalone,
       json: values.json,

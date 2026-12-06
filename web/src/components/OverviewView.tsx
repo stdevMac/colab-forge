@@ -9,6 +9,7 @@ import {
   fetchOutputs,
   isSafeOutputUrl,
   stopOrphanSession,
+  syncColabSessions,
   updateCostPolicy,
 } from "../api";
 import type { GenAiSubTab } from "./GenAiStudio";
@@ -21,6 +22,7 @@ import {
   MessageIcon,
   MicIcon,
   MusicIcon,
+  RefreshIcon,
   ShieldIcon,
   SlidersIcon,
   StopIcon,
@@ -62,8 +64,27 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function orphanTarget(orphan: OrphanSession): string {
-  return orphan.name || orphan.endpoint || "";
+function legacyOrphanToSession(orphan: OrphanSession): SessionRecord {
+  const name = orphan.name || orphan.endpoint || "colab-runtime";
+  const now = new Date().toISOString();
+  return {
+    name,
+    recipeId: "colab-runtime",
+    kind: "service",
+    gpu: orphan.gpu ?? "CPU",
+    status: "ready",
+    stage: "attached",
+    localPort: 0,
+    remotePort: 8090,
+    startedAt: orphan.startedAt ?? now,
+    lastActivityAt: now,
+    idleTimeoutSec: 0,
+    estimatedCuSpent: 0,
+    endpoint: orphan.endpoint ?? null,
+    providerEndpoint: orphan.endpoint,
+    managedBy: "imported",
+    urls: {},
+  };
 }
 
 export function OverviewView({
@@ -78,9 +99,8 @@ export function OverviewView({
 }: OverviewViewProps) {
   const { pushToast } = useToast();
   const [busySession, setBusySession] = useState<string | null>(null);
+  const [syncingSessions, setSyncingSessions] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
-  const [busyOrphan, setBusyOrphan] = useState<string | null>(null);
-  const [orphanError, setOrphanError] = useState<string | null>(null);
   const [outputs, setOutputs] = useState<ArchivedOutputItem[]>([]);
   const [editingPolicy, setEditingPolicy] = useState(false);
   const [policyDraft, setPolicyDraft] = useState<CostPolicy | null>(null);
@@ -107,10 +127,27 @@ export function OverviewView({
   const balanceCu = status?.usage?.balanceCu ?? 0;
   const burnRate = status?.usage?.burnRateCuHr ?? 0;
   const policy = status?.policy;
-  const orphans = status?.orphans ?? [];
-  const activeSessions = (status?.sessions ?? []).filter(
+  const trackedSessions = (status?.sessions ?? []).filter(
     (s) => s.status !== "stopped" && s.status !== "error",
   );
+  const trackedKeys = new Set<string>();
+  for (const s of trackedSessions) {
+    trackedKeys.add(s.name);
+    if (s.providerEndpoint) trackedKeys.add(s.providerEndpoint);
+    if (s.endpoint) trackedKeys.add(s.endpoint);
+  }
+  const legacyOrphanTargets = new Set<string>();
+  const legacySyncedSessions: SessionRecord[] = [];
+  for (const orphan of status?.orphans ?? []) {
+    const key = orphan.name || orphan.endpoint || "";
+    if (!key || trackedKeys.has(key) || (orphan.endpoint && trackedKeys.has(orphan.endpoint))) {
+      continue;
+    }
+    const converted = legacyOrphanToSession(orphan);
+    legacyOrphanTargets.add(converted.name);
+    legacySyncedSessions.push(converted);
+  }
+  const activeSessions = [...trackedSessions, ...legacySyncedSessions];
   const jobs = (status?.jobs ?? []).slice(0, 5);
   const showUsageError = Boolean(status?.usageError) && authConfigured;
 
@@ -154,90 +191,49 @@ export function OverviewView({
     }
   }
 
-  async function handleStopSessionClick(name: string) {
-    setBusySession(name);
+  async function handleStopSessionClick(session: SessionRecord) {
+    setBusySession(session.name);
     setSessionError(null);
     try {
-      await onStopSession(name);
+      if (legacyOrphanTargets.has(session.name)) {
+        await stopOrphanSession(session.providerEndpoint || session.name);
+        pushToast(`Stopped runtime ${session.name}`, "ok");
+        await onRefresh();
+      } else {
+        await onStopSession(session.name);
+      }
     } catch (err: unknown) {
-      setSessionError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setSessionError(msg);
+      pushToast(msg, "error");
     } finally {
       setBusySession(null);
     }
   }
 
-  async function handleStopOrphan(orphan: OrphanSession) {
-    const target = orphanTarget(orphan);
-    if (!target) return;
-    setBusyOrphan(target);
-    setOrphanError(null);
+  async function handleSyncColabClick() {
+    setSyncingSessions(true);
+    setSessionError(null);
     try {
-      await stopOrphanSession(target);
-      pushToast(`Stopped orphan GPU ${target}`, "ok");
+      const res = await syncColabSessions();
       await onRefresh();
+      pushToast(
+        res.sessions.length > 0
+          ? `Synced ${res.sessions.length} live Colab runtime${res.sessions.length === 1 ? "" : "s"}`
+          : "Colab runtimes synced — all GPUs asleep",
+        "ok",
+      );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      setOrphanError(msg);
+      setSessionError(msg);
       pushToast(msg, "error");
     } finally {
-      setBusyOrphan(null);
+      setSyncingSessions(false);
     }
   }
 
   return (
     <div className="view-stack">
-      {/* Orphaned Colab GPU Alert Banner */}
-      {orphans.length > 0 && (
-        <section className="orphan-banner" role="alert">
-          <div className="orphan-banner-head">
-            <div className="orphan-banner-title">
-              <AlertIcon size={16} />
-              <strong>
-                Orphaned Colab GPU{orphans.length === 1 ? "" : "s"} Detected ({orphans.length})
-              </strong>
-            </div>
-            <span className="card-sub">
-              Running on Google Colab outside active daemon sessions and still consuming Compute
-              Units.
-            </span>
-          </div>
-
-          {orphanError && <div className="banner error">{orphanError}</div>}
-
-          <div className="orphan-list">
-            {orphans.map((orphan) => {
-              const target = orphanTarget(orphan);
-              const busy = busyOrphan === target;
-              return (
-                <div className="orphan-row" key={target || `${orphan.gpu}-${orphan.status}`}>
-                  <div className="orphan-row-meta">
-                    {orphan.gpu && <span className="gpu-tag sm">{orphan.gpu}</span>}
-                    <code className="mono-ellipsis" title={target}>
-                      {orphan.name || orphan.endpoint}
-                    </code>
-                    {orphan.endpoint && orphan.name && orphan.endpoint !== orphan.name && (
-                      <span className="card-sub mono-ellipsis" title={orphan.endpoint}>
-                        {orphan.endpoint}
-                      </span>
-                    )}
-                    <span className="badge warn">{orphan.status}</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-xs"
-                    disabled={busy || !target}
-                    onClick={() => void handleStopOrphan(orphan)}
-                  >
-                    <StopIcon size={11} />
-                    <span>{busy ? "Stopping…" : "Stop GPU"}</span>
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
       {/* Hero Reserve & Cost Guard */}
       <section className="hero-card">
         <div className="hero-main">
@@ -386,13 +382,25 @@ export function OverviewView({
           <div className="card-header-text">
             <h2 className="card-title">Live GPU Rack</h2>
             <p className="card-sub">
-              Runtimes boot lazily on demand over private loopback SSH tunnels and shut down
-              automatically when idle.
+              All live Google Colab runtimes are synced here automatically — inspect logs, extend
+              timers, or stop any VM directly.
             </p>
           </div>
-          <span className={`badge ${activeSessions.length > 0 ? "warn" : "ok"}`}>
-            {activeSessions.length} active
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={syncingSessions}
+              onClick={() => void handleSyncColabClick()}
+              title="Sync live runtimes from Google Colab"
+            >
+              <RefreshIcon size={11} />
+              <span>{syncingSessions ? "Syncing…" : "Sync Colab"}</span>
+            </button>
+            <span className={`badge ${activeSessions.length > 0 ? "warn" : "ok"}`}>
+              {activeSessions.length} active
+            </span>
+          </div>
         </div>
 
         {sessionError && (
@@ -413,6 +421,7 @@ export function OverviewView({
           <div className="rack-grid">
             {activeSessions.map((session) => {
               const busy = busySession === session.name;
+              const isLegacyOnly = legacyOrphanTargets.has(session.name);
               return (
                 <div className="rack-card" key={session.name}>
                   <div className="rack-card-top">
@@ -420,9 +429,14 @@ export function OverviewView({
                       <span className="gpu-tag">{session.gpu}</span>
                       <strong>{session.recipeId}</strong>
                       <span className="badge accent">{session.stage ?? session.status}</span>
+                      {session.managedBy === "imported" && (
+                        <span className="badge" title="Synced from Google Colab">
+                          synced
+                        </span>
+                      )}
                     </div>
                     <div className="rack-card-actions">
-                      {onOpenSessionLogs && (
+                      {onOpenSessionLogs && !isLegacyOnly && (
                         <button
                           type="button"
                           className="btn btn-xs"
@@ -447,10 +461,10 @@ export function OverviewView({
                         type="button"
                         className="btn btn-danger btn-xs"
                         disabled={busy}
-                        onClick={() => void handleStopSessionClick(session.name)}
+                        onClick={() => void handleStopSessionClick(session)}
                       >
                         <StopIcon size={11} />
-                        <span>Stop</span>
+                        <span>{busy ? "Stopping…" : "Stop"}</span>
                       </button>
                     </div>
                   </div>

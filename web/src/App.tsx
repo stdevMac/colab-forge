@@ -335,7 +335,7 @@ function AppShell() {
       {
         id: "nav-overview",
         label: "Overview",
-        subtitle: "Compute reserve, live GPU rack, orphans, and recent outputs",
+        subtitle: "Compute reserve, live GPU rack, and recent outputs",
         section: "Navigation",
         keywords: "home dashboard credits balance",
         shortcut: "⌘1",

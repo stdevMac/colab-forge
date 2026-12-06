@@ -104,11 +104,15 @@ export function sanitizeUsageError(raw: string | undefined): string | undefined 
   return raw;
 }
 
+const MAX_PROVISION_WAIT_MS = 30 * 60 * 1000;
+
 const StartSessionBodySchema = z.object({
   gpuPreferences: z.array(GpuTierSchema).optional(),
+  highMem: z.boolean().optional(),
   params: z.record(z.string(), z.unknown()).optional(),
   idleTimeoutSec: z.number().int().nonnegative().optional(),
   waitOnBusy: z.boolean().optional(),
+  maxWaitMs: z.number().int().min(1_000).max(MAX_PROVISION_WAIT_MS).optional(),
 });
 
 const ExtendSessionBodySchema = z.object({
@@ -119,8 +123,10 @@ const SubmitJobBodySchema = z.object({
   recipeId: z.string().min(1),
   params: z.record(z.string(), z.unknown()).default({}),
   gpuPreferences: z.array(GpuTierSchema).optional(),
+  highMem: z.boolean().optional(),
   keepAlive: z.boolean().optional(),
   waitOnBusy: z.boolean().optional(),
+  maxWaitMs: z.number().int().min(1_000).max(MAX_PROVISION_WAIT_MS).optional(),
 });
 
 const PreflightDatasetBodySchema = z.object({
@@ -1180,6 +1186,15 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
   });
 
   // Register static path `/sessions/stop-all` before parameterized `/sessions/:name/*` routes.
+  router.post("/sessions/sync", async (_req: Request, res: Response) => {
+    try {
+      const sessions = await orchestrator.syncProviderSessions(true);
+      res.json({ sessions });
+    } catch (err) {
+      sendApiError(res, err, orchestrator);
+    }
+  });
+
   router.post("/sessions/stop-all", async (_req: Request, res: Response) => {
     try {
       const stopped = await orchestrator.stopAllSessions();
@@ -1292,8 +1307,10 @@ export function createApiRouter(orchestrator: Orchestrator, opts: ApiRouterOptio
       }
       const job = await orchestrator.submitJob(parsed.recipeId, parsed.params, {
         gpuPreferences: parsed.gpuPreferences,
+        highMem: parsed.highMem,
         keepAlive: parsed.keepAlive,
         waitOnBusy: parsed.waitOnBusy,
+        maxWaitMs: parsed.maxWaitMs,
       });
       res.status(202).json({ job });
     } catch (err) {

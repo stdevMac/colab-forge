@@ -6,6 +6,9 @@ export function computeSessionCountdown(
   nowMs: number,
 ): { label: string; pct: number } {
   if (session.idleTimeoutSec <= 0) {
+    if (session.managedBy === "imported" && session.stage !== "running") {
+      return { label: "manual stop", pct: 100 };
+    }
     return { label: "auto-stop on finish", pct: 100 };
   }
   const deadlineMs = session.idleDeadlineAt ? Date.parse(session.idleDeadlineAt) : Number.NaN;
@@ -72,11 +75,21 @@ export const SessionCountdownBar = memo(function SessionCountdownBar({
     <>
       <div className="rack-meta">
         <span>
-          Tunnel{" "}
           {session.localPort > 0 ? (
-            <code>127.0.0.1:{session.localPort}</code>
+            <>
+              Tunnel <code>127.0.0.1:{session.localPort}</code>
+            </>
+          ) : session.managedBy === "imported" || session.kind === "job" ? (
+            <>
+              Runtime{" "}
+              <code title={session.providerEndpoint ?? session.endpoint ?? session.name}>
+                {session.name}
+              </code>
+            </>
           ) : (
-            <span className="card-sub">opening…</span>
+            <>
+              Tunnel <span className="card-sub">opening…</span>
+            </>
           )}
         </span>
         <span>
